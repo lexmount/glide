@@ -103,12 +103,22 @@ class Agent:
         want_look = False
         t_start = time.perf_counter()
         try:
+            health = await self.hands.call("/health")
+            missing = [n for k, n in (("ax", "辅助功能"), ("screen", "屏幕录制")) if not health.get(k)]
+            if not health.get("ax"):
+                msg = "Glide 缺少权限：" + "、".join(missing) + "。请在 系统设置 → 隐私与安全性 里打开，然后重开 Glide"
+                rec["result"] = msg
+                await self.hands.status("error", msg, [])
+                return msg
+            looks = 0
             for step in range(self.cfg["max_steps"]):
                 await self.hands.status("thinking", task, rec["steps"])
                 t0 = time.perf_counter()
                 obs = await self.hands.observe(screenshot=want_look)
                 t_obs = (time.perf_counter() - t0) * 1000
                 shot = obs.get("screenshot") if want_look else None
+                if want_look and not shot:
+                    raise RuntimeError("截不了屏（屏幕录制权限没开？）" + str(obs.get("screenshot_error", ""))[:80])
                 user = [f"任务：{task}", f"最近的任务记录：\n{prior}",
                         "本任务已执行：" + ("；".join(rec["steps"]) if rec["steps"] else "（还没有）"),
                         fmt_obs(obs)]
@@ -131,6 +141,9 @@ class Agent:
                         await asyncio.sleep(min(3000, int(a.get("ms", 500))) / 1000)
                         continue
                     if op == "look":
+                        looks += 1
+                        if looks > 3:
+                            raise RuntimeError("连续看了几次屏幕仍找不到办法")
                         want_look = True
                         continue
                     if op == "click" and shot:  # screenshot pixels -> screen points
