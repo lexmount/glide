@@ -1,0 +1,35 @@
+"""Client for Glide.app's local endpoints: observe the screen, act, show status."""
+
+from __future__ import annotations
+
+import httpx
+
+from . import config
+
+
+class Hands:
+    def __init__(self):
+        port, token = config.session()
+        self.http = httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", headers={"X-Glide-Token": token},
+                                      timeout=30, trust_env=False)
+
+    async def call(self, path: str, body: dict | None = None) -> dict:
+        r = await self.http.post(path, json=body or {})
+        return r.json()
+
+    async def observe(self, screenshot: bool = False) -> dict:
+        return await self.call("/observe", {"screenshot": screenshot})
+
+    async def act(self, op: dict) -> dict:
+        return await self.call("/act", op)
+
+    async def status(self, state: str, text: str | None = None, steps: list[str] | None = None) -> None:
+        body: dict = {"state": state}
+        if text is not None:
+            body["text"] = text
+        if steps is not None:
+            body["steps"] = steps
+        try:
+            await self.call("/status", body)
+        except httpx.HTTPError:
+            pass

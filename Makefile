@@ -1,0 +1,14 @@
+# Glide: make app builds and installs Glide.app and its brain.
+app:
+	uv venv -q --allow-existing --python ">=3.11" brain/.venv && uv pip install -q --python brain/.venv/bin/python -e brain
+	mkdir -p "$(HOME)/Library/Application Support/Glide"
+	printf '{"python": "%s", "root": "%s"}' "$(CURDIR)/brain/.venv/bin/python" "$(CURDIR)" > "$(HOME)/Library/Application Support/Glide/brain.json"
+	scripts/build-app.sh
+	-pkill -x Glide; sleep 1
+	rm -rf /Applications/Glide.app && ditto app/build/Glide.app /Applications/Glide.app
+	open /Applications/Glide.app
+
+observe:
+	brain/.venv/bin/python -m glide_brain observe
+
+.PHONY: app observe

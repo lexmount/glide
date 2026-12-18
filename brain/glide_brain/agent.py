@@ -1,0 +1,167 @@
+"""The task loop: observe the front app's accessibility elements, ask the
+planner for the next few actions and whether the task is done, run them,
+repeat. One model call per step; a screenshot only when the list is not
+enough. Recent tasks are kept so "不对，撤回" or "再长一点" refer back."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import time
+
+from .hands import Hands
+from .llm import LLM
+
+SYSTEM = """你是 Glide，替用户操作这台 Mac 的助手。每一步你会拿到：当前最前面的 App、它窗口里可操作的界面元素清单（带编号）、正在运行的 App、最近的任务记录。你只回复一个 JSON 对象，不要别的文字：
+
+{"plan": "一句话说明这一步要做什么", "actions": [...], "done": false, "say": ""}
+
+actions 里每一项是下面之一（按顺序执行）：
+- {"op":"open","app":"飞书"}  打开或切换到某个 App（用它显示的名字）
+- {"op":"press","id":12}  点击/按下清单里的元素
+- {"op":"type","id":7,"text":"内容","enter":true}  点进输入框并输入文字；enter=true 表示输入后按回车（发送消息、提交搜索）；"replace":true 表示先清空原内容
+- {"op":"type","text":"内容"}  不点击，直接在当前光标处输入
+- {"op":"key","combo":"cmd+k"}  快捷键，例如 cmd+k、cmd+f、return、esc、cmd+l、cmd+n、cmd+z
+- {"op":"right","id":12}  右键点击元素（打开上下文菜单，例如撤回消息）
+- {"op":"scroll","id":3,"dy":-5}  在元素上滚动，dy 负数向下
+- {"op":"wait","ms":800}  等界面加载
+- {"op":"capture_window","app":"Safari"}  把某个 App 的窗口截图复制到剪贴板（之后可用 cmd+v 粘贴发送）
+- {"op":"look"}  清单不够用时请求截图，下一步你会看到屏幕；截图时用 {"op":"click","x":..,"y":..} 点击截图上的像素位置
+
+规则：
+1. 优先用清单里的编号操作，不要猜不存在的编号。界面会变化的操作（打开 App、搜索、进入聊天、打开菜单）之后就结束本步，等新的清单再继续。
+2. 一步可以放多个不会互相影响的动作，越少来回越快。
+3. 任务完成（或者用户只是提问且你已能回答）时 done=true，say 用一两句中文告诉用户结果。提问类任务要从屏幕上读到答案后再回答。
+4. 聊天软件发消息：先搜索并进入和对方的聊天，确认标题是对方名字，再在消息输入框 type 内容并 enter=true。飞书搜索用 cmd+k。
+5. 用户说"不对/撤回/算了"时，结合最近任务记录理解他指的是什么。撤回飞书消息：右键自己刚发的那条消息，再点"撤回"。
+6. 写作类要求（润色、加长）由你直接写出完整文字，用 type 配合 "replace":true 替换原文。
+7. 不要退出 App、不要关闭窗口、不要删除文件，除非用户明确要求。
+8. 实在做不到时 done=true，say 说明原因。"""
+
+
+def fmt_obs(obs: dict, limit_chars: int = 9000) -> str:
+    lines = [f"最前面的 App：{obs.get('app')}（{obs.get('bundle')}） 窗口：{obs.get('window') or '-'}"]
+    lines.append("正在运行：" + "、".join(obs.get("apps", [])[:30]))
+    lines.append("元素清单（编号 角色 名称 [当前值] @中心坐标）：")
+    used = 0
+    for e in obs.get("elements", []):
+        s = f"[{e['id']}] {e['role']} {json.dumps(e.get('name', ''), ensure_ascii=False)}"
+        if e.get("value"):
+            s += f" 值={json.dumps(e['value'], ensure_ascii=False)}"
+        s += f" @{e['x']},{e['y']}"
+        used += len(s)
+        if used > limit_chars:
+            lines.append(f"…（还有 {len(obs['elements']) - e['id'] + 1} 个元素未列出）")
+            break
+        lines.append(s)
+    if not obs.get("elements"):
+        lines.append("（没有读到元素，需要的话用 look 看截图）")
+    return "\n".join(lines)
+
+
+def describe(a: dict, obs: dict) -> str:
+    names = {e["id"]: e.get("name", "") for e in obs.get("elements", [])}
+    op = a.get("op")
+    if op == "open":
+        return f"打开 {a.get('app')}"
+    if op in ("press", "right"):
+        return f"{'右键' if op == 'right' else '点击'} {names.get(a.get('id'), a.get('id'))}"
+    if op == "type":
+        t = a.get("text", "")
+        return f"输入「{t[:24]}{'…' if len(t) > 24 else ''}」" + ("并回车" if a.get("enter") else "")
+    if op == "key":
+        return f"按 {a.get('combo')}"
+    if op == "capture_window":
+        return f"截取 {a.get('app')} 窗口"
+    return op or "?"
+
+
+class Agent:
+    def __init__(self, cfg: dict, hands: Hands, log=print):
+        self.cfg = cfg
+        self.hands = hands
+        self.planner = LLM(cfg["planner"])
+        self.vision = LLM(cfg["vision"])
+        self.history: list[dict] = []  # recent tasks: request, steps, result
+        self.log = log
+
+    def _history_text(self) -> str:
+        if not self.history:
+            return "（无）"
+        out = []
+        for h in self.history[-4:]:
+            out.append(f"- 用户：{h['task']} → 做了：{'；'.join(h['steps'][-8:]) or '无'} → 结果：{h['result']}")
+        return "\n".join(out)
+
+    async def run(self, task: str) -> str:
+        rec = {"task": task, "steps": [], "result": "进行中", "t": time.time()}
+        prior = self._history_text()
+        self.history.append(rec)
+        self.history = self.history[-8:]
+        turns: list[dict] = []
+        want_look = False
+        t_start = time.perf_counter()
+        try:
+            for step in range(self.cfg["max_steps"]):
+                await self.hands.status("thinking", task, rec["steps"])
+                t0 = time.perf_counter()
+                obs = await self.hands.observe(screenshot=want_look)
+                t_obs = (time.perf_counter() - t0) * 1000
+                shot = obs.get("screenshot") if want_look else None
+                user = [f"任务：{task}", f"最近的任务记录：\n{prior}",
+                        "本任务已执行：" + ("；".join(rec["steps"]) if rec["steps"] else "（还没有）"),
+                        fmt_obs(obs)]
+                if turns:
+                    user.append("上一步的执行结果：" + turns[-1]["feedback"])
+                content: list | str = "\n\n".join(user)
+                llm = self.planner
+                if shot:
+                    llm = self.vision
+                    content = [{"type": "text", "text": content + f"\n\n附上屏幕截图（{shot['width']}x{shot['height']} 像素）。click 的 x,y 用截图像素。"},
+                               {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}}]
+                reply = await llm.json([{"role": "system", "content": SYSTEM}, {"role": "user", "content": content}])
+                self.log(f"step {step + 1}: observe {t_obs:.0f} ms ({len(obs.get('elements', []))} el, AX {obs.get('read_ms')} ms), "
+                         f"{llm.spec['model']} {llm.last_ms:.0f} ms -> {json.dumps(reply, ensure_ascii=False)[:400]}")
+                want_look = False
+                feedback = []
+                for a in reply.get("actions") or []:
+                    op = a.get("op")
+                    if op == "wait":
+                        await asyncio.sleep(min(3000, int(a.get("ms", 500))) / 1000)
+                        continue
+                    if op == "look":
+                        want_look = True
+                        continue
+                    if op == "click" and shot:  # screenshot pixels -> screen points
+                        k = shot["pt_per_px"]
+                        a = {**a, "x": shot["origin_x"] + float(a["x"]) * k, "y": shot["origin_y"] + float(a["y"]) * k}
+                    label = describe(a, obs)
+                    await self.hands.status("acting", reply.get("plan") or task, rec["steps"] + [label])
+                    r = await self.hands.act(a)
+                    rec["steps"].append(label + ("" if r.get("ok") else f"（失败：{r.get('error')}）"))
+                    feedback.append(label + (" 成功" if r.get("ok") else f" 失败：{r.get('error')}"))
+                    if not r.get("ok"):
+                        break
+                    await asyncio.sleep(0.25 if op in ("type", "key") else 0.4 if op != "open" else 0.8)
+                turns.append({"feedback": "；".join(feedback) or "（没有动作）"})
+                if reply.get("done"):
+                    say = reply.get("say") or "完成了"
+                    rec["result"] = say
+                    secs = time.perf_counter() - t_start
+                    self.log(f"done in {secs:.1f} s, {step + 1} step(s): {say}")
+                    await self.hands.status("done", say, rec["steps"])
+                    if self.cfg.get("speak"):
+                        subprocess.Popen(["say", say])
+                    return say
+            rec["result"] = "步数用完，没有完成"
+            await self.hands.status("error", rec["result"], rec["steps"])
+            return rec["result"]
+        except asyncio.CancelledError:
+            rec["result"] = "被用户打断"
+            raise
+        except Exception as exc:  # noqa: BLE001
+            rec["result"] = f"出错：{exc}"[:200]
+            self.log(f"error: {exc}")
+            await self.hands.status("error", rec["result"], rec["steps"])
+            return rec["result"]

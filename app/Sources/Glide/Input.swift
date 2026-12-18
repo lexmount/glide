@@ -1,0 +1,141 @@
+import AppKit
+import Carbon.HIToolbox
+
+/// Mouse, keyboard, clipboard typing and app launching. Coordinates are
+/// global screen points (top-left of the primary display), like AX frames.
+enum Input {
+    static let src = CGEventSource(stateID: .hidSystemState)
+
+    static func click(_ p: CGPoint, right: Bool = false, count: Int = 1) {
+        let (down, up, btn): (CGEventType, CGEventType, CGMouseButton) =
+            right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
+        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn)?.post(tap: .cghidEventTap)
+        usleep(30_000)
+        for i in 1...max(1, count) {
+            let d = CGEvent(mouseEventSource: src, mouseType: down, mouseCursorPosition: p, mouseButton: btn)
+            d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+            d?.post(tap: .cghidEventTap)
+            let u = CGEvent(mouseEventSource: src, mouseType: up, mouseCursorPosition: p, mouseButton: btn)
+            u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+            u?.post(tap: .cghidEventTap)
+            usleep(40_000)
+        }
+    }
+
+    static func scroll(_ p: CGPoint, dy: Int) {
+        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+        usleep(20_000)
+        CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: Int32(dy), wheel2: 0, wheel3: 0)?
+            .post(tap: .cghidEventTap)
+    }
+
+    static let keyCodes: [String: Int] = [
+        "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D, "e": kVK_ANSI_E, "f": kVK_ANSI_F,
+        "g": kVK_ANSI_G, "h": kVK_ANSI_H, "i": kVK_ANSI_I, "j": kVK_ANSI_J, "k": kVK_ANSI_K, "l": kVK_ANSI_L,
+        "m": kVK_ANSI_M, "n": kVK_ANSI_N, "o": kVK_ANSI_O, "p": kVK_ANSI_P, "q": kVK_ANSI_Q, "r": kVK_ANSI_R,
+        "s": kVK_ANSI_S, "t": kVK_ANSI_T, "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
+        "y": kVK_ANSI_Y, "z": kVK_ANSI_Z, "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3,
+        "4": kVK_ANSI_4, "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9,
+        "return": kVK_Return, "enter": kVK_Return, "tab": kVK_Tab, "space": kVK_Space, "delete": kVK_Delete,
+        "backspace": kVK_Delete, "esc": kVK_Escape, "escape": kVK_Escape, "left": kVK_LeftArrow,
+        "right": kVK_RightArrow, "up": kVK_UpArrow, "down": kVK_DownArrow, "home": kVK_Home, "end": kVK_End,
+        "pageup": kVK_PageUp, "pagedown": kVK_PageDown, "forwarddelete": kVK_ForwardDelete,
+        "-": kVK_ANSI_Minus, "=": kVK_ANSI_Equal, ",": kVK_ANSI_Comma, ".": kVK_ANSI_Period, "/": kVK_ANSI_Slash,
+        ";": kVK_ANSI_Semicolon, "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket, "f4": kVK_F4,
+    ]
+
+    /// "cmd+shift+k", "return", "cmd+v".
+    static func key(_ combo: String) -> String? {
+        var flags = CGEventFlags()
+        var code: Int? = nil
+        for raw in combo.lowercased().split(separator: "+") {
+            let p = raw.trimmingCharacters(in: .whitespaces)
+            switch p {
+            case "cmd", "command", "meta": flags.insert(.maskCommand)
+            case "shift": flags.insert(.maskShift)
+            case "ctrl", "control": flags.insert(.maskControl)
+            case "alt", "option", "opt": flags.insert(.maskAlternate)
+            default: code = keyCodes[p]
+            }
+        }
+        guard let c = code else { return "unknown key in \(combo)" }
+        // Quitting apps or the session is never ours to do.
+        if flags.contains(.maskCommand) && (c == kVK_ANSI_Q) { return "refused: cmd+q" }
+        let d = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(c), keyDown: true)
+        d?.flags = flags
+        d?.post(tap: .cghidEventTap)
+        let u = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(c), keyDown: false)
+        u?.flags = flags
+        u?.post(tap: .cghidEventTap)
+        usleep(30_000)
+        return nil
+    }
+
+    /// Types any text (Chinese included, whatever the input method) by
+    /// pasting it, then puts the user's clipboard back.
+    static func paste(_ text: String) {
+        let pb = NSPasteboard.general
+        let saved = pb.string(forType: .string)
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        usleep(40_000)
+        _ = key("cmd+v")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) {
+            if let s = saved { pb.clearContents(); pb.setString(s, forType: .string) }
+        }
+    }
+
+    /// Activates a running app by name, else launches it by name.
+    static func open(_ name: String) -> String? {
+        let n = name.lowercased()
+        let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        if let a = running.first(where: { ($0.localizedName ?? "").lowercased() == n })
+            ?? running.first(where: { ($0.localizedName ?? "").lowercased().contains(n) }) {
+            a.unhide()
+            a.activate(options: [.activateAllWindows])
+            return waitFront(a.processIdentifier)
+        }
+        if let url = appURL(name) {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            let sem = DispatchSemaphore(value: 0)
+            var pid: pid_t = 0
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { app, _ in
+                pid = app?.processIdentifier ?? 0
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 8)
+            return pid == 0 ? "could not launch \(name)" : waitFront(pid)
+        }
+        return "no app named \(name)"
+    }
+
+    static func appURL(_ name: String) -> URL? {
+        let fm = FileManager.default
+        for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities",
+                    NSHomeDirectory() + "/Applications"] {
+            let u = URL(fileURLWithPath: dir).appendingPathComponent(name + ".app")
+            if fm.fileExists(atPath: u.path) { return u }
+        }
+        // Localized display names (飞书 is Lark.app or Feishu.app on disk).
+        let q = "kMDItemContentType == 'com.apple.application-bundle' && kMDItemDisplayName == '\(name.replacingOccurrences(of: "'", with: ""))*'cd"
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
+        p.arguments = [q]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        try? p.run()
+        p.waitUntilExit()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let paths = out.split(separator: "\n").map(String.init).filter { !$0.contains("/Library/") || $0.hasPrefix("/Applications") }
+        return paths.sorted { $0.count < $1.count }.first.map { URL(fileURLWithPath: $0) }
+    }
+
+    static func waitFront(_ pid: pid_t) -> String? {
+        for _ in 0..<40 {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { usleep(250_000); return nil }
+            usleep(100_000)
+        }
+        return nil  // launched; it may come to the front a little later
+    }
+}

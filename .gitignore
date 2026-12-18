@@ -1,0 +1,5 @@
+brain/.venv/
+app/.build/
+app/build/
+__pycache__/
+*.egg-info/
