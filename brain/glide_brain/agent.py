@@ -37,7 +37,8 @@ actions 里每一项是下面之一（按顺序执行）：
 5. 用户说"不对/撤回/算了"时，结合最近任务记录理解他指的是什么。撤回飞书消息：右键自己刚发的那条消息，再点"撤回"。
 6. 写作类要求（润色、加长）由你直接写出完整文字，用 type 配合 "replace":true 替换原文。
 7. 不要退出 App、不要关闭窗口、不要删除文件，除非用户明确要求。
-8. 实在做不到时 done=true，say 说明原因。"""
+8. 实在做不到时 done=true，say 说明原因。
+9. 任务来自语音识别，人名、群名可能是同音或近音字（如"孙向慧"其实是"孙相会"）。搜索结果或屏幕上有读音相近的名字时，按屏幕上的为准。"""
 
 
 def fmt_obs(obs: dict, limit_chars: int = 9000) -> str:
@@ -78,13 +79,18 @@ def describe(a: dict, obs: dict) -> str:
 
 
 class Agent:
-    def __init__(self, cfg: dict, hands: Hands, log=print):
+    def __init__(self, cfg: dict, hands: Hands, log=print, lexicon=None):
         self.cfg = cfg
         self.hands = hands
         self.planner = LLM(cfg["planner"])
         self.vision = LLM(cfg["vision"])
         self.history: list[dict] = []  # recent tasks: request, steps, result
         self.log = log
+        self.lexicon = lexicon
+        # Cleared while the user is talking: no action runs until we know
+        # whether they are correcting us.
+        self.gate = asyncio.Event()
+        self.gate.set()
 
     def _history_text(self) -> str:
         if not self.history:
@@ -116,6 +122,8 @@ class Agent:
                 t0 = time.perf_counter()
                 obs = await self.hands.observe(screenshot=want_look)
                 t_obs = (time.perf_counter() - t0) * 1000
+                if self.lexicon:
+                    self.lexicon.see(obs)
                 shot = obs.get("screenshot") if want_look else None
                 if want_look and not shot:
                     raise RuntimeError("截不了屏（屏幕录制权限没开？）" + str(obs.get("screenshot_error", ""))[:80])
@@ -149,6 +157,7 @@ class Agent:
                     if op == "click" and shot:  # screenshot pixels -> screen points
                         k = shot["pt_per_px"]
                         a = {**a, "x": shot["origin_x"] + float(a["x"]) * k, "y": shot["origin_y"] + float(a["y"]) * k}
+                    await self.gate.wait()
                     label = describe(a, obs)
                     await self.hands.status("acting", reply.get("plan") or task, rec["steps"] + [label])
                     r = await self.hands.act(a)

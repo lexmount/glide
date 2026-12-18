@@ -1,5 +1,8 @@
-"""Settings: ~/.config/glide/config.json over these defaults. Keys come from
-the environment or the login Keychain (service dev.glide.app), never files."""
+"""Settings, later ones winning: these defaults, the team conf file
+~/.config/glide/glide.conf (TOML, installed by `make app` from ./glide.conf;
+holds the API keys under [keys]), then a personal ~/.config/glide/config.json.
+Keys are looked up in the environment, then glide.conf, then the login
+Keychain (service dev.glide.app)."""
 
 from __future__ import annotations
 
@@ -7,15 +10,16 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 DEFAULTS = {
     # Text-only planner: reads the accessibility element list. Fast.
     "planner": {
-        "base_url": "https://litellm.local.lexmount.net/v1",
-        "key": "OPENAI_DECISIONS_API_KEY",
-        "model": "deepseek-v4.1-flash",
-        "extra": {},
+        "base_url": "https://token-nj.local.lexmount.net/v1",
+        "key": "OPENAI_API_KEY",
+        "model": "qwen3.8-flash",
+        "extra": {"reasoning_effort": "none"},
     },
     # Used only when the element list is not enough and a screenshot is needed.
     "vision": {
@@ -24,9 +28,13 @@ DEFAULTS = {
         "model": "gpt-6-luna",
         "extra": {"reasoning_effort": "low"},
     },
+    # Doubao streaming ASR (SeedASR 2.0) with a second, non-streaming pass per
+    # sentence: partial text while you talk, the more accurate text when a
+    # sentence ends. end_window_ms is the pause that ends a sentence.
     "asr": {
-        "url": "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime",
-        "model": "seed-asr-realtime-2.0",
+        "url": "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
+        "resource": "volc.seedasr.sauc.duration",
+        "end_window_ms": 700,
         "app_id_key": "DOUBAO_ASR_APP_ID",
         "token_key": "DOUBAO_ASR_ACCESS_TOKEN",
     },
@@ -35,13 +43,23 @@ DEFAULTS = {
 }
 
 CONFIG_PATH = Path.home() / ".config" / "glide" / "config.json"
+CONF_PATH = Path.home() / ".config" / "glide" / "glide.conf"
+SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Glide"
+
+
+def conf() -> dict:
+    try:
+        return tomllib.loads(CONF_PATH.read_text())
+    except FileNotFoundError:
+        return {}
 
 
 def load() -> dict:
     cfg = json.loads(json.dumps(DEFAULTS))
-    if CONFIG_PATH.is_file():
-        user = json.loads(CONFIG_PATH.read_text())
-        for k, v in user.items():
+    team = {k: v for k, v in conf().items() if k != "keys"}
+    user = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.is_file() else {}
+    for layer in (team, user):
+        for k, v in layer.items():
             if isinstance(v, dict) and isinstance(cfg.get(k), dict):
                 cfg[k].update(v)
             else:
@@ -52,6 +70,8 @@ def load() -> dict:
 def secret(name: str) -> str | None:
     if os.environ.get(name):
         return os.environ[name]
+    if v := str(conf().get("keys", {}).get(name) or "").strip():
+        return v
     if sys.platform != "darwin":
         return None
     r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "dev.glide.app", "-a", name, "-w"],
@@ -63,6 +83,5 @@ def session() -> tuple[int, str]:
     """Port and token of the running Glide.app."""
     if os.environ.get("GLIDE_TOKEN"):
         return int(os.environ.get("GLIDE_PORT", "8777")), os.environ["GLIDE_TOKEN"]
-    f = Path.home() / "Library/Application Support/Glide/session.json"
-    d = json.loads(f.read_text())
+    d = json.loads((SUPPORT_DIR / "session.json").read_text())
     return int(d["port"]), d["token"]

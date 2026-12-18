@@ -3,3 +3,8 @@ app/.build/
 app/build/
 __pycache__/
 *.egg-info/
+# API keys: shared privately, never committed
+glide.conf
+*.conf
+!glide.conf.example
+.DS_Store

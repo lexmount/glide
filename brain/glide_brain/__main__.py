@@ -1,6 +1,8 @@
 """glide_brain serve        run under Glide.app (JSON lines on stdin)
 glide_brain task "..."   run one task against a running Glide.app
-glide_brain observe      print what the planner would see now"""
+glide_brain observe      print what the planner would see now
+glide_brain hotwords     print the words speech recognition is told to expect
+glide_brain check        check keys, models, speech recognition and Glide.app permissions"""
 
 from __future__ import annotations
 
@@ -13,10 +15,15 @@ import time
 
 from . import config
 from .agent import Agent, fmt_obs
-from .asr import Utterance
+from .asr import Listener, Utterance
 from .hands import Hands
+from .lexicon import Lexicon
+from .llm import LLM
 
 STOP_ONLY = re.compile(r"^(停|停下|停止|别做了|算了|取消|stop)[。！!.\s]*$", re.I)
+# Noises and backchannel that should not interrupt anything.
+FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好的?|对|是|ok)$", re.I)
+PAUSE_TIMEOUT_S = 8
 
 
 def log(msg: str) -> None:
@@ -26,24 +33,93 @@ def log(msg: str) -> None:
 async def serve() -> None:
     cfg = config.load()
     hands = Hands()
-    agent = Agent(cfg, hands, log)
+    lexicon = Lexicon()
+    agent = Agent(cfg, hands, log, lexicon)
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     running: asyncio.Task | None = None
     utt: Utterance | None = None
-    t_release = 0.0
-    log(f"brain ready: planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, asr {cfg['asr']['model']}")
+    listener: Listener | None = None
+    resume_later: asyncio.Handle | None = None
+    t_speech = 0.0
+    asyncio.create_task(lexicon.refresh_feishu(log))
+    log(f"brain ready: planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, asr {cfg['asr']['resource']}")
+
+    def busy() -> bool:
+        return bool(running and not running.done())
+
+    def resume() -> None:
+        nonlocal resume_later
+        if resume_later:
+            resume_later.cancel()
+            resume_later = None
+        agent.gate.set()
+
+    def pause() -> None:
+        # Hold the next action until the sentence is finished; a cough or a
+        # word that never becomes a sentence lets the task go on.
+        nonlocal resume_later, t_speech
+        t_speech = time.perf_counter()
+        if busy() and agent.gate.is_set():
+            agent.gate.clear()
+            log("paused: user is talking")
+        if resume_later:
+            resume_later.cancel()
+        resume_later = loop.call_later(PAUSE_TIMEOUT_S, resume)
 
     def start_task(text: str) -> None:
         nonlocal running
-        if running and not running.done():
+        if busy():
             running.cancel()
+            log("interrupted by new request")
+        resume()
+        lexicon.remember(text)
         log(f"task: {text}")
         running = asyncio.create_task(agent.run(text))
 
+    def heard(text: str, how: str) -> None:
+        bare = re.sub(r"[\s。，,.!！?？、~～]+", "", text)
+        log(f"heard ({how}, {(time.perf_counter() - t_speech) * 1000:.0f} ms after speech start): {text!r}")
+        if not bare or FILLER.match(bare):
+            resume()
+            if not busy():
+                asyncio.create_task(hands.status("idle", "常听中" if listener else ""))
+            return
+        if STOP_ONLY.match(text):
+            if busy():
+                running.cancel()
+            resume()
+            asyncio.create_task(hands.status("stopped", "已停止"))
+            return
+        start_task(text)
+
     def partial(text: str) -> None:
         asyncio.create_task(hands.status("listening", text or "…"))
+
+    async def push_to_talk_done(u: Utterance) -> None:
+        t = time.perf_counter()
+        text = await u.finish()
+        log(f"push to talk: final {(time.perf_counter() - t) * 1000:.0f} ms after release {u.error or ''}")
+        if text:
+            heard(text, "push to talk")
+        else:
+            resume()
+            await hands.status("error", u.error or "没听清，再说一次")
+
+    async def listen_on() -> None:
+        nonlocal listener
+        if listener:
+            return
+        try:
+            lexicon.see(await hands.observe())
+        except Exception:  # noqa: BLE001 - context is a bonus
+            pass
+        await lexicon.refresh_feishu(log)
+        listener = Listener(cfg, lexicon.corpus, on_speech=pause, on_partial=partial,
+                            on_final=lambda t: heard(t, "listening"), log=log)
+        listener.start()
+        log("always listening: on")
 
     while line := await reader.readline():
         try:
@@ -51,33 +127,40 @@ async def serve() -> None:
         except ValueError:
             continue
         kind = msg.get("type")
-        if kind == "ptt_down":
-            # Talking over a running task interrupts it; the next request
-            # sees what was done (recent-task history).
-            if running and not running.done():
-                running.cancel()
-                log("interrupted by push to talk")
-            utt = Utterance(cfg, partial)
+        if kind == "audio":
+            pcm = base64.b64decode(msg["pcm"])
+            if utt:
+                utt.feed(pcm)
+            elif listener:
+                listener.feed(pcm)
+        elif kind == "ptt_down":
+            pause()
+            utt = Utterance(cfg, lexicon.corpus(), partial)
             utt.start()
-        elif kind == "audio" and utt:
-            utt.feed(base64.b64decode(msg["pcm"]))
         elif kind == "ptt_up" and utt:
-            t_release = time.perf_counter()
             u, utt = utt, None
-            text = await u.finish()
-            log(f"heard ({(time.perf_counter() - t_release) * 1000:.0f} ms after release): {text!r} {u.error or ''}")
-            if not text:
-                await hands.status("error", u.error or "没听清，再说一次")
-            elif STOP_ONLY.match(text):
-                await hands.status("stopped", "已停止")
-            else:
-                start_task(text)
+            asyncio.create_task(push_to_talk_done(u))
+        elif kind == "ptt_cancel" and utt:  # a tap, not a hold (first half of a double tap)
+            utt.cancel()
+            utt = None
+            resume()
+        elif kind == "listen":
+            if msg.get("on"):
+                await listen_on()
+            elif listener:
+                listener.stop()
+                listener = None
+                resume()
+                log("always listening: off")
+        elif kind == "log":
+            log(str(msg.get("text", ""))[:300])
         elif kind == "task":
             start_task(msg.get("text", ""))
         elif kind == "stop":
-            if running and not running.done():
+            if busy():
                 running.cancel()
                 log("stopped by Esc")
+            resume()
 
 
 async def one_task(text: str) -> None:
@@ -92,6 +175,51 @@ async def observe() -> None:
     print(f"\n({len(obs.get('elements', []))} elements, read {obs.get('read_ms')} ms, visited {obs.get('visited')})")
 
 
+async def hotwords() -> None:
+    lex = Lexicon()
+    await lex.refresh_feishu(log)
+    words = lex.hotwords()
+    print(f"{len(words)} hotwords ({len(lex.feishu)} from Feishu, {len(lex.screen)} seen on screen):")
+    print("、".join(words[:200]))
+
+
+async def check() -> None:
+    cfg = config.load()
+    ok = True
+
+    def line(good: bool, what: str, detail: str = "") -> None:
+        nonlocal ok
+        ok = ok and good
+        print(f"{'✓' if good else '✗'} {what}" + (f"：{detail}" if detail else ""))
+
+    line(config.CONF_PATH.is_file(), "配置文件", str(config.CONF_PATH))
+    for role in ("planner", "vision"):
+        spec = cfg[role]
+        if not config.secret(spec["key"]):
+            line(False, f"{role} {spec['model']}", f"缺少 {spec['key']}")
+            continue
+        try:
+            llm = LLM(spec)
+            await llm.json([{"role": "user", "content": '只回复 JSON：{"ok": true}'}], max_tokens=50)
+            line(True, f"{role} {spec['model']}", f"{llm.last_ms:.0f} ms")
+        except Exception as exc:  # noqa: BLE001
+            line(False, f"{role} {spec['model']}", str(exc)[:160])
+    finals: list[str] = []
+    u = Utterance(cfg, None, lambda t: None)
+    u.stream.on_final = finals.append
+    u.start()
+    u.feed(b"\x00\x00" * 16000)
+    await u.finish()
+    line(u.error is None, "豆包语音识别", u.error or "连接正常")
+    try:
+        h = await Hands().call("/health")
+        miss = [n for k, n in (("ax", "辅助功能"), ("screen", "屏幕录制"), ("mic", "麦克风")) if not h.get(k)]
+        line(not miss, "Glide.app 权限", "缺少 " + "、".join(miss) if miss else "辅助功能、屏幕录制、麦克风都已开启")
+    except Exception:  # noqa: BLE001
+        line(False, "Glide.app", "没有在运行（先 make app）")
+    print("全部正常" if ok else "有问题，见上面的 ✗")
+
+
 def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
     if cmd == "serve":
@@ -100,6 +228,10 @@ def main() -> None:
         asyncio.run(one_task(" ".join(sys.argv[2:])))
     elif cmd == "observe":
         asyncio.run(observe())
+    elif cmd == "hotwords":
+        asyncio.run(hotwords())
+    elif cmd == "check":
+        asyncio.run(check())
     else:
         print(__doc__)
 

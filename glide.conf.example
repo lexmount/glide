@@ -1,0 +1,31 @@
+# Glide 配置文件模板。真正的 glide.conf 里有 API key，不进 git（已在 .gitignore 里）。
+# 用法：把拿到的 glide.conf 放在仓库根目录，运行 make app，
+# 它会被安装到 ~/.config/glide/glide.conf（权限 600）。
+
+[keys]
+# TokenHub（https://token-nj.local.lexmount.net/v1）：规划模型和看图模型都走它
+OPENAI_API_KEY = ""
+# LiteLLM（https://litellm.local.lexmount.net/v1）：备用规划模型，可留空
+OPENAI_DECISIONS_API_KEY = ""
+# 豆包语音识别（火山引擎语音控制台：App ID + Access Token，需开通 SeedASR 2.0 流式识别）
+DOUBAO_ASR_APP_ID = ""
+DOUBAO_ASR_ACCESS_TOKEN = ""
+
+# 下面都是可选的，不写就用默认值（brain/glide_brain/config.py 里的 DEFAULTS）。
+
+# 规划模型：读界面元素清单，决定下一步。要快。
+[planner]
+base_url = "https://token-nj.local.lexmount.net/v1"
+key = "OPENAI_API_KEY"
+model = "qwen3.8-flash"
+extra = { reasoning_effort = "none" }
+
+# 看图模型：元素清单不够用、需要截图时才用。
+[vision]
+base_url = "https://token-nj.local.lexmount.net/v1"
+key = "OPENAI_API_KEY"
+model = "gpt-6-luna"
+extra = { reasoning_effort = "low" }
+
+# [asr]
+# end_window_ms = 700   # 停顿多久算一句话说完

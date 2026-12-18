@@ -2,7 +2,8 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 
-// Glide.app: menu-bar app. Hold Right Option to talk, Esc twice to stop.
+// Glide.app: menu-bar app. Hold Right Option to talk, tap it twice to keep
+// listening (speaking then interrupts whatever is running), Esc twice to stop.
 // It starts the Python brain and serves it on 127.0.0.1 (session file below).
 
 let supportDir = FileManager.default.homeDirectoryForCurrentUser
@@ -19,6 +20,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var brain: Process?
     var brainIn: FileHandle?
     var talking = false
+    var listening = false
+    var optionDown = false
+    var optionDownAt = Date.distantPast
+    var lastTap = Date.distantPast
+    let listenItem = NSMenuItem(title: "常听模式（连按两下右 Option）", action: #selector(toggleListening), keyEquivalent: "")
     var lastEsc = Date.distantPast
     let token = UUID().uuidString
     let port: UInt16 = 8777
@@ -28,6 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         status.button?.title = "◉"
         let menu = NSMenu()
         menu.addItem(withTitle: "输入任务…", action: #selector(askTask), keyEquivalent: "")
+        listenItem.target = self
+        menu.addItem(listenItem)
         menu.addItem(withTitle: "检查权限", action: #selector(checkPerms), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Glide", action: #selector(quit), keyEquivalent: "q")
@@ -40,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startBrain()
         installKeys()
         mic.onChunk = { [weak self] d in self?.toBrain(["type": "audio", "pcm": d.base64EncodedString()]) }
+        mic.onInfo = { [weak self] s in self?.toBrain(["type": "log", "text": s]) }
         checkPerms()
     }
 
@@ -85,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try p.run()
             brain = p
             brainIn = inPipe.fileHandleForWriting
+            if listening { toBrain(["type": "listen", "on": true]) }  // brain restarted
         } catch {
             overlay.show(state: "error", text: "大脑启动失败：\(error.localizedDescription)", steps: nil)
         }
@@ -103,18 +113,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] e in self?.keyDown(e) }
     }
 
+    // Hold Right Option: push to talk. Tap it twice: always listening on/off.
     func flags(_ e: NSEvent) {
         guard e.keyCode == 61 else { return }  // right option
         let down = e.modifierFlags.contains(.option)
-        if down && !talking {
-            talking = true
-            toBrain(["type": "ptt_down"])
-            mic.start()
-            overlay.show(state: "listening", text: "…", steps: [])
-        } else if !down && talking {
-            talking = false
-            mic.stop()
-            toBrain(["type": "ptt_up"])
+        if down && !optionDown {
+            optionDown = true
+            optionDownAt = Date()
+            if !listening {
+                talking = true
+                toBrain(["type": "ptt_down"])
+                mic.start()
+                overlay.show(state: "listening", text: "…", steps: [])
+            }
+        } else if !down && optionDown {
+            optionDown = false
+            let tap = Date().timeIntervalSince(optionDownAt) < 0.3
+            if talking {
+                talking = false
+                if !listening { mic.stop() }
+                toBrain(["type": tap ? "ptt_cancel" : "ptt_up"])
+            }
+            guard tap else { return }
+            if Date().timeIntervalSince(lastTap) < 0.5 {
+                lastTap = .distantPast
+                setListening(!listening)
+            } else {
+                lastTap = Date()
+            }
+        }
+    }
+
+    @objc func toggleListening() { setListening(!listening) }
+
+    func setListening(_ on: Bool) {
+        listening = on
+        if on { mic.start() } else { mic.stop() }
+        toBrain(["type": "listen", "on": on])
+        status.button?.title = on ? "◉ 听" : "◉"
+        listenItem.state = on ? .on : .off
+        overlay.show(state: on ? "listening" : "stopped",
+                     text: on ? "常听已开启：直接说话，说话会打断正在做的事；连按两下右 Option 关闭" : "常听已关闭",
+                     steps: [])
+        if on {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let self, self.listening else { return }
+                self.overlay.show(state: "idle", text: "常听中", steps: nil)
+            }
         }
     }
 
@@ -167,6 +212,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let steps = b["steps"] as? [String]
             await MainActor.run { overlay.show(state: b["state"] as? String ?? "idle", text: b["text"] as? String, steps: steps) }
             return ["ok": true]
+        case "/listen":
+            let on = b["on"] as? Bool ?? false
+            await MainActor.run { setListening(on) }
+            return ["ok": true, "listening": on]
         case "/task":
             toBrain(["type": "task", "text": b["text"] as? String ?? ""])
             return ["ok": true]
@@ -249,7 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !axOK { missing.append("辅助功能") }
         if !scOK { missing.append("屏幕录制") }
         overlay.show(state: missing.isEmpty ? "idle" : "error",
-                     text: missing.isEmpty ? "就绪：按住右 Option 说话，连按两下 Esc 停止" : "缺少权限：" + missing.joined(separator: "、"),
+                     text: missing.isEmpty ? "就绪：按住右 Option 说话，连按两下右 Option 常听，连按两下 Esc 停止" : "缺少权限：" + missing.joined(separator: "、"),
                      steps: nil)
     }
 
@@ -260,6 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+signal(SIGPIPE, SIG_IGN)  // writing to a brain that just exited must not kill the app
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
