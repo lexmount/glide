@@ -960,7 +960,9 @@ class RealtimeFront:
                 # Shortcuts alone (cmd+w, cmd+t…) do what they say; checking them
                 # only invites false alarms (two tabs with the same title).
                 only_keys = all(x.startswith("按 ") for x in self.steps)
-                if self.steps and not only_keys and self.rt.get("verify", True):
+                # Nothing happened when every step failed (no such app): nothing to check.
+                all_failed = all("失败" in x for x in self.steps)
+                if self.steps and not only_keys and not all_failed and self.rt.get("verify", True):
                     asyncio.create_task(self._verify(self.request, list(self.steps), finished, self.turn))
                 return
             self.rounds += 1
@@ -1014,7 +1016,7 @@ class RealtimeFront:
     async def _verify(self, request: str, steps: list[str], claim: str, turn: int) -> None:
         """Slow check after a task with real actions: does the screen agree with
         what Glide told the user? If not, correct the message (no more actions)."""
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.8)  # let the app finish drawing (WeChat paints a chat late)
         try:
             obs = await self.hands.observe(screenshot=True)
             shot = obs.get("screenshot")
@@ -1022,19 +1024,22 @@ class RealtimeFront:
                 return
             prompt = (f"用户的要求：{request}\n动作前最前面的 App：{getattr(self, 'before', '-')}\n"
                       f"助手做了：{'；'.join(steps)}\n助手告诉用户：{claim}\n"
-                      f"现在最前面的 App：{obs.get('app')}，窗口：{obs.get('window') or '-'}（截图是整个屏幕，后面可能露出别的 App）。\n"
+                      f"现在最前面的 App：{obs.get('app')}，窗口：{obs.get('window') or '-'}（截图是整个屏幕，后面可能露出别的 App；屏幕上方深色的“LumaDive”悬浮条和 Glide 输入条是常驻的工具条，与任务无关，忽略）。\n"
                       "判断助手的结论是否被截图明确推翻：只看用户要求的核心结果（做成了/没做成、答案数值），忽略空格、标点、措辞；"
                       "只按要求本身判断（例如关掉一个标签页不要求窗口消失；关掉标签页/窗口后显示的是另一个标签页或后面别的窗口是正常的，只看被关的那个（动作前的那个）是否还在；打开聊天不要求有新消息；但打开某人/某群的聊天，聊天标题必须是这个人/群，打开的是 AI 助手、AI 对话（豆包工作、“AI 生成可能有误”）或别的会话就是没做成，哪怕 AI 对话的标题同名）。"
                       "只有截图清楚显示结果和结论相反时才 agree=false；看不到、看不清或无法判断时一律 agree=true。"
                       "先看清再判断。只回复 JSON：{\"seen\": \"截图里和要求相关的关键事实（如聊天窗口顶部的会话名、输入框内容、显示的结果）\", "
                       "\"agree\": true/false, \"say\": \"agree=false 时，一句话说清实际结果\"}")
-            r = await self.checker.json([{"role": "user", "content": [
+            # The stronger vision model: this runs after the reply, so its extra
+            # second costs nothing, and a wrong "更正" is worse than none.
+            checker = self.vision if self.rt.get("verify_strong", True) else self.checker
+            r = await checker.json([{"role": "user", "content": [
                 {"type": "text", "text": prompt},
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}}]}], max_tokens=200)
         except Exception as exc:  # noqa: BLE001 - a check is a bonus
             self.log(f"realtime: verify failed: {exc}")
             return
-        self.log(f"realtime: verify {json.dumps(r, ensure_ascii=False)[:200]} ({self.checker.last_ms:.0f} ms)")
+        self.log(f"realtime: verify {json.dumps(r, ensure_ascii=False)[:200]} ({checker.last_ms:.0f} ms)")
         if r.get("agree") is False and r.get("say") and turn == self.turn:
             say = str(r["say"])[:120]
             self.outbox.put_nowait(_ev("conversation.item.create", item={
