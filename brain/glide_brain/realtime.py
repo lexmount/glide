@@ -115,6 +115,8 @@ class RealtimeFront:
         self.lexicon = lexicon
         self.caption = caption  # what speech recognition heard, for the overlay
         self.vision = LLM(cfg["vision"])
+        self.checker = LLM(cfg["planner"])  # fast vision model that checks the claimed result
+        self.request = ""
         self.resample = Resampler()
         self.ws = None
         self.task: asyncio.Task | None = None
@@ -333,6 +335,7 @@ class RealtimeFront:
         self.interrupt()
         self.rounds, self.steps, self.t_first_action, self.recent_ops = 0, [], 0.0, []
         self.t_stop = t
+        self.request = text
         await self.hands.status("thinking", text, [])
         await self._observe(fresh_s=2.0)
         self.outbox.put_nowait(_ev("conversation.item.create", item={
@@ -390,6 +393,7 @@ class RealtimeFront:
             self.log("realtime: speech stopped")
         elif kind == "input_audio_buffer.committed":
             self.t_commit = time.perf_counter()
+            self.request = self.caption()
             self.rounds = 0
             self.steps = [x for x in self.steps if x.endswith("（边听边做）")] if self.early_opened else []
             self.recent_ops = []
@@ -603,6 +607,13 @@ class RealtimeFront:
                     answered.add(c["call_id"])
                     continue
                 label = describe(op, self.obs)
+                risky = self._risky(op)
+                if risky and self.rt.get("confirm_s", 2.5):
+                    # Like Skydive: pause before what cannot be undone; Esc or speaking cancels.
+                    self.log(f"realtime: pausing before {risky}")
+                    await self.hands.status("acting", f"即将{risky}，{self.rt.get('confirm_s', 2.5)} 秒后执行（Esc 或说“停”取消）",
+                                            self.steps + [label])
+                    await asyncio.sleep(float(self.rt.get("confirm_s", 2.5)))
                 await self.hands.status("acting", self.caption() or label, self.steps + [label])
                 if not self.t_first_action:
                     self.t_first_action = time.perf_counter()
@@ -612,7 +623,7 @@ class RealtimeFront:
                 self.recent_ops = (self.recent_ops + [sig])[-4:]
                 ok = r.get("ok")
                 self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
-                self.log(f"realtime: {name} {json.dumps(a, ensure_ascii=False)[:120]} -> {'ok' if ok else r.get('error')}")
+                self.log(f"realtime: {name} {json.dumps(a, ensure_ascii=False)[:120]} [{label}] -> {'ok' if ok else r.get('error')}")
                 self._output(c["call_id"], "成功" if ok else f"失败：{r.get('error')}")
                 answered.add(c["call_id"])
                 changed = True
@@ -629,6 +640,8 @@ class RealtimeFront:
                 self.log(f"realtime: done in {secs:.1f} s after speech end, {self.rounds + 1} round(s): {finished}")
                 await self.hands.status("done", finished, self.steps)
                 asyncio.create_task(self.speak(finished))
+                if self.steps and self.rt.get("verify", True):
+                    asyncio.create_task(self._verify(self.request, list(self.steps), finished, self.turn))
                 return
             self.rounds += 1
             if self.rounds >= int(self.rt.get("max_rounds", 12)):
@@ -642,6 +655,53 @@ class RealtimeFront:
                 if c["call_id"] not in answered:
                     self._output(c["call_id"], "被用户打断，没有执行")
             raise
+
+    SEND_APPS = ("飞书", "lark", "feishu", "微信", "wechat", "企业微信", "钉钉", "邮件", "mail", "信息", "messages",
+                 "slack", "outlook", "qq")
+
+    def _risky(self, op: dict) -> str | None:
+        """What an action would do that cannot be taken back, if anything."""
+        app = (self.obs.get("app") or "").lower()
+        if op.get("op") == "type" and op.get("enter") and any(a in app for a in self.SEND_APPS):
+            t = op.get("text", "")
+            return f"发送「{t[:20]}{'…' if len(t) > 20 else ''}」"
+        if op.get("op") in ("press", "click") and op.get("id") is not None:
+            name = next((e.get("name") or "" for e in self.obs.get("elements", []) if e["id"] == op["id"]), "")
+            for word, what in (("发送", "发送"), ("Send", "发送"), ("删除", "删除"), ("Delete", "删除"),
+                               ("永久", "永久删除"), ("支付", "支付"), ("付款", "付款"), ("购买", "购买")):
+                if word in name and len(name) <= 12:
+                    return f"点击「{name}」（{what}）"
+        if op.get("op") == "key" and op.get("combo", "").lower() in ("return", "enter", "cmd+return", "cmd+enter") \
+                and any(a in app for a in self.SEND_APPS) and self.steps and "输入" in self.steps[-1]:
+            return "发送刚输入的内容"
+        return None
+
+    async def _verify(self, request: str, steps: list[str], claim: str, turn: int) -> None:
+        """Slow check after a task with real actions: does the screen agree with
+        what Glide told the user? If not, correct the message (no more actions)."""
+        await asyncio.sleep(0.4)
+        try:
+            obs = await self.hands.observe(screenshot=True)
+            shot = obs.get("screenshot")
+            if not shot or turn != self.turn:
+                return
+            prompt = (f"用户的要求：{request}\n助手做了：{'；'.join(steps)}\n助手告诉用户：{claim}\n"
+                      f"现在最前面的 App：{obs.get('app')}，窗口：{obs.get('window') or '-'}（截图是整个屏幕，后面可能露出别的 App）。\n"
+                      "判断助手的结论是否被截图明确推翻：只看核心结果（做成了/没做成、答案数值），忽略空格、标点、措辞。"
+                      "只有截图清楚显示结果和结论相反时才 agree=false；看不到、看不清或无法判断时一律 agree=true。"
+                      "只回复 JSON：{\"agree\": true/false, \"say\": \"agree=false 时，一句话说清实际结果\"}")
+            r = await self.checker.json([{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}}]}], max_tokens=200)
+        except Exception as exc:  # noqa: BLE001 - a check is a bonus
+            self.log(f"realtime: verify failed: {exc}")
+            return
+        self.log(f"realtime: verify {json.dumps(r, ensure_ascii=False)[:200]} ({self.checker.last_ms:.0f} ms)")
+        if r.get("agree") is False and r.get("say") and turn == self.turn:
+            say = str(r["say"])[:120]
+            self.outbox.put_nowait(_ev("conversation.item.create", item={
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": f"（核查：{say}）"}]}))
+            await self.hands.status("done", "更正：" + say, steps)
 
     async def _look(self, question: str) -> str:
         s = self.shot
