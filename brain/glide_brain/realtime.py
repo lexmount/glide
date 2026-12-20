@@ -154,6 +154,7 @@ class RealtimeFront:
         self.want_image = False
         self.retry_turn = -1
         self.done_n = 0
+        self.failed_once = False
         self.voice: asyncio.subprocess.Process | None = None
         self.speaking = False  # the mic is not forwarded while Glide talks
         self.last_said = ""
@@ -435,7 +436,18 @@ class RealtimeFront:
                 if calls:  # every call needs an answer before the model is asked again
                     for c in calls:
                         self._output(c["call_id"], "被用户打断，没有执行")
+                if r.get("status") in ("failed", "incomplete") and self.asked_turn == self.turn:
+                    # A gateway/model failure, not ours: ask once more, then say so.
+                    self.log(f"realtime: response {r.get('status')}: {json.dumps(r.get('status_details'), ensure_ascii=False)[:200]}")
+                    if not self.failed_once:
+                        self.failed_once = True
+                        await asyncio.sleep(0.5)
+                        self._ask()
+                    else:
+                        self.failed_once = False
+                        await self.hands.status("error", "模型出错了，请再说一次", self.steps)
                 return
+            self.failed_once = False
             said = []
             for o in r.get("output") or []:
                 if o.get("type") == "message":
@@ -459,7 +471,7 @@ class RealtimeFront:
         if fresh_s and self.obs_item and time.perf_counter() - self.obs_at < fresh_s and self.obs_at > self.t_last_act:
             return
         try:
-            obs = await self.hands.observe(screenshot=True)
+            obs = await self._observe_safely()
         except Exception as exc:  # noqa: BLE001
             self.log(f"realtime: observe failed: {exc}")
             return
@@ -476,6 +488,19 @@ class RealtimeFront:
                      or same_list)
         self.want_image = False
         self._put_obs(obs, image=image)
+
+    async def _observe_safely(self) -> dict:
+        """An observation that never hangs the task: 8 s, then once more
+        without a screenshot, then the last one we have."""
+        try:
+            return await asyncio.wait_for(self.hands.observe(screenshot=True), 8)
+        except (TimeoutError, asyncio.TimeoutError):
+            self.log("realtime: observe took over 8 s, retrying without screenshot")
+        try:
+            return await asyncio.wait_for(self.hands.observe(screenshot=False), 5)
+        except (TimeoutError, asyncio.TimeoutError):
+            self.log("realtime: observe timed out again, using the previous screen")
+            return dict(self.obs or {})
 
     @staticmethod
     def _sig(obs: dict) -> tuple:
@@ -651,6 +676,8 @@ class RealtimeFront:
                     a = json.loads(c.get("arguments") or "{}")
                 except ValueError:
                     a = {}
+                if name in ("done", "wait", "look", "look_closely"):
+                    self.log(f"realtime: {name} {json.dumps(a, ensure_ascii=False)[:100]}")
                 if name == "done":
                     finished = str(a.get("say") or text or "完成了")
                     self._output(c["call_id"], "ok")
@@ -689,7 +716,7 @@ class RealtimeFront:
                 if risky and self.rt.get("confirm_s", 2.5):
                     # Like Skydive: pause before what cannot be undone; Esc or speaking cancels.
                     self.log(f"realtime: pausing before {risky}")
-                    await self.hands.status("acting", f"即将{risky}，{self.rt.get('confirm_s', 2.5)} 秒后执行（Esc 或说“停”取消）",
+                    await self.hands.status("acting", f"即将{risky} · Esc 取消",
                                             self.steps + [label])
                     await asyncio.sleep(float(self.rt.get("confirm_s", 2.5)))
                 await self.hands.status("acting", self.caption() or label, self.steps + [label])
@@ -733,6 +760,13 @@ class RealtimeFront:
                 if c["call_id"] not in answered:
                     self._output(c["call_id"], "被用户打断，没有执行")
             raise
+        except Exception as exc:  # noqa: BLE001 - never leave a task hanging silently
+            import traceback
+            self.log("realtime: execute crashed: " + "".join(traceback.format_exception(exc))[-800:])
+            for c in calls:
+                if c["call_id"] not in answered:
+                    self._output(c["call_id"], f"出错：{exc}"[:200])
+            await self.hands.status("error", f"出错了：{exc}"[:80], self.steps)
 
     SEND_APPS = ("飞书", "lark", "feishu", "微信", "wechat", "企业微信", "钉钉", "邮件", "mail", "信息", "messages",
                  "slack", "outlook", "qq")
@@ -742,7 +776,7 @@ class RealtimeFront:
         app = (self.obs.get("app") or "").lower()
         if op.get("op") == "type" and op.get("enter") and any(a in app for a in self.SEND_APPS):
             t = op.get("text", "")
-            return f"发送「{t[:20]}{'…' if len(t) > 20 else ''}」"
+            return f"发送「{t[:12]}{'…' if len(t) > 12 else ''}」"
         if op.get("op") in ("press", "click") and op.get("id") is not None:
             name = next((e.get("name") or "" for e in self.obs.get("elements", []) if e["id"] == op["id"]), "")
             for word, what in (("发送", "发送"), ("Send", "发送"), ("删除", "删除"), ("Delete", "删除"),
