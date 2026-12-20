@@ -379,7 +379,7 @@ class RealtimeFront:
         # in the bar's card.
         text = EMOJI.sub("", text)
         first = re.split(r"(?<=[。！？!?；;])", text.strip())[0]
-        if len(first) > 24:
+        if len(first) > 40:
             first = "好了，结果在浮窗里。"
         text = first
         self.hush()
