@@ -1,0 +1,73 @@
+"""Run typed requests through a second brain (serve) against the running
+Glide.app and report each outcome and timing. It operates the real desktop:
+keep hands off while it runs.
+
+    brain/.venv/bin/python tests/scenarios.py [name ...]
+"""
+import json, re, subprocess, sys, threading, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+END = re.compile(r"realtime: (done in|said|not a command|instant open)|步数用完|realtime error|Traceback")
+
+# name: list of (request, max seconds, regex the final log line must match or None)
+SCENARIOS = {
+    "open": [("打开计算器", 25, r"done in")],
+    "calc": [("打开计算器，算一下 12 乘以 34 等于多少，告诉我结果", 60, r"408")],
+    "textedit": [("打开文本编辑，新建一个文档，写上：你好 Glide", 60, r"done in"),
+                 ("把刚才写的改成：你好世界", 60, r"done in")],
+    "read": [("打开 Safari，搜索 OpenAI Skydive", 60, r"done in"),
+             ("搜索结果第一条的标题是什么", 40, r"done in|said")],
+    "missing": [("打开一个叫 Zxqwerty 的应用", 40, r"done in|said")],
+    "chat": [("唉今天好累啊", 20, r"not a command|said")],
+    "stop": [("打开备忘录，然后写一首很长的诗", 6, None), ("@stop", 5, None)],
+    "scroll": [("打开 Safari，往下滚一点", 40, r"done in")],
+}
+
+
+def main(names):
+    p = subprocess.Popen([str(ROOT / "brain/.venv/bin/python"), "-m", "glide_brain", "serve"], cwd=ROOT / "brain",
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines = []
+    threading.Thread(target=lambda: [lines.append(l.rstrip()) for l in p.stdout], daemon=True).start()
+    while not any("realtime: connected" in l for l in lines):
+        time.sleep(0.2)
+    results = []
+    for name in names:
+        for req, limit, want in SCENARIOS[name]:
+            start = len(lines)
+            t = time.time()
+            if req == "@stop":
+                p.stdin.write(json.dumps({"type": "stop"}) + "\n"); p.stdin.flush()
+                time.sleep(limit)
+                after = [l for l in lines[start:] if "realtime: " in l and ("-> " in l or "done in" in l)]
+                results.append((name, "停止", "ok" if not after else "动作在停止后仍执行", time.time() - t, after[-1:] or [""]))
+                continue
+            p.stdin.write(json.dumps({"type": "task", "text": req}) + "\n"); p.stdin.flush()
+            last = ""
+            while time.time() - t < limit:
+                new = lines[start:]
+                hit = [l for l in new if END.search(l)]
+                if hit:
+                    last = hit[-1]; break
+                time.sleep(0.2)
+            ok = "timeout" if not last and want else ("ok" if (want is None or re.search(want, last)) else "fail")
+            if want is None:
+                ok = "ok"
+            first = next((l for l in lines[start:] if "first action" in l), "")
+            results.append((name, req, ok, time.time() - t, [first, last]))
+            time.sleep(1.5)
+    p.terminate()
+    print("\n==== RESULTS")
+    for name, req, ok, secs, info in results:
+        print(f"[{ok:7s}] {name:9s} {secs:5.1f}s  {req}")
+        for i in info:
+            if i:
+                print("            ", i[:220])
+    log = ROOT / "tests/last_run.log"
+    log.write_text("\n".join(lines))
+    print(f"full log: {log}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:] or list(SCENARIOS))

@@ -8,3 +8,4 @@ glide.conf
 *.conf
 !glide.conf.example
 .DS_Store
+tests/last_run.log
