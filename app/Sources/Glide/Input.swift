@@ -117,15 +117,28 @@ enum Input {
     /// Types any text (Chinese included, whatever the input method) by
     /// pasting it, then puts the user's clipboard back.
     static func paste(_ text: String) {
+        guard !text.isEmpty else { return }
         let pb = NSPasteboard.general
-        let saved = pb.string(forType: .string)
+        // Save everything on the clipboard (an image from capture_window too),
+        // not just its text, and put it back afterwards.
+        let saved: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
+            var d: [NSPasteboard.PasteboardType: Data] = [:]
+            for t in item.types { if let v = item.data(forType: t) { d[t] = v } }
+            return d
+        }
         pb.clearContents()
         pb.setString(text, forType: .string)
+        let mine = pb.changeCount
         usleep(40_000)
         _ = key("cmd+v")
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) {
-            if let s = saved { pb.clearContents(); pb.setString(s, forType: .string) }
-        }
+        usleep(500_000)
+        guard pb.changeCount == mine, !saved.isEmpty else { return }
+        pb.clearContents()
+        pb.writeObjects(saved.map { d -> NSPasteboardItem in
+            let item = NSPasteboardItem()
+            for (t, v) in d { item.setData(v, forType: t) }
+            return item
+        })
     }
 
     /// Activates a running app by name, else launches it by name.

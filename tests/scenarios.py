@@ -28,6 +28,10 @@ SCENARIOS = {
     "cancelsend": [("打开飞书，打开和王枫的聊天，发一句：这条不应该发出去", 60, "@stopwhen:pausing before")],
     "point": [("打开计算器，在屏幕上圈出等号按钮在哪", 40, r"done in")],
     "teach": [("教我怎么在备忘录里新建一条笔记", 40, r"done in")],
+    "webqa": [("打开 Safari，查一下星际争霸重制版需要多少硬盘空间，告诉我", 90, r"done in")],
+    "write": [("在备忘录里新建一条，写一段三句话的周末计划", 70, r"done in"),
+              ("再润色一下，写长一点", 70, r"done in")],
+    "wechat": [("打开微信，打开文件传输助手的聊天，不要发消息", 70, r"done in")],
     "shot": [("把计算器的窗口截图，发到飞书里和王枫的聊天", 80, r"done in")],
 }
 
@@ -73,7 +77,7 @@ def main(names):
                 ok = "ok"
             first = next((l for l in lines[start:] if "first action" in l), "")
             results.append((name, req, ok, time.time() - t, [first, last]))
-            time.sleep(1.5)
+            time.sleep(3.5)
     p.terminate()
     print("\n==== RESULTS")
     for name, req, ok, secs, info in results:

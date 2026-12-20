@@ -44,12 +44,13 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的语音助手。麦
 2. 打开 App、搜索、进入聊天、打开菜单这类会让界面变化的操作之后，先停下等新的屏幕，再继续。
 3. 飞书搜索联系人或群用快捷键 cmd+k。发消息：先进入和对方的聊天，确认标题是对方名字，再 type_text 输入并 enter=true。
 4. 每个动作只做一次。做完看新截图：界面没明显变化不代表失败（比如新建的备忘录可能已在列表顶部），先判断再决定，不要重复点同一个按钮。备忘录新建用 key cmd+n。
-5. 撤回飞书消息：right_click 自己刚发的那条消息，再点“撤回”。
-6. 写作类要求（润色、加长）由你写出完整文字，用 type_text 配合 replace=true 替换原文。
-7. 用户问“在哪里/怎么做/圈出来/指给我看”时，用 point_at 在屏幕上圈出来并配说明，自己不要点击要圈的东西。相关 App 没在最前面时，先 open_app 打开它，等新屏幕再圈。教多步操作时只圈第一步要点的按钮，done 的 say 里说清后续步骤。
-8. 计算器：先 key esc 清零，再 type_text 输入算式（如 "12*34="）并 keystrokes=true，然后从新屏幕读结果。不要逐个点按钮。
-9. 人名、群名可能是同音字，以屏幕上读音相近的为准。
-10. 不要退出 App、关闭窗口、删除文件，除非用户明确要求。"""
+5. 发截图/图片给某人：capture_window 截图 → 进入和对方的聊天并确认标题是对方 → 点消息输入框 → key cmd+v → 等新屏幕确认输入框里出现了图片 → key return 发送。不要往输入框里先输空格。
+6. 撤回飞书消息：right_click 自己刚发的那条消息，再点“撤回”。
+7. 写作类要求（润色、加长）由你写出完整文字，用 type_text 配合 replace=true 替换原文。
+8. 用户问“在哪里/怎么做/圈出来/指给我看”时，用 point_at 在屏幕上圈出来并配说明，自己不要点击要圈的东西。相关 App 没在最前面时，先 open_app 打开它，等新屏幕再圈。教多步操作时只圈第一步要点的按钮，done 的 say 里说清后续步骤。
+9. 计算器：先 key esc 清零，再 type_text 输入算式（如 "12*34="）并 keystrokes=true，然后从新屏幕读结果。不要逐个点按钮。
+10. 人名、群名可能是同音字，以屏幕上读音相近的为准。
+11. 不要退出 App、关闭窗口、删除文件，除非用户明确要求。"""
 
 
 # Apps that may be opened from half a sentence, before the model is asked
@@ -146,6 +147,7 @@ class RealtimeFront:
         self.turn = 0  # bumped whenever the user starts talking
         self.asked_turn = -1  # turn of the response requested last
         self.t_ask = 0.0
+        self.ask_n = 0
         self.voice: asyncio.subprocess.Process | None = None
         self.speaking = False  # the mic is not forwarded while Glide talks
         self.last_said = ""
@@ -529,10 +531,29 @@ class RealtimeFront:
         asyncio.create_task(self.hands.status("thinking", self.caption() or "…", []))
         self._ask()
 
-    def _ask(self) -> None:
+    def _ask(self, retry: bool = True) -> None:
         self.obs_consumed = True
         self.asked_turn = self.turn
         self.t_ask = time.perf_counter()
+        self.ask_n += 1
+        n, turn = self.ask_n, self.turn
+
+        async def watchdog() -> None:
+            # The gateway sometimes sits on a response for 30+ s; give up on it
+            # and ask again once.
+            await asyncio.sleep(float(self.rt.get("response_timeout_s", 12)))
+            if self.ask_n == n and self.turn == turn and self.response_active:
+                self.log(f"realtime: response took over {self.rt.get('response_timeout_s', 12)} s, retrying")
+                self.turn += 1  # drop the stuck answer if it still arrives
+                self.outbox.put_nowait(_ev("response.cancel"))
+                await asyncio.sleep(0.3)
+                if retry:
+                    self.response_active = False
+                    self._ask(retry=False)
+                else:
+                    await self.hands.status("error", "模型响应太慢，请再说一次", self.steps)
+
+        asyncio.create_task(watchdog())
         self.outbox.put_nowait(_ev("response.create"))
 
     # -- actions ----------------------------------------------------------
@@ -694,7 +715,8 @@ class RealtimeFront:
                 if word in name and len(name) <= 12:
                     return f"点击「{name}」（{what}）"
         if op.get("op") == "key" and op.get("combo", "").lower() in ("return", "enter", "cmd+return", "cmd+enter") \
-                and any(a in app for a in self.SEND_APPS) and self.steps and "输入" in self.steps[-1]:
+                and any(a in app for a in self.SEND_APPS) and self.steps and \
+                ("输入" in self.steps[-1] or "cmd+v" in self.steps[-1]):
             return "发送刚输入的内容"
         return None
 
