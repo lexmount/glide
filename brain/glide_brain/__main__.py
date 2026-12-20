@@ -269,6 +269,18 @@ async def check() -> None:
             line(True, f"{role} {spec['model']}", f"{llm.last_ms:.0f} ms")
         except Exception as exc:  # noqa: BLE001
             line(False, f"{role} {spec['model']}", str(exc)[:160])
+    rt = cfg["realtime"]
+    if rt.get("enabled"):
+        import websockets
+        t0 = time.perf_counter()
+        try:
+            async with websockets.connect(f"{rt['url']}?model={rt['model']}", proxy=None, open_timeout=10,
+                                          additional_headers={"Authorization": "Bearer " + (config.secret(rt["key"]) or "")}) as ws:
+                ev = json.loads(await asyncio.wait_for(ws.recv(), 10))
+            line(ev.get("type") == "session.created", f"realtime {rt['model']}",
+                 f"{(time.perf_counter() - t0) * 1000:.0f} ms" if ev.get("type") == "session.created" else str(ev)[:120])
+        except Exception as exc:  # noqa: BLE001
+            line(False, f"realtime {rt['model']}", f"{type(exc).__name__}: {exc}"[:160])
     finals: list[str] = []
     u = Utterance(cfg, None, lambda t: None)
     u.stream.on_final = finals.append
