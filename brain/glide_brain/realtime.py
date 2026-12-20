@@ -1,0 +1,537 @@
+"""Always-listening mode on a realtime model (gpt-realtime over WebSocket).
+
+The microphone streams straight into one realtime session. The server finds
+where you start and stop talking. When you start, whatever Glide is doing
+stops before its next action and a fresh observation (screenshot + element
+list) goes into the conversation; when you stop, the model answers with tool
+calls. Glide runs them, sends back the results and a new observation, and
+asks again until the model calls `done`. Because everything stays in one
+conversation, "不对，撤回" or "再长一点" refer back on their own.
+
+Only the newest observation is kept in the conversation: older screenshots
+are deleted, so the context does not grow with every step."""
+
+from __future__ import annotations
+
+import array
+import re
+import asyncio
+import base64
+import json
+import time
+
+import websockets
+
+from . import config
+from .agent import describe, fmt_obs
+from .hands import Hands
+from .llm import LLM
+
+INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的语音助手。麦克风一直开着。
+对话里会给你当前屏幕：截图，以及最前面 App 的界面元素清单（编号、角色、名称、截图像素坐标）。
+
+用户说的是让你做事：直接调用工具，调用前不要输出任何文字（不要说“好的，我来…”），也不要问“要不要”。一次可以调用多个互不影响的工具。
+每次工具执行完，你会收到结果和新的屏幕，再决定下一步；全部做完时调用 done，say 用一句不超过 20 个字的中文告诉用户结果；回答问题时可以长一些。
+如果最后一个动作执行完任务就一定完成了（打开 App、进入某个聊天、切换窗口、按快捷键），在同一次回复里紧接着调用 done，不要再等新屏幕确认；需要看结果才能回答或判断的（搜索后要读答案、找不准的目标）才等新屏幕。
+用户问屏幕上的内容：截图能看清就直接 done 回答；图片里的细节看不清时，用 look_closely 让看图模型帮你看。
+你的回复会被朗读出来，麦克风可能录到一部分：听到和你上一句回复相同或相近的话时，那是你自己的声音，什么都不做。
+用户不是在对你说话（和别人聊天、自言自语、感叹、只说了半句）：什么工具都不调用，也不要回复任何文字。
+用户在你做事时说“停/算了”：调用 done，say 为“已停止”。说“不对，改成…/撤回/再长一点”：结合刚才做过的事继续操作。
+
+操作规则：
+1. 界面元素清单里有的东西用 press 按编号点，最准；清单里没有的才用 click 按截图坐标点。不要编造编号。
+2. 打开 App、搜索、进入聊天、打开菜单这类会让界面变化的操作之后，先停下等新的屏幕，再继续。
+3. 飞书搜索联系人或群用快捷键 cmd+k。发消息：先进入和对方的聊天，确认标题是对方名字，再 type_text 输入并 enter=true。
+4. 每个动作只做一次。做完看新截图：界面没明显变化不代表失败（比如新建的备忘录可能已在列表顶部），先判断再决定，不要重复点同一个按钮。备忘录新建用 key cmd+n。
+5. 撤回飞书消息：right_click 自己刚发的那条消息，再点“撤回”。
+6. 写作类要求（润色、加长）由你写出完整文字，用 type_text 配合 replace=true 替换原文。
+7. 人名、群名可能是同音字，以屏幕上读音相近的为准。
+8. 不要退出 App、关闭窗口、删除文件，除非用户明确要求。"""
+
+
+# Apps that may be opened from half a sentence, before the model is asked
+# (plus whatever is running). Only opening is done early: it is safe and
+# reversible, and it is what most requests start with.
+KNOWN_APPS = ["飞书", "Lark", "备忘录", "Safari", "Chrome", "Google Chrome", "微信", "企业微信", "钉钉", "访达",
+              "Finder", "系统设置", "日历", "提醒事项", "邮件", "信息", "音乐", "照片", "预览", "终端", "计算器",
+              "Terminal", "Cursor", "Xcode", "Notion", "Slack", "Zoom", "腾讯会议", "QQ", "网易云音乐", "Keynote",
+              "Pages", "Numbers", "Word", "Excel", "PowerPoint", "iTerm", "文本编辑", "地图", "天气"]
+OPEN_VERB = re.compile(r"(?:打开|切到|切换到|回到|开一下|启动)\s*([^\s，,。！？!?、]{1,16})")
+
+
+def _tool(name: str, desc: str, props: dict, req: list[str]) -> dict:
+    return {"type": "function", "name": name, "description": desc,
+            "parameters": {"type": "object", "properties": props, "required": req}}
+
+
+_INT, _STR, _BOOL = {"type": "integer"}, {"type": "string"}, {"type": "boolean"}
+TOOLS = [
+    _tool("press", "点击/按下元素清单里编号为 id 的元素", {"id": _INT}, ["id"]),
+    _tool("click", "点击截图上的像素坐标（清单里没有的东西才用）；double=true 双击",
+          {"x": _INT, "y": _INT, "double": _BOOL}, ["x", "y"]),
+    _tool("right_click", "右键点击：给 id，或给截图坐标 x,y", {"id": _INT, "x": _INT, "y": _INT}, []),
+    _tool("type_text", "输入文字。给 id 会先点进那个输入框；enter=true 输入后回车；replace=true 先清空原内容",
+          {"text": _STR, "id": _INT, "enter": _BOOL, "replace": _BOOL}, ["text"]),
+    _tool("key", "快捷键，例如 cmd+k、cmd+n、return、esc、cmd+z", {"combo": _STR}, ["combo"]),
+    _tool("scroll", "滚动；dy 负数向下。可给 id 指定在哪个元素上滚动", {"dy": _INT, "id": _INT}, ["dy"]),
+    _tool("open_app", "打开或切换到某个 App（用它显示的名字，如 飞书、备忘录、Safari）", {"name": _STR}, ["name"]),
+    _tool("wait", "等界面加载，毫秒", {"ms": _INT}, ["ms"]),
+    _tool("capture_window", "把某个 App 的窗口截图复制到剪贴板，之后可以 cmd+v 粘贴发送", {"app": _STR}, ["app"]),
+    _tool("look_closely", "截图细节看不清时，让更强的看图模型看当前屏幕并回答问题", {"question": _STR}, ["question"]),
+    _tool("done", "任务完成，或回答用户的问题", {"say": _STR}, ["say"]),
+]
+
+
+def _ev(t: str, **f) -> str:
+    return json.dumps({"type": t, **f}, ensure_ascii=False)
+
+
+class Resampler:
+    """16 kHz -> 24 kHz PCM16, linear, carrying the tail across chunks."""
+
+    def __init__(self):
+        self.carry = array.array("h")
+
+    def __call__(self, pcm: bytes) -> bytes:
+        x = self.carry + array.array("h", pcm)
+        pairs = (len(x) - 1) // 2
+        out = array.array("h")
+        for k in range(pairs):
+            a, b, c = x[2 * k], x[2 * k + 1], x[2 * k + 2]
+            out.extend((a, (a + 2 * b) // 3, (2 * b + c) // 3))
+        self.carry = x[2 * pairs:]
+        return out.tobytes()
+
+
+class RealtimeFront:
+    def __init__(self, cfg: dict, hands: Hands, log=print, lexicon=None, caption=lambda: ""):
+        self.cfg = cfg
+        self.rt = cfg["realtime"]
+        self.hands = hands
+        self.log = log
+        self.lexicon = lexicon
+        self.caption = caption  # what speech recognition heard, for the overlay
+        self.vision = LLM(cfg["vision"])
+        self.resample = Resampler()
+        self.ws = None
+        self.task: asyncio.Task | None = None
+        self.closed = False
+        self.outbox: asyncio.Queue[str] = asyncio.Queue()
+        self.obs_task: asyncio.Task | None = None
+        self.exec_task: asyncio.Task | None = None
+        self.respond_task: asyncio.Task | None = None
+        self.obs_n = 0
+        self.obs_item: str | None = None
+        self.shot: dict | None = None
+        self.obs: dict = {}
+        self.response_active = False
+        self.text = ""
+        self.rounds = 0
+        self.steps: list[str] = []
+        self.t_stop = 0.0
+        self.t_first_action = 0.0
+        self.turn = 0  # bumped whenever the user starts talking
+        self.asked_turn = -1  # turn of the response requested last
+        self.t_ask = 0.0
+        self.voice: asyncio.subprocess.Process | None = None
+        self.speaking = False  # the mic is not forwarded while Glide talks
+        self.last_said = ""
+        self.early_opened: set[str] = set()
+        self.recent_ops: list[str] = []  # signatures of the last actions, to stop click loops
+        self.early: list[bytes] = []  # audio heard while the session is still connecting
+        self.t_commit = 0.0
+        self.t_connected = 0.0
+
+    # -- lifecycle ------------------------------------------------------
+
+    def start(self) -> None:
+        self.task = asyncio.create_task(self._run())
+
+    def stop(self) -> None:
+        self.closed = True
+        self.interrupt()
+        if self.task:
+            self.task.cancel()
+
+    def feed(self, pcm16k: bytes) -> None:
+        if self.closed or (self.speaking and not self.rt.get("barge_in", False)):
+            return
+        audio = self.resample(pcm16k)
+        if self.ws is None:
+            # People start talking the moment they switch listening on; keep
+            # the last 10 s and send it once the session is up.
+            self.early = (self.early + [audio])[-100:]
+            return
+        self.outbox.put_nowait(_ev("input_audio_buffer.append", audio=base64.b64encode(audio).decode()))
+
+    def interrupt(self) -> None:
+        """Stop the running actions, the model's in-flight answer and speech."""
+        self.hush()
+        if self.exec_task and not self.exec_task.done():
+            self.exec_task.cancel()
+        if self.respond_task and not self.respond_task.done():
+            self.respond_task.cancel()
+        if self.response_active:
+            self.outbox.put_nowait(_ev("response.cancel"))
+
+    async def _run(self) -> None:
+        url = f"{self.rt['url']}?model={self.rt['model']}"
+        headers = {"Authorization": "Bearer " + (config.secret(self.rt["key"]) or "")}
+        while not self.closed:
+            try:
+                async with websockets.connect(url, additional_headers=headers, proxy=None, open_timeout=15,
+                                              max_size=None) as ws:
+                    await ws.recv()  # session.created
+                    await ws.send(_ev("session.update", session={
+                        "type": "realtime", "instructions": INSTRUCTIONS, "output_modalities": ["text"],
+                        "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000},
+                                            "turn_detection": {"type": "server_vad",
+                                                               "silence_duration_ms": int(self.rt.get("silence_ms", 500)),
+                                                               "create_response": False,
+                                                               "interrupt_response": False}}},
+                        "tools": TOOLS, "tool_choice": "auto", "max_output_tokens": 600}))
+                    self.ws = ws
+                    self.obs_item = None
+                    for chunk in self.early:
+                        self.outbox.put_nowait(_ev("input_audio_buffer.append", audio=base64.b64encode(chunk).decode()))
+                    if self.early:
+                        self.log(f"realtime: sent {len(self.early) / 10:.1f} s of audio heard while connecting")
+                    self.early = []
+                    self.t_connected = time.perf_counter()
+                    self.log(f"realtime: connected ({self.rt['model']})")
+                    sender = asyncio.create_task(self._send_loop(ws))
+                    try:
+                        async for raw in ws:
+                            await self._on_event(json.loads(raw))
+                    finally:
+                        sender.cancel()
+                        self.ws = None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - reconnect after a dropped session
+                self.log(f"realtime: {type(exc).__name__}: {str(exc)[:200]}")
+            if not self.closed:
+                self.log("realtime: session closed, reconnecting")
+                await asyncio.sleep(1)
+
+    async def _send_loop(self, ws) -> None:
+        while True:
+            await ws.send(await self.outbox.get())
+
+    def partial(self, text: str) -> None:
+        """Half a sentence from the caption recognizer: "打开飞书，然后…" opens
+        Feishu right away, while the user is still talking."""
+        m = OPEN_VERB.search(text)
+        if not m or self.ws is None:
+            return
+        said = m.group(1).lower()
+        names = set(KNOWN_APPS) | set(self.obs.get("apps") or [])
+        hits = [n for n in names if said.startswith(n.lower()) or (len(said) >= 2 and n.lower().startswith(said))]
+        if not hits:
+            return
+        app = max(hits, key=len)
+        if app in self.early_opened or (self.obs.get("app") or "").lower().startswith(app.lower()):
+            return
+        self.early_opened.add(app)
+        prev = self.obs_task
+
+        async def go() -> None:
+            t = time.perf_counter()
+            r = await self.hands.act({"op": "open", "app": app})
+            self.log(f"realtime: early open {app!r} from partial {text!r} -> "
+                     f"{'ok' if r.get('ok') else r.get('error')} ({(time.perf_counter() - t) * 1000:.0f} ms)")
+            if r.get("ok"):
+                self.steps.append(f"打开 {app}（边听边做）")
+                await asyncio.sleep(0.5)
+            if prev:
+                await prev
+            await self._observe()
+
+        self.obs_task = asyncio.create_task(go())
+
+    def heard(self, text: str) -> None:
+        """A finished sentence from the caption recognizer. If the realtime
+        session did not take a turn for it (it was still connecting, or its
+        voice detection missed it), hand it the text instead."""
+        t = time.perf_counter()
+        self.early_opened = set()  # the sentence is over; the next one may open again
+        bare = lambda s: "".join(c for c in s if c.isalnum())
+        if self.last_said and bare(text) and bare(text) in bare(self.last_said):
+            self.log(f"realtime: {text!r} is Glide's own voice, ignored")
+            return
+
+        async def check() -> None:
+            await asyncio.sleep(1.2)
+            if self.ws is None or self.t_commit > t - 4 or self.t_connected > t - 3:
+                return  # taken as a turn, or still in the audio sent on connecting
+            self.log(f"realtime: no turn for {text!r}, sending it as text")
+            self.turn += 1
+            self.interrupt()
+            self.rounds, self.steps, self.t_first_action = 0, [], 0.0
+            self.t_stop = t
+            await self._observe()
+            self.outbox.put_nowait(_ev("conversation.item.create", item={
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}))
+            await self.hands.status("thinking", text, [])
+            self._ask()
+
+        asyncio.create_task(check())
+
+    # -- voice ------------------------------------------------------------
+
+    def hush(self) -> None:
+        if self.voice and self.voice.returncode is None:
+            self.voice.terminate()
+
+    async def speak(self, text: str) -> None:
+        """Read the reply aloud with macOS say. The microphone is not forwarded
+        meanwhile (and briefly after), or Glide would hear itself as the user."""
+        if not self.rt.get("speak", True) or not text.strip():
+            return
+        # The mic is deaf while Glide talks: say one short sentence, the rest is
+        # in the bar's card.
+        first = re.split(r"(?<=[。！？!?；;])", text.strip())[0]
+        if len(first) > 24:
+            first = "好了，结果在浮窗里。"
+        text = first
+        self.hush()
+        self.last_said = text
+        self.speaking = True
+        try:
+            self.voice = await asyncio.create_subprocess_exec(
+                "/usr/bin/say", "-v", self.rt.get("voice", "Tingting"), "-r", str(self.rt.get("rate", 230)), text[:400])
+            await self.voice.wait()
+            await asyncio.sleep(0.25)  # room echo
+        finally:
+            self.speaking = False
+            if not self.rt.get("barge_in", False):
+                # Drop the audio buffered around the speech so it never becomes a turn.
+                self.outbox.put_nowait(_ev("input_audio_buffer.clear"))
+
+    # -- events -----------------------------------------------------------
+
+    async def _on_event(self, e: dict) -> None:
+        kind = e.get("type", "")
+        if kind == "input_audio_buffer.speech_started":
+            # The user talks: nothing more happens until we know what they want.
+            self.log("realtime: speech started")
+            busy = (self.exec_task and not self.exec_task.done()) or self.response_active
+            self.turn += 1
+            self.interrupt()
+            if busy:
+                self.log("realtime: paused, user is talking")
+            self.obs_task = asyncio.create_task(self._observe())
+            asyncio.create_task(self.hands.status("listening", self.caption() or "…"))
+        elif kind == "input_audio_buffer.speech_stopped":
+            self.t_stop = time.perf_counter()
+            self.log("realtime: speech stopped")
+        elif kind == "input_audio_buffer.committed":
+            self.t_commit = time.perf_counter()
+            self.rounds = 0
+            self.steps = [x for x in self.steps if x.endswith("（边听边做）")] if self.early_opened else []
+            self.recent_ops = []
+            self.t_first_action = 0.0
+            self.respond_task = asyncio.create_task(self._respond(self.obs_task))
+        elif kind == "response.created":
+            self.response_active = True
+            self.text = ""
+        elif kind == "response.output_text.delta":
+            self.text += e.get("delta", "")
+        elif kind == "response.done":
+            self.response_active = False
+            r = e.get("response") or {}
+            u = r.get("usage") or {}
+            self.log(f"realtime: response {r.get('status')} in {(time.perf_counter() - self.t_ask) * 1000:.0f} ms, "
+                     f"{len([o for o in r.get('output') or [] if o.get('type') == 'function_call'])} call(s), "
+                     f"in {u.get('input_tokens')} tok (cached {(u.get('input_token_details') or {}).get('cached_tokens')})"
+                     f", out {u.get('output_tokens')}")
+            calls = [o for o in r.get("output") or [] if o.get("type") == "function_call"]
+            if r.get("status") != "completed" or self.asked_turn != self.turn:
+                if calls:  # every call needs an answer before the model is asked again
+                    for c in calls:
+                        self._output(c["call_id"], "被用户打断，没有执行")
+                return
+            said = []
+            for o in r.get("output") or []:
+                if o.get("type") == "message":
+                    for c in o.get("content") or []:
+                        said.append(c.get("text") or c.get("transcript") or "")
+            text = "".join(said).strip() or self.text.strip()
+            self.exec_task = asyncio.create_task(self._execute(calls, text))
+        elif kind == "error":
+            err = e.get("error") or {}
+            if err.get("code") not in ("response_cancel_not_active",):
+                self.log(f"realtime error: {json.dumps(err, ensure_ascii=False)[:300]}")
+
+    def _output(self, call_id: str, result: str) -> None:
+        self.outbox.put_nowait(_ev("conversation.item.create", item={
+            "type": "function_call_output", "call_id": call_id, "output": result}))
+
+    async def _observe(self) -> None:
+        """Put the current screen into the conversation, replacing the last one."""
+        try:
+            obs = await self.hands.observe(screenshot=True)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"realtime: observe failed: {exc}")
+            return
+        shot = obs.get("screenshot")
+        if self.lexicon:
+            self.lexicon.see(obs)
+        self.obs, self.shot = obs, shot
+        if self.obs_item:
+            self.outbox.put_nowait(_ev("conversation.item.delete", item_id=self.obs_item))
+        self.obs_n += 1
+        self.obs_item = f"glideobs{self.obs_n}"
+        content = [{"type": "input_text", "text": "当前屏幕：\n" + fmt_obs(obs, shot)}]
+        if shot:
+            content.append({"type": "input_image", "image_url": "data:image/jpeg;base64," + shot["image"]})
+        self.outbox.put_nowait(_ev("conversation.item.create", item={
+            "id": self.obs_item, "type": "message", "role": "user", "content": content}))
+
+    async def _respond(self, obs_task: asyncio.Task | None) -> None:
+        if obs_task:
+            await obs_task
+        asyncio.create_task(self.hands.status("thinking", self.caption() or "…", []))
+        self._ask()
+
+    def _ask(self) -> None:
+        self.asked_turn = self.turn
+        self.t_ask = time.perf_counter()
+        self.outbox.put_nowait(_ev("response.create"))
+
+    # -- actions ----------------------------------------------------------
+
+    def _point(self, a: dict) -> dict:
+        """Screenshot pixels -> screen points."""
+        s = self.shot
+        if not s or "x" not in a or "y" not in a:
+            return a
+        k = s["pt_per_px"]
+        return {**a, "x": s["origin_x"] + float(a["x"]) * k, "y": s["origin_y"] + float(a["y"]) * k}
+
+    def _op(self, name: str, a: dict) -> dict | None:
+        if name == "press":
+            return {"op": "press", "id": a.get("id")}
+        if name == "click":
+            return self._point({"op": "double" if a.get("double") else "click", "x": a.get("x"), "y": a.get("y")})
+        if name == "right_click":
+            return {"op": "right", "id": a["id"]} if a.get("id") is not None else self._point(
+                {"op": "right", "x": a.get("x"), "y": a.get("y")})
+        if name == "type_text":
+            op = {"op": "type", "text": a.get("text", ""), "enter": bool(a.get("enter")),
+                  "replace": bool(a.get("replace"))}
+            if a.get("id") is not None:
+                op["id"] = a["id"]
+            return op
+        if name == "key":
+            return {"op": "key", "combo": a.get("combo", "")}
+        if name == "scroll":
+            op = {"op": "scroll", "dy": int(a.get("dy", -5))}
+            if a.get("id") is not None:
+                op["id"] = a["id"]
+            return op
+        if name == "open_app":
+            return {"op": "open", "app": a.get("name", "")}
+        if name == "capture_window":
+            return {"op": "capture_window", "app": a.get("app", "")}
+        return None
+
+    async def _execute(self, calls: list[dict], text: str) -> None:
+        answered: set[str] = set()
+        try:
+            if not calls:
+                # No tool: either not meant for Glide, or a plain answer.
+                if text:
+                    self.log(f"realtime: said {text[:120]!r}")
+                    await self.hands.status("done", text, self.steps)
+                    asyncio.create_task(self.speak(text))
+                else:
+                    self.log("realtime: not a command, ignored")
+                    await self.hands.status("idle", "常听中")
+                return
+            finished = None
+            changed = False
+            for c in calls:
+                name = c.get("name", "")
+                try:
+                    a = json.loads(c.get("arguments") or "{}")
+                except ValueError:
+                    a = {}
+                if name == "done":
+                    finished = str(a.get("say") or text or "完成了")
+                    self._output(c["call_id"], "ok")
+                    answered.add(c["call_id"])
+                    continue
+                if name == "wait":
+                    await asyncio.sleep(min(3000, int(a.get("ms", 500))) / 1000)
+                    self._output(c["call_id"], "ok")
+                    answered.add(c["call_id"])
+                    continue
+                if name == "look_closely":
+                    await self.hands.status("thinking", "仔细看屏幕…", self.steps)
+                    result = await self._look(str(a.get("question", "")))
+                    self._output(c["call_id"], result)
+                    answered.add(c["call_id"])
+                    continue
+                op = self._op(name, a)
+                sig = json.dumps(op, sort_keys=True, ensure_ascii=False) if op else ""
+                if op and op.get("op") not in ("scroll", "key") and self.recent_ops[-2:] == [sig, sig]:
+                    self.log(f"realtime: blocked a third identical {name} {a}")
+                    self._output(c["call_id"], "已拦截：同一个操作刚连续做过两次。先看新截图判断它其实已经生效了没有；"
+                                               "已经生效就调用 done，没生效就换一种做法（快捷键、别的元素）。")
+                    answered.add(c["call_id"])
+                    break
+                if op is None:
+                    self._output(c["call_id"], f"没有工具 {name}")
+                    answered.add(c["call_id"])
+                    continue
+                label = describe(op, self.obs)
+                await self.hands.status("acting", self.caption() or label, self.steps + [label])
+                if not self.t_first_action:
+                    self.t_first_action = time.perf_counter()
+                    self.log(f"realtime: first action {(self.t_first_action - self.t_stop) * 1000:.0f} ms after speech end")
+                r = await self.hands.act(op)
+                self.recent_ops = (self.recent_ops + [sig])[-4:]
+                ok = r.get("ok")
+                self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
+                self.log(f"realtime: {name} {json.dumps(a, ensure_ascii=False)[:120]} -> {'ok' if ok else r.get('error')}")
+                self._output(c["call_id"], "成功" if ok else f"失败：{r.get('error')}")
+                answered.add(c["call_id"])
+                changed = True
+                if not ok:
+                    break
+                await asyncio.sleep(0.8 if name == "open_app" else 0.3)
+            for c in calls:
+                if c["call_id"] not in answered:
+                    self._output(c["call_id"], "前一步失败，没有执行")
+                    answered.add(c["call_id"])
+            if finished is not None:
+                secs = time.perf_counter() - self.t_stop
+                self.log(f"realtime: done in {secs:.1f} s after speech end, {self.rounds + 1} round(s): {finished}")
+                await self.hands.status("done", finished, self.steps)
+                asyncio.create_task(self.speak(finished))
+                return
+            self.rounds += 1
+            if self.rounds >= int(self.rt.get("max_rounds", 12)):
+                await self.hands.status("error", "步数用完，没有完成", self.steps)
+                return
+            if changed:
+                await self._observe()
+            self._ask()
+        except asyncio.CancelledError:
+            for c in calls:
+                if c["call_id"] not in answered:
+                    self._output(c["call_id"], "被用户打断，没有执行")
+            raise
+
+    async def _look(self, question: str) -> str:
+        s = self.shot
+        if not s:
+            return "没有截图"
+        try:
+            r = await self.vision.json([{"role": "user", "content": [
+                {"type": "text", "text": f"看这张屏幕截图回答，只回复 JSON：{{\"answer\": \"…\"}}。问题：{question}"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + s["image"]}}]}], max_tokens=400)
+            return str(r.get("answer", ""))[:800]
+        except Exception as exc:  # noqa: BLE001
+            return f"看图失败：{exc}"[:200]

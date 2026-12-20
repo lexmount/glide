@@ -49,6 +49,7 @@ final class Mic {
             onInfo("mic: no usable input format")
             return
         }
+        conv.downmix = true
         zeroChunks = 0
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 2048, format: fmt) { [weak self] buf, _ in
