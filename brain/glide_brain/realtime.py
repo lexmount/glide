@@ -42,7 +42,7 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的语音助手。麦
 用户在你做事时说“停/算了”：调用 done，say 为“已停止”。说“不对，改成…/撤回/再长一点”：结合刚才做过的事继续操作。
 
 操作规则：
-1. 界面元素清单里有的东西用 press 按编号点，最准；清单里没有的才用 click 按截图坐标点。不要编造编号。
+1. 界面元素清单里有的东西用 press 按编号点，最准；清单里没有的用 click_on 按描述点（会精确定位），坐标很明确时才用 click。不要编造编号。
 2. 打开 App、搜索、进入聊天、打开菜单这类会让界面变化的操作之后，先停下等新的屏幕，再继续。
 3. 找人/找群：左侧会话列表里有就直接 press 那一项；没有再 cmd+k 搜索，输入名字时绝不回车（飞书搜索框回车会把内容发给“豆包”AI），看新屏幕的搜索结果，用 press 编号点名字一致（或同音）的联系人/群那一项（不要点“问豆包/AI”之类的项）；结果里没有就 key esc 关掉搜索，done 告诉用户没找到，绝不能进别人的会话。发消息：进入聊天后确认标题是对方名字，再 type_text 输入并 enter=true。
 4. 每个动作只做一次。做完看新截图：界面没明显变化不代表失败（比如新建的备忘录可能已在列表顶部），先判断再决定，不要重复点同一个按钮。备忘录新建用 key cmd+n。
@@ -91,6 +91,9 @@ TOOLS = [
     _tool("point_at", "在屏幕上画圈标出某个东西并配一句说明，不点击。用于“圈出/指给我看/在哪里/教我怎么做”；"
           "给 id（清单元素）或截图坐标 x,y；text 是不超过 12 个字的说明",
           {"id": _INT, "x": _INT, "y": _INT, "text": _STR}, []),
+    _tool("click_on", "按描述点击：清单里没有这个东西、你又不确定它的准确坐标时用（微信、画布、图片里的按钮）。"
+          "what 写清楚是屏幕上哪个东西，如“左侧搜索结果里的文件传输助手”；right=true 右键，double=true 双击",
+          {"what": _STR, "right": _BOOL, "double": _BOOL}, ["what"]),
     _tool("look", "最新屏幕只有元素清单、你需要看截图才能判断时调用，下一张屏幕会附截图", {}, []),
     _tool("look_closely", "截图细节看不清时，让更强的看图模型看当前屏幕并回答问题", {"question": _STR}, ["question"]),
     _tool("done", "任务完成，或回答用户的问题", {"say": _STR}, ["say"]),
@@ -688,6 +691,38 @@ class RealtimeFront:
                     self._output(c["call_id"], "ok")
                     answered.add(c["call_id"])
                     continue
+                if name == "click_on":
+                    t0 = time.perf_counter()
+                    xy = await self._locate(str(a.get("what", "")))
+                    if not xy:
+                        self.log(f"realtime: click_on {a.get('what')!r} -> not found")
+                        self._output(c["call_id"], "在当前截图上没找到这个东西")
+                        answered.add(c["call_id"])
+                        break
+                    op = self._point({"op": "right" if a.get("right") else "double" if a.get("double") else "click",
+                                      "x": xy[0], "y": xy[1]})
+                    risky = self._risky({**op, "name_hint": a.get("what")})
+                    if risky and self.rt.get("confirm_s", 2.5):
+                        self.log(f"realtime: pausing before {risky}")
+                        await self.hands.status("acting", f"即将{risky} · Esc 取消", self.steps)
+                        await asyncio.sleep(float(self.rt.get("confirm_s", 2.5)))
+                    await self.hands.status("acting", self.caption() or f"点击 {a.get('what')}", self.steps)
+                    if not self.t_first_action:
+                        self.t_first_action = time.perf_counter()
+                    r = await self.hands.act(op)
+                    self.t_last_act = time.perf_counter()
+                    ok = r.get("ok")
+                    label = f"点击 {str(a.get('what'))[:20]}"
+                    self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
+                    self.log(f"realtime: click_on {a.get('what')!r} -> ({xy[0]},{xy[1]}) "
+                             f"{'ok' if ok else r.get('error')} (locate {(time.perf_counter() - t0) * 1000:.0f} ms)")
+                    self._output(c["call_id"], f"已点击截图位置 ({xy[0]},{xy[1]})" if ok else f"失败：{r.get('error')}")
+                    answered.add(c["call_id"])
+                    changed = True
+                    if not ok:
+                        break
+                    await asyncio.sleep(0.25)
+                    continue
                 if name == "look":
                     self.want_image = True
                     self._output(c["call_id"], "下一张屏幕会附截图")
@@ -777,11 +812,12 @@ class RealtimeFront:
         if op.get("op") == "type" and op.get("enter") and any(a in app for a in self.SEND_APPS):
             t = op.get("text", "")
             return f"发送「{t[:12]}{'…' if len(t) > 12 else ''}」"
-        if op.get("op") in ("press", "click") and op.get("id") is not None:
-            name = next((e.get("name") or "" for e in self.obs.get("elements", []) if e["id"] == op["id"]), "")
+        if op.get("op") in ("press", "click") and (op.get("id") is not None or op.get("name_hint")):
+            name = op.get("name_hint") or next(
+                (e.get("name") or "" for e in self.obs.get("elements", []) if e["id"] == op["id"]), "")
             for word, what in (("发送", "发送"), ("Send", "发送"), ("删除", "删除"), ("Delete", "删除"),
                                ("永久", "永久删除"), ("支付", "支付"), ("付款", "付款"), ("购买", "购买")):
-                if word in name and len(name) <= 12:
+                if word in name and (len(name) <= 12 or op.get("name_hint")):
                     return f"点击「{name}」（{what}）"
         if op.get("op") == "key" and op.get("combo", "").lower() in ("return", "enter", "cmd+return", "cmd+enter") \
                 and any(a in app for a in self.SEND_APPS) and self.steps and \
@@ -815,6 +851,29 @@ class RealtimeFront:
             self.outbox.put_nowait(_ev("conversation.item.create", item={
                 "type": "message", "role": "user", "content": [{"type": "input_text", "text": f"（核查：{say}）"}]}))
             await self.hands.status("done", "更正：" + say, steps)
+
+    async def _locate(self, what: str) -> tuple[int, int] | None:
+        """Ground a description to screenshot pixels with the fast vision model."""
+        s = self.shot
+        if not s or not what:
+            return None
+        try:
+            r = await self.checker.json([{"role": "user", "content": [
+                {"type": "text", "text": f"这张屏幕截图是 {s['width']}x{s['height']} 像素。找到：{what}。"
+                 "只回复 JSON：{\"found\": true/false, \"x\": 中心点横坐标, \"y\": 中心点纵坐标}（截图像素）。找不到时 found=false。"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + s["image"]}}]}], max_tokens=80)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"realtime: locate failed: {exc}")
+            return None
+        if not r.get("found"):
+            return None
+        try:
+            x, y = int(float(r["x"])), int(float(r["y"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not (0 <= x < s["width"] and 0 <= y < s["height"]):
+            return None
+        return x, y
 
     async def _look(self, question: str) -> str:
         s = self.shot
