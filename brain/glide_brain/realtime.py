@@ -32,7 +32,9 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的语音助手。麦
 
 用户说的是让你做事：直接调用工具，调用前不要输出任何文字（不要说“好的，我来…”），也不要问“要不要”。一次可以调用多个互不影响的工具。
 每次工具执行完，你会收到结果和新的屏幕，再决定下一步；全部做完时调用 done，say 用一句不超过 20 个字的中文告诉用户结果；回答问题时可以长一些。
-如果最后一个动作执行完任务就一定完成了（打开 App、进入某个聊天、切换窗口、按快捷键），在同一次回复里紧接着调用 done，不要再等新屏幕确认；需要看结果才能回答或判断的（搜索后要读答案、找不准的目标）才等新屏幕。
+如果最后一个动作执行完任务就一定完成了（打开 App、进入某个聊天、切换窗口、按快捷键、在已确认的输入框里输入文字），在同一次回复里紧接着调用 done，不要再等新屏幕确认；需要看结果才能回答或判断的（搜索后要读答案、找不准的目标、发送消息）才等新屏幕。
+能确定结果的连续动作放进同一次回复一口气做完：例如“open_app 备忘录 → key cmd+n → type_text（不带 id，新建后光标已在新内容里）→ done”只需一次回复。
+用户说“新建”时一定要新建（通常 cmd+n），绝不能改写或替换已有文档、备忘录里的内容；只有用户明确说改刚才那段时才用 replace。
 用户问屏幕上的内容：截图能看清就直接 done 回答；图片里的细节看不清时，用 look_closely 让看图模型帮你看。
 你的回复会被朗读出来，麦克风可能录到一部分：听到和你上一句回复相同或相近的话时，那是你自己的声音，什么都不做。
 回复用纯文字，不要表情符号。用户只是附和（嗯、好的、谢谢）时什么都不做也不回复。
@@ -89,6 +91,7 @@ TOOLS = [
     _tool("point_at", "在屏幕上画圈标出某个东西并配一句说明，不点击。用于“圈出/指给我看/在哪里/教我怎么做”；"
           "给 id（清单元素）或截图坐标 x,y；text 是不超过 12 个字的说明",
           {"id": _INT, "x": _INT, "y": _INT, "text": _STR}, []),
+    _tool("look", "最新屏幕只有元素清单、你需要看截图才能判断时调用，下一张屏幕会附截图", {}, []),
     _tool("look_closely", "截图细节看不清时，让更强的看图模型看当前屏幕并回答问题", {"question": _STR}, ["question"]),
     _tool("done", "任务完成，或回答用户的问题", {"say": _STR}, ["say"]),
 ]
@@ -148,6 +151,9 @@ class RealtimeFront:
         self.asked_turn = -1  # turn of the response requested last
         self.t_ask = 0.0
         self.ask_n = 0
+        self.want_image = False
+        self.retry_turn = -1
+        self.done_n = 0
         self.voice: asyncio.subprocess.Process | None = None
         self.speaking = False  # the mic is not forwarded while Glide talks
         self.last_said = ""
@@ -417,6 +423,7 @@ class RealtimeFront:
             self.text += e.get("delta", "")
         elif kind == "response.done":
             self.response_active = False
+            self.done_n = self.ask_n
             r = e.get("response") or {}
             u = r.get("usage") or {}
             self.log(f"realtime: response {r.get('status')} in {(time.perf_counter() - self.t_ask) * 1000:.0f} ms, "
@@ -445,7 +452,7 @@ class RealtimeFront:
         self.outbox.put_nowait(_ev("conversation.item.create", item={
             "type": "function_call_output", "call_id": call_id, "output": result}))
 
-    async def _observe(self, fresh_s: float = 0.0) -> None:
+    async def _observe(self, fresh_s: float = 0.0, after_action: bool = False) -> None:
         """Put the current screen into the conversation, replacing the last one.
         With fresh_s, an observation that recent (and no action since) is reused:
         the screen stream keeps it current, and the model has already seen it."""
@@ -456,7 +463,19 @@ class RealtimeFront:
         except Exception as exc:  # noqa: BLE001
             self.log(f"realtime: observe failed: {exc}")
             return
-        self._put_obs(obs)
+        image = True
+        if after_action and self.rt.get("text_first", True) and not self.want_image:
+            # Controls first, pixels when needed: a new screenshot costs the model
+            # ~1.5 s more per round. Send it when the controls cannot tell what
+            # happened: few controls (WeChat, canvases, games), another app or
+            # window, or a list that did not change.
+            els = obs.get("elements") or []
+            prev = self.obs or {}
+            same_list = self._sig(obs)[2] == self._sig(prev)[2]
+            image = (len(els) < 25 or obs.get("app") != prev.get("app") or obs.get("window") != prev.get("window")
+                     or same_list)
+        self.want_image = False
+        self._put_obs(obs, image=image)
 
     @staticmethod
     def _sig(obs: dict) -> tuple:
@@ -486,7 +505,7 @@ class RealtimeFront:
             else:
                 self.obs_at = time.perf_counter()
 
-    def _put_obs(self, obs: dict) -> None:
+    def _put_obs(self, obs: dict, image: bool = True) -> None:
         self.obs_sig = self._sig(obs)
         self.obs_at = time.perf_counter()
         shot = obs.get("screenshot")
@@ -507,9 +526,10 @@ class RealtimeFront:
         self.obs_n += 1
         self.obs_item = f"glideobs{self.obs_n}"
         self.obs_consumed = False
-        content = [{"type": "input_text", "text": f"屏幕 #{self.obs_n}（{time.strftime('%H:%M:%S')}，以编号最大的屏幕为准）：\n"
+        note = "" if image or not shot else "（这次只有元素清单、没附截图；需要看画面就调用 look）"
+        content = [{"type": "input_text", "text": f"屏幕 #{self.obs_n}（{time.strftime('%H:%M:%S')}，以编号最大的屏幕为准）{note}：\n"
                     + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 5000)))}]
-        if shot:
+        if shot and image:
             content.append({"type": "input_image", "image_url": "data:image/jpeg;base64," + shot["image"]})
         self.outbox.put_nowait(_ev("conversation.item.create", item={
             "id": self.obs_item, "type": "message", "role": "user", "content": content}))
@@ -541,17 +561,27 @@ class RealtimeFront:
         async def watchdog() -> None:
             # The gateway sometimes sits on a response for 30+ s; give up on it
             # and ask again once.
-            await asyncio.sleep(float(self.rt.get("response_timeout_s", 12)))
-            if self.ask_n == n and self.turn == turn and self.response_active:
+            await asyncio.sleep(float(self.rt.get("response_timeout_s", 6)))
+            if self.ask_n == n and self.turn == turn and self.done_n < n:
                 self.log(f"realtime: response took over {self.rt.get('response_timeout_s', 12)} s, retrying")
-                self.turn += 1  # drop the stuck answer if it still arrives
+                if not retry:
+                    self.turn += 1
+                    self.outbox.put_nowait(_ev("response.cancel"))
+                    await self.hands.status("error", "模型响应太慢，请再说一次", self.steps)
+                    return
+                # Ask again once the stuck response has really ended (the
+                # server refuses a second active response).
+                self.retry_turn = self.turn + 1
+                self.turn += 1
                 self.outbox.put_nowait(_ev("response.cancel"))
-                await asyncio.sleep(0.3)
-                if retry:
+                for _ in range(60):  # until the cancelled response is really done
+                    if self.done_n >= n:
+                        break
+                    await asyncio.sleep(0.1)
+                if self.retry_turn == self.turn:
+                    self.retry_turn = -1
                     self.response_active = False
                     self._ask(retry=False)
-                else:
-                    await self.hands.status("error", "模型响应太慢，请再说一次", self.steps)
 
         asyncio.create_task(watchdog())
         self.outbox.put_nowait(_ev("response.create"))
@@ -631,6 +661,11 @@ class RealtimeFront:
                     self._output(c["call_id"], "ok")
                     answered.add(c["call_id"])
                     continue
+                if name == "look":
+                    self.want_image = True
+                    self._output(c["call_id"], "下一张屏幕会附截图")
+                    answered.add(c["call_id"])
+                    continue
                 if name == "look_closely":
                     await self.hands.status("thinking", "仔细看屏幕…", self.steps)
                     result = await self._look(str(a.get("question", "")))
@@ -690,8 +725,8 @@ class RealtimeFront:
             if self.rounds >= int(self.rt.get("max_rounds", 12)):
                 await self.hands.status("error", "步数用完，没有完成", self.steps)
                 return
-            if changed:
-                await self._observe()
+            if changed or self.want_image:
+                await self._observe(after_action=True)
             self._ask()
         except asyncio.CancelledError:
             for c in calls:
