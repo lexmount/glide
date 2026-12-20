@@ -223,6 +223,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return out
         case "/screenshot":
+            if let f = b["rect"] as? [Double], f.count == 4 {
+                let r = CGRect(x: f[0], y: f[1], width: f[2], height: f[3])
+                do { return try await withTimeout(3) { try await Shot.region(r) } } catch { return ["error": "\(error)"] }
+            }
             do { return try await Shot.display() } catch { return ["error": "\(error)"] }
         case "/act":
             return await act(b)

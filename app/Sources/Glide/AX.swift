@@ -151,6 +151,7 @@ final class AXReader {
             "app": front.localizedName ?? "", "bundle": front.bundleIdentifier ?? "", "window": title,
             "elements": out.enumerated().map { $0.element.json($0.offset + 1) },
             "read_ms": ms, "visited": visited,
+            "frame": winFrame.map { [$0.minX, $0.minY, $0.width, $0.height] } ?? [],
         ]
     }
 
