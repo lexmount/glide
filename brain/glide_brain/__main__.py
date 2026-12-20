@@ -47,6 +47,11 @@ async def serve() -> None:
     resume_later: asyncio.Handle | None = None
     t_speech = 0.0
     asyncio.create_task(lexicon.refresh_feishu(log))
+    if cfg["realtime"].get("enabled"):
+        # One realtime session for typed, push-to-talk and always-listening requests,
+        # so every request sees the same conversation ("撤回刚才那条").
+        front = RealtimeFront(cfg, hands, log, lexicon, caption=lambda: caption)
+        front.start()
     log(f"brain ready: planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, asr {cfg['asr']['resource']}")
 
     def busy() -> bool:
@@ -123,7 +128,10 @@ async def serve() -> None:
         t = time.perf_counter()
         text = await u.finish()
         log(f"push to talk: final {(time.perf_counter() - t) * 1000:.0f} ms after release {u.error or ''}")
-        if text:
+        if text and front and not STOP_ONLY.match(text):
+            log(f"heard (push to talk): {text!r}")
+            front.submit(text)
+        elif text:
             heard(text, "push to talk")
         else:
             resume()
@@ -155,9 +163,8 @@ async def serve() -> None:
         except Exception:  # noqa: BLE001 - context is a bonus
             pass
         await lexicon.refresh_feishu(log)
-        if cfg["realtime"].get("enabled"):
-            front = RealtimeFront(cfg, hands, log, lexicon, caption=lambda: caption)
-            front.start()
+        if front:
+            front.listening = True
             listener = Listener(cfg, lexicon.corpus, on_speech=lambda: None, on_partial=caption_partial,
                                 on_final=caption_final, log=log)
         else:
@@ -201,17 +208,20 @@ async def serve() -> None:
                 listener.stop()
                 listener = None
                 if front:
-                    front.stop()
-                    front = None
+                    front.listening = False
                 resume()
                 log("always listening: off")
         elif kind == "log":
             log(str(msg.get("text", ""))[:300])
         elif kind == "task":
-            start_task(msg.get("text", ""))
+            if front:
+                front.submit(msg.get("text", ""))
+            else:
+                start_task(msg.get("text", ""))
         elif kind == "stop":
             if front:
                 front.interrupt()
+                asyncio.create_task(hands.status("stopped", "已停止", front.steps))
             if busy():
                 running.cancel()
                 log("stopped by Esc")

@@ -266,7 +266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 usleep(120_000)
             }
             if b["replace"] as? Bool == true { _ = Input.key("cmd+a") }
-            Input.paste(b["text"] as? String ?? "")
+            if b["keys"] as? Bool == true { Input.typeKeys(b["text"] as? String ?? "") } else { Input.paste(b["text"] as? String ?? "") }
             usleep(150_000)
             if b["enter"] as? Bool == true { usleep(150_000); err = Input.key("return") }
         case "key":

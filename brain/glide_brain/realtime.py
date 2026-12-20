@@ -28,7 +28,7 @@ from .hands import Hands
 from .llm import LLM
 
 INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的语音助手。麦克风一直开着。
-对话里会给你当前屏幕：截图，以及最前面 App 的界面元素清单（编号、角色、名称、截图像素坐标）。
+对话里会不断给你屏幕（带编号的截图，以及最前面 App 的界面元素清单：编号、角色、名称、截图像素坐标）。旧屏幕只用来回顾，操作一律以编号最大的最新屏幕为准，元素编号也只用最新屏幕里的。
 
 用户说的是让你做事：直接调用工具，调用前不要输出任何文字（不要说“好的，我来…”），也不要问“要不要”。一次可以调用多个互不影响的工具。
 每次工具执行完，你会收到结果和新的屏幕，再决定下一步；全部做完时调用 done，say 用一句不超过 20 个字的中文告诉用户结果；回答问题时可以长一些。
@@ -45,8 +45,9 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的语音助手。麦
 4. 每个动作只做一次。做完看新截图：界面没明显变化不代表失败（比如新建的备忘录可能已在列表顶部），先判断再决定，不要重复点同一个按钮。备忘录新建用 key cmd+n。
 5. 撤回飞书消息：right_click 自己刚发的那条消息，再点“撤回”。
 6. 写作类要求（润色、加长）由你写出完整文字，用 type_text 配合 replace=true 替换原文。
-7. 人名、群名可能是同音字，以屏幕上读音相近的为准。
-8. 不要退出 App、关闭窗口、删除文件，除非用户明确要求。"""
+7. 计算器：先 key esc 清零，再 type_text 输入算式（如 "12*34="）并 keystrokes=true，然后从新屏幕读结果。不要逐个点按钮。
+8. 人名、群名可能是同音字，以屏幕上读音相近的为准。
+9. 不要退出 App、关闭窗口、删除文件，除非用户明确要求。"""
 
 
 # Apps that may be opened from half a sentence, before the model is asked
@@ -56,6 +57,7 @@ KNOWN_APPS = ["飞书", "Lark", "备忘录", "Safari", "Chrome", "Google Chrome"
               "Finder", "系统设置", "日历", "提醒事项", "邮件", "信息", "音乐", "照片", "预览", "终端", "计算器",
               "Terminal", "Cursor", "Xcode", "Notion", "Slack", "Zoom", "腾讯会议", "QQ", "网易云音乐", "Keynote",
               "Pages", "Numbers", "Word", "Excel", "PowerPoint", "iTerm", "文本编辑", "地图", "天气"]
+PURE_OPEN = re.compile(r"^(?:请|帮我|给我)?(?:打开|切到|切换到|回到|启动|开一下)(?:一下)?\s*(.{1,16}?)\s*(?:吧|一下)?[。.!！~～]*$")
 OPEN_VERB = re.compile(r"(?:打开|切到|切换到|回到|开一下|启动)\s*([^\s，,。！？!?、]{1,16})")
 
 
@@ -70,10 +72,11 @@ TOOLS = [
     _tool("click", "点击截图上的像素坐标（清单里没有的东西才用）；double=true 双击",
           {"x": _INT, "y": _INT, "double": _BOOL}, ["x", "y"]),
     _tool("right_click", "右键点击：给 id，或给截图坐标 x,y", {"id": _INT, "x": _INT, "y": _INT}, []),
-    _tool("type_text", "输入文字。给 id 会先点进那个输入框；enter=true 输入后回车；replace=true 先清空原内容",
-          {"text": _STR, "id": _INT, "enter": _BOOL, "replace": _BOOL}, ["text"]),
+    _tool("type_text", "输入文字。给 id 会先点进那个输入框；enter=true 输入后回车；replace=true 先清空原内容；"
+          "keystrokes=true 用逐个按键代替粘贴（计算器、游戏等不接受粘贴的地方，只限英文数字符号）",
+          {"text": _STR, "id": _INT, "enter": _BOOL, "replace": _BOOL, "keystrokes": _BOOL}, ["text"]),
     _tool("key", "快捷键，例如 cmd+k、cmd+n、return、esc、cmd+z", {"combo": _STR}, ["combo"]),
-    _tool("scroll", "滚动；dy 负数向下。可给 id 指定在哪个元素上滚动", {"dy": _INT, "id": _INT}, ["dy"]),
+    _tool("scroll", "滚动，dy 是行数（-5 约半屏向下，正数向上，范围 -25..25）。可给 id 指定在哪个元素上滚动", {"dy": _INT, "id": _INT}, ["dy"]),
     _tool("open_app", "打开或切换到某个 App（用它显示的名字，如 飞书、备忘录、Safari）", {"name": _STR}, ["name"]),
     _tool("wait", "等界面加载，毫秒", {"ms": _INT}, ["ms"]),
     _tool("capture_window", "把某个 App 的窗口截图复制到剪贴板，之后可以 cmd+v 粘贴发送", {"app": _STR}, ["app"]),
@@ -137,7 +140,15 @@ class RealtimeFront:
         self.speaking = False  # the mic is not forwarded while Glide talks
         self.last_said = ""
         self.early_opened: set[str] = set()
-        self.recent_ops: list[str] = []  # signatures of the last actions, to stop click loops
+        self.listening = False  # the mic is forwarded only in always-listening mode
+        self.recent_ops: list[str] = []
+        self.obs_at = 0.0  # when the conversation's screen was taken
+        self.obs_consumed = False
+        self.obs_kept: list[str] = []
+        self.obs_sig: tuple = ()
+        self.t_last_act = 0.0
+        self.caption_at = 0.0
+        self.t_speech_start = 0.0  # signatures of the last actions, to stop click loops
         self.early: list[bytes] = []  # audio heard while the session is still connecting
         self.t_commit = 0.0
         self.t_connected = 0.0
@@ -146,6 +157,8 @@ class RealtimeFront:
 
     def start(self) -> None:
         self.task = asyncio.create_task(self._run())
+        if self.rt.get("stream", True):
+            self.stream_task = asyncio.create_task(self._stream())
 
     def stop(self) -> None:
         self.closed = True
@@ -154,7 +167,7 @@ class RealtimeFront:
             self.task.cancel()
 
     def feed(self, pcm16k: bytes) -> None:
-        if self.closed or (self.speaking and not self.rt.get("barge_in", False)):
+        if self.closed or not self.listening or (self.speaking and not self.rt.get("barge_in", False)):
             return
         audio = self.resample(pcm16k)
         if self.ws is None:
@@ -166,10 +179,11 @@ class RealtimeFront:
 
     def interrupt(self) -> None:
         """Stop the running actions, the model's in-flight answer and speech."""
+        self.turn += 1  # any answer still on its way belongs to the old turn
         self.hush()
-        if self.exec_task and not self.exec_task.done():
+        if self.exec_task and not self.exec_task.done() and self.exec_task is not asyncio.current_task():
             self.exec_task.cancel()
-        if self.respond_task and not self.respond_task.done():
+        if self.respond_task and not self.respond_task.done() and self.respond_task is not asyncio.current_task():
             self.respond_task.cancel()
         if self.response_active:
             self.outbox.put_nowait(_ev("response.cancel"))
@@ -189,9 +203,11 @@ class RealtimeFront:
                                                                "silence_duration_ms": int(self.rt.get("silence_ms", 500)),
                                                                "create_response": False,
                                                                "interrupt_response": False}}},
-                        "tools": TOOLS, "tool_choice": "auto", "max_output_tokens": 600}))
+                        "tools": TOOLS, "tool_choice": "auto", "max_output_tokens": 600,
+                        "reasoning": {"effort": self.rt.get("reasoning", "minimal")}}))
                     self.ws = ws
                     self.obs_item = None
+                    self.obs_kept = []
                     for chunk in self.early:
                         self.outbox.put_nowait(_ev("input_audio_buffer.append", audio=base64.b64encode(chunk).decode()))
                     if self.early:
@@ -218,18 +234,48 @@ class RealtimeFront:
         while True:
             await ws.send(await self.outbox.get())
 
+    def resolve_app(self, said: str) -> str | None:
+        said = said.strip().lower()
+        if not said:
+            return None
+        names = set(KNOWN_APPS) | set(self.obs.get("apps") or [])
+        hits = [n for n in names if said.startswith(n.lower()) or (len(said) >= 2 and n.lower().startswith(said))]
+        return max(hits, key=len) if hits else None
+
+    def pure_open(self, text: str) -> str | None:
+        """'打开飞书' and nothing else: no model needed."""
+        m = PURE_OPEN.match(text.strip())
+        if not m:
+            return None
+        app = self.resolve_app(m.group(1))
+        return app if app and len(m.group(1)) <= len(app) + 1 else None
+
+    async def _instant_open(self, app: str, t: float, already: bool = False) -> None:
+        self.turn += 1
+        self.interrupt()
+        ok = True
+        if not already:
+            r = await self.hands.act({"op": "open", "app": app})
+            ok = bool(r.get("ok"))
+            self.t_last_act = time.perf_counter()
+        say = f"已打开{app}" if ok else f"没找到{app}"
+        self.log(f"realtime: instant open {app!r} -> {'ok' if ok else 'failed'}; done in "
+                 f"{time.perf_counter() - t:.1f} s after speech end, 0 round(s): {say}")
+        self.outbox.put_nowait(_ev("conversation.item.create", item={
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": f"（用户说：打开{app}。Glide 已直接{say}。）"}]}))
+        self.steps = [f"打开 {app}"]
+        await self.hands.status("done" if ok else "error", say, self.steps)
+
     def partial(self, text: str) -> None:
         """Half a sentence from the caption recognizer: "打开飞书，然后…" opens
         Feishu right away, while the user is still talking."""
+        self.caption_at = time.perf_counter()
         m = OPEN_VERB.search(text)
         if not m or self.ws is None:
             return
-        said = m.group(1).lower()
-        names = set(KNOWN_APPS) | set(self.obs.get("apps") or [])
-        hits = [n for n in names if said.startswith(n.lower()) or (len(said) >= 2 and n.lower().startswith(said))]
-        if not hits:
+        app = self.resolve_app(m.group(1))
+        if not app:
             return
-        app = max(hits, key=len)
         if app in self.early_opened or (self.obs.get("app") or "").lower().startswith(app.lower()):
             return
         self.early_opened.add(app)
@@ -265,17 +311,33 @@ class RealtimeFront:
             if self.ws is None or self.t_commit > t - 4 or self.t_connected > t - 3:
                 return  # taken as a turn, or still in the audio sent on connecting
             self.log(f"realtime: no turn for {text!r}, sending it as text")
-            self.turn += 1
-            self.interrupt()
-            self.rounds, self.steps, self.t_first_action = 0, [], 0.0
-            self.t_stop = t
-            await self._observe()
-            self.outbox.put_nowait(_ev("conversation.item.create", item={
-                "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}))
-            await self.hands.status("thinking", text, [])
-            self._ask()
+            await self._submit_text(text, t)
 
         asyncio.create_task(check())
+
+    def submit(self, text: str) -> None:
+        """A typed request (Glide bar) or a push-to-talk sentence."""
+        self.log(f"realtime: typed {text!r}")
+        app = self.pure_open(text)
+        if app:
+            asyncio.create_task(self._instant_open(app, time.perf_counter()))
+            return
+        asyncio.create_task(self._submit_text(text, time.perf_counter()))
+
+    async def _submit_text(self, text: str, t: float) -> None:
+        for _ in range(100):  # first request right after start: wait for the session
+            if self.ws is not None:
+                break
+            await asyncio.sleep(0.1)
+        self.turn += 1
+        self.interrupt()
+        self.rounds, self.steps, self.t_first_action, self.recent_ops = 0, [], 0.0, []
+        self.t_stop = t
+        await self.hands.status("thinking", text, [])
+        await self._observe(fresh_s=2.0)
+        self.outbox.put_nowait(_ev("conversation.item.create", item={
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}))
+        self._ask()
 
     # -- voice ------------------------------------------------------------
 
@@ -315,12 +377,13 @@ class RealtimeFront:
         if kind == "input_audio_buffer.speech_started":
             # The user talks: nothing more happens until we know what they want.
             self.log("realtime: speech started")
+            self.t_speech_start = time.perf_counter()
             busy = (self.exec_task and not self.exec_task.done()) or self.response_active
             self.turn += 1
             self.interrupt()
             if busy:
                 self.log("realtime: paused, user is talking")
-            self.obs_task = asyncio.create_task(self._observe())
+            self.obs_task = asyncio.create_task(self._observe(fresh_s=1.0))
             asyncio.create_task(self.hands.status("listening", self.caption() or "…"))
         elif kind == "input_audio_buffer.speech_stopped":
             self.t_stop = time.perf_counter()
@@ -344,7 +407,7 @@ class RealtimeFront:
             self.log(f"realtime: response {r.get('status')} in {(time.perf_counter() - self.t_ask) * 1000:.0f} ms, "
                      f"{len([o for o in r.get('output') or [] if o.get('type') == 'function_call'])} call(s), "
                      f"in {u.get('input_tokens')} tok (cached {(u.get('input_token_details') or {}).get('cached_tokens')})"
-                     f", out {u.get('output_tokens')}")
+                     f", out {u.get('output_tokens')} (reasoning {(u.get('output_token_details') or {}).get('reasoning_tokens', 0)})")
             calls = [o for o in r.get("output") or [] if o.get("type") == "function_call"]
             if r.get("status") != "completed" or self.asked_turn != self.turn:
                 if calls:  # every call needs an answer before the model is asked again
@@ -367,22 +430,70 @@ class RealtimeFront:
         self.outbox.put_nowait(_ev("conversation.item.create", item={
             "type": "function_call_output", "call_id": call_id, "output": result}))
 
-    async def _observe(self) -> None:
-        """Put the current screen into the conversation, replacing the last one."""
+    async def _observe(self, fresh_s: float = 0.0) -> None:
+        """Put the current screen into the conversation, replacing the last one.
+        With fresh_s, an observation that recent (and no action since) is reused:
+        the screen stream keeps it current, and the model has already seen it."""
+        if fresh_s and self.obs_item and time.perf_counter() - self.obs_at < fresh_s and self.obs_at > self.t_last_act:
+            return
         try:
             obs = await self.hands.observe(screenshot=True)
         except Exception as exc:  # noqa: BLE001
             self.log(f"realtime: observe failed: {exc}")
             return
+        self._put_obs(obs)
+
+    @staticmethod
+    def _sig(obs: dict) -> tuple:
+        shot = obs.get("screenshot") or {}
+        names = tuple((e.get("name") or "", e.get("value") or "") for e in (obs.get("elements") or [])[:120])
+        return (obs.get("app"), obs.get("window"), names, len(shot.get("image") or "") // 3000)
+
+    async def _stream(self) -> None:
+        """Skydive-style: keep the newest screen in the conversation while idle,
+        so a request finds it already there (the image is processed early, and
+        no observation is needed before the first answer)."""
+        every = float(self.rt.get("stream_s", 1.5))
+        while not self.closed:
+            await asyncio.sleep(every)
+            busy = (self.exec_task and not self.exec_task.done()) or self.response_active or self.speaking
+            if self.ws is None or busy or time.perf_counter() - self.obs_at < every:
+                continue
+            try:
+                obs = await self.hands.observe(screenshot=True)
+            except Exception:  # noqa: BLE001 - Glide.app restarting
+                continue
+            busy = (self.exec_task and not self.exec_task.done()) or self.response_active
+            if busy:
+                continue
+            if self._sig(obs) != self.obs_sig:
+                self._put_obs(obs)
+            else:
+                self.obs_at = time.perf_counter()
+
+    def _put_obs(self, obs: dict) -> None:
+        self.obs_sig = self._sig(obs)
+        self.obs_at = time.perf_counter()
         shot = obs.get("screenshot")
         if self.lexicon:
             self.lexicon.see(obs)
         self.obs, self.shot = obs, shot
-        if self.obs_item:
+        # Append-only, so the conversation prefix stays cached: a screen the model
+        # has already been asked about stays; one it never saw is replaced.
+        # Past the limit, the oldest screens go in one batch.
+        if self.obs_item and not self.obs_consumed:
             self.outbox.put_nowait(_ev("conversation.item.delete", item_id=self.obs_item))
+        elif self.obs_item:
+            self.obs_kept.append(self.obs_item)
+            if len(self.obs_kept) > int(self.rt.get("keep_screens", 4)):
+                for old in self.obs_kept[:-3]:
+                    self.outbox.put_nowait(_ev("conversation.item.delete", item_id=old))
+                self.obs_kept = self.obs_kept[-3:]
         self.obs_n += 1
         self.obs_item = f"glideobs{self.obs_n}"
-        content = [{"type": "input_text", "text": "当前屏幕：\n" + fmt_obs(obs, shot)}]
+        self.obs_consumed = False
+        content = [{"type": "input_text", "text": f"屏幕 #{self.obs_n}（{time.strftime('%H:%M:%S')}，以编号最大的屏幕为准）：\n"
+                    + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 5000)))}]
         if shot:
             content.append({"type": "input_image", "image_url": "data:image/jpeg;base64," + shot["image"]})
         self.outbox.put_nowait(_ev("conversation.item.create", item={
@@ -391,10 +502,16 @@ class RealtimeFront:
     async def _respond(self, obs_task: asyncio.Task | None) -> None:
         if obs_task:
             await obs_task
+        # Only a caption of this utterance counts, never the previous one.
+        app = self.pure_open(self.caption()) if self.caption_at > self.t_speech_start else None
+        if app:  # "打开飞书" said and (usually) already opened while speaking
+            await self._instant_open(app, self.t_stop, already=app in self.early_opened)
+            return
         asyncio.create_task(self.hands.status("thinking", self.caption() or "…", []))
         self._ask()
 
     def _ask(self) -> None:
+        self.obs_consumed = True
         self.asked_turn = self.turn
         self.t_ask = time.perf_counter()
         self.outbox.put_nowait(_ev("response.create"))
@@ -419,14 +536,14 @@ class RealtimeFront:
                 {"op": "right", "x": a.get("x"), "y": a.get("y")})
         if name == "type_text":
             op = {"op": "type", "text": a.get("text", ""), "enter": bool(a.get("enter")),
-                  "replace": bool(a.get("replace"))}
+                  "replace": bool(a.get("replace")), "keys": bool(a.get("keystrokes"))}
             if a.get("id") is not None:
                 op["id"] = a["id"]
             return op
         if name == "key":
             return {"op": "key", "combo": a.get("combo", "")}
         if name == "scroll":
-            op = {"op": "scroll", "dy": int(a.get("dy", -5))}
+            op = {"op": "scroll", "dy": max(-25, min(25, int(a.get("dy", -5))))}
             if a.get("id") is not None:
                 op["id"] = a["id"]
             return op
@@ -491,6 +608,7 @@ class RealtimeFront:
                     self.t_first_action = time.perf_counter()
                     self.log(f"realtime: first action {(self.t_first_action - self.t_stop) * 1000:.0f} ms after speech end")
                 r = await self.hands.act(op)
+                self.t_last_act = time.perf_counter()
                 self.recent_ops = (self.recent_ops + [sig])[-4:]
                 ok = r.get("ok")
                 self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
@@ -500,7 +618,8 @@ class RealtimeFront:
                 changed = True
                 if not ok:
                     break
-                await asyncio.sleep(0.8 if name == "open_app" else 0.3)
+                # Short settle, then the next observation shows the result.
+                await asyncio.sleep(0.6 if name == "open_app" else 0.12 if name in ("type_text", "key") else 0.2)
             for c in calls:
                 if c["call_id"] not in answered:
                     self._output(c["call_id"], "前一步失败，没有执行")

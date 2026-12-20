@@ -71,6 +71,49 @@ enum Input {
         return nil
     }
 
+    /// US-layout key for an ASCII character: (key code, needs shift).
+    static let charKeys: [Character: (Int, Bool)] = {
+        var m: [Character: (Int, Bool)] = [:]
+        let plain: [(String, Int)] = [
+            ("a", kVK_ANSI_A), ("b", kVK_ANSI_B), ("c", kVK_ANSI_C), ("d", kVK_ANSI_D), ("e", kVK_ANSI_E),
+            ("f", kVK_ANSI_F), ("g", kVK_ANSI_G), ("h", kVK_ANSI_H), ("i", kVK_ANSI_I), ("j", kVK_ANSI_J),
+            ("k", kVK_ANSI_K), ("l", kVK_ANSI_L), ("m", kVK_ANSI_M), ("n", kVK_ANSI_N), ("o", kVK_ANSI_O),
+            ("p", kVK_ANSI_P), ("q", kVK_ANSI_Q), ("r", kVK_ANSI_R), ("s", kVK_ANSI_S), ("t", kVK_ANSI_T),
+            ("u", kVK_ANSI_U), ("v", kVK_ANSI_V), ("w", kVK_ANSI_W), ("x", kVK_ANSI_X), ("y", kVK_ANSI_Y),
+            ("z", kVK_ANSI_Z), ("0", kVK_ANSI_0), ("1", kVK_ANSI_1), ("2", kVK_ANSI_2), ("3", kVK_ANSI_3),
+            ("4", kVK_ANSI_4), ("5", kVK_ANSI_5), ("6", kVK_ANSI_6), ("7", kVK_ANSI_7), ("8", kVK_ANSI_8),
+            ("9", kVK_ANSI_9), ("-", kVK_ANSI_Minus), ("=", kVK_ANSI_Equal), ("[", kVK_ANSI_LeftBracket),
+            ("]", kVK_ANSI_RightBracket), (";", kVK_ANSI_Semicolon), ("'", kVK_ANSI_Quote), (",", kVK_ANSI_Comma),
+            (".", kVK_ANSI_Period), ("/", kVK_ANSI_Slash), ("\\", kVK_ANSI_Backslash), ("`", kVK_ANSI_Grave),
+            (" ", kVK_Space), ("\n", kVK_Return),
+        ]
+        for (c, k) in plain { m[Character(c)] = (k, false) }
+        for (c, k) in plain where c.count == 1 && c.first!.isLetter { m[Character(c.uppercased())] = (k, true) }
+        let shifted: [(String, Int)] = [
+            ("!", kVK_ANSI_1), ("@", kVK_ANSI_2), ("#", kVK_ANSI_3), ("$", kVK_ANSI_4), ("%", kVK_ANSI_5),
+            ("^", kVK_ANSI_6), ("&", kVK_ANSI_7), ("*", kVK_ANSI_8), ("(", kVK_ANSI_9), (")", kVK_ANSI_0),
+            ("_", kVK_ANSI_Minus), ("+", kVK_ANSI_Equal), ("{", kVK_ANSI_LeftBracket), ("}", kVK_ANSI_RightBracket),
+            (":", kVK_ANSI_Semicolon), ("\"", kVK_ANSI_Quote), ("<", kVK_ANSI_Comma), (">", kVK_ANSI_Period),
+            ("?", kVK_ANSI_Slash), ("|", kVK_ANSI_Backslash), ("~", kVK_ANSI_Grave),
+        ]
+        for (c, k) in shifted { m[Character(c)] = (k, true) }
+        return m
+    }()
+
+    /// Types ASCII text as real key presses, for apps that ignore paste
+    /// (Calculator, games, terminals in some modes). Other characters are pasted.
+    static func typeKeys(_ text: String) {
+        for ch in text {
+            guard let (code, shift) = charKeys[ch] else { paste(String(ch)); usleep(120_000); continue }
+            for down in [true, false] {
+                let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(code), keyDown: down)
+                e?.flags = shift ? .maskShift : []
+                e?.post(tap: .cghidEventTap)
+            }
+            usleep(25_000)
+        }
+    }
+
     /// Types any text (Chinese included, whatever the input method) by
     /// pasting it, then puts the user's clipboard back.
     static func paste(_ text: String) {
