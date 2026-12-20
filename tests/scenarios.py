@@ -22,6 +22,11 @@ SCENARIOS = {
     "chat": [("唉今天好累啊", 20, r"not a command|said")],
     "stop": [("打开备忘录，然后写一首很长的诗", 6, None), ("@stop", 5, None)],
     "scroll": [("打开 Safari，往下滚一点", 40, r"done in")],
+    # Only ever messages the user's own chat (王枫 = the signed-in user).
+    "feishu": [("打开飞书，打开和王枫的聊天，发一句：Glide 自测消息，请忽略", 70, r"done in"),
+               ("不对，撤回刚才那条", 60, r"done in")],
+    "cancelsend": [("打开飞书，打开和王枫的聊天，发一句：这条不应该发出去", 60, "@stopwhen:pausing before")],
+    "shot": [("把计算器的窗口截图，发到飞书里和王枫的聊天", 80, r"done in")],
 }
 
 
@@ -45,6 +50,16 @@ def main(names):
                 continue
             p.stdin.write(json.dumps({"type": "task", "text": req}) + "\n"); p.stdin.flush()
             last = ""
+            if want and want.startswith("@stopwhen:"):
+                pat = want.split(":", 1)[1]
+                while time.time() - t < limit and not any(pat in l for l in lines[start:]):
+                    time.sleep(0.1)
+                time.sleep(0.8)
+                p.stdin.write(json.dumps({"type": "stop"}) + "\n"); p.stdin.flush()
+                time.sleep(4)
+                sent = [l for l in lines[start:] if "type_text" in l and "-> ok" in l and "不应该" in l]
+                results.append((name, req, "ok" if not sent else "SENT!", time.time() - t, sent[-1:] or ["cancelled before sending"]))
+                continue
             while time.time() - t < limit:
                 new = lines[start:]
                 hit = [l for l in new if END.search(l)]
