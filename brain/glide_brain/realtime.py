@@ -166,6 +166,7 @@ class RealtimeFront:
         self.done_n = 0
         self.failed_once = 0
         self.ask_after_done = False
+        self.task_open = False  # a request is being worked on (resumed after a reconnect)
         self.items: list[tuple[str, int]] = []  # (conversation item id, turn), oldest first
         self.in_tokens = 0  # input tokens of the last response
         self.t_active = 0.0  # last request; the screen stream runs for a while after it
@@ -238,6 +239,7 @@ class RealtimeFront:
                                                                "interrupt_response": False}}},
                         "tools": TOOLS, "tool_choice": "auto", "max_output_tokens": 600,
                         "reasoning": {"effort": self.rt.get("reasoning", "minimal")}}))
+                    self._fresh_session()
                     self.ws = ws
                     self.obs_item = None
                     self.obs_kept = []
@@ -248,6 +250,8 @@ class RealtimeFront:
                     self.early = []
                     self.t_connected = time.perf_counter()
                     self.log(f"realtime: connected ({self.rt['model']})")
+                    if self.task_open and time.perf_counter() - self.t_active < 120:
+                        asyncio.create_task(self._resume_task())
                     sender = asyncio.create_task(self._send_loop(ws))
                     try:
                         async for raw in ws:
@@ -262,6 +266,43 @@ class RealtimeFront:
             if not self.closed:
                 self.log("realtime: session closed, reconnecting")
                 await asyncio.sleep(1)
+
+    def _fresh_session(self) -> None:
+        """A new session knows nothing of the old one: drop what referred to
+        it (item ids, call ids, response requests) before anything is sent."""
+        kept = []
+        while not self.outbox.empty():
+            raw = self.outbox.get_nowait()
+            ev = json.loads(raw)
+            item = ev.get("item") or {}
+            if ev.get("type") in ("conversation.item.delete", "response.create", "response.cancel") \
+                    or item.get("type") == "function_call_output":
+                continue
+            kept.append(raw)
+        for raw in kept:
+            self.outbox.put_nowait(raw)
+        self.items = []
+        self.done_n = self.ask_n  # whatever was asked of the old session is over
+        self.response_active = False
+        self.ask_after_done = False
+
+    async def _resume_task(self) -> None:
+        """The connection dropped mid-task: tell the new session what the user
+        asked and what is done, and carry on."""
+        await asyncio.sleep(0.3)
+        done = "；".join(self.steps) or "还没有"
+        self.log(f"realtime: resuming {self.request!r} after reconnecting ({len(self.steps)} step(s) done)")
+        await self.hands.status("thinking", "网络断了一下，接着做…", self.steps)
+        self.outbox.put_nowait(_ev("conversation.item.create", item={
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text":
+                f"（连接刚断开又恢复。用户刚才的要求：{self.request}。已经做了：{done}。看最新屏幕，接着把没做完的做完；已经做完就直接 done。）"}]}))
+        await self._observe()
+        self._ask()
+
+    async def drop(self) -> None:
+        """Debug: close the connection as if the network dropped."""
+        if self.ws is not None:
+            await self.ws.close()
 
     async def _send_loop(self, ws) -> None:
         while True:
@@ -393,6 +434,7 @@ class RealtimeFront:
         self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
         self.t_stop = t
         self.request = text
+        self.task_open = True
         await self.hands.status("thinking", text, [])
         await self._observe(fresh_s=2.0)
         self.outbox.put_nowait(_ev("conversation.item.create", item={
@@ -491,6 +533,7 @@ class RealtimeFront:
         elif kind == "input_audio_buffer.committed":
             self.t_commit = time.perf_counter()
             self.request = self.caption()
+            self.task_open = True
             self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
             self.rounds = 0
             self.steps = [x for x in self.steps if x.endswith("（边听边做）")] if self.early_opened else []
@@ -775,6 +818,7 @@ class RealtimeFront:
                 say = EMOJI.sub("", text or "").strip() or "完成了"
                 calls = [{"name": "done", "call_id": "", "arguments": json.dumps({"say": say}, ensure_ascii=False)}]
             if not calls:
+                self.task_open = False
                 # No tool: either not meant for Glide, or a plain answer.
                 if text:
                     text = EMOJI.sub("", text).strip()
@@ -898,6 +942,7 @@ class RealtimeFront:
                     self._output(c["call_id"], "前一步失败，没有执行")
                     answered.add(c["call_id"])
             if finished is not None:
+                self.task_open = False
                 secs = time.perf_counter() - self.t_stop
                 self.log(f"realtime: done in {secs:.1f} s after speech end, {self.rounds + 1} round(s): {finished}")
                 await self.hands.status("done", finished, self.steps)
