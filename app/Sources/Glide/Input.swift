@@ -61,6 +61,8 @@ enum Input {
         guard let c = code else { return "unknown key in \(combo)" }
         // Quitting apps or the session is never ours to do.
         if flags.contains(.maskCommand) && (c == kVK_ANSI_Q) { return "refused: cmd+q" }
+        // The app switcher lands wherever the user last was: use open_app.
+        if flags.contains(.maskCommand) && c == kVK_Tab { return "refused: cmd+tab, use open_app to switch apps" }
         let d = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(c), keyDown: true)
         d?.flags = flags
         d?.post(tap: .cghidEventTap)
