@@ -86,6 +86,8 @@ def describe(a: dict, obs: dict) -> str:
         return f"输入「{t[:24]}{'…' if len(t) > 24 else ''}」" + ("并回车" if a.get("enter") else "")
     if op == "key":
         return f"按 {a.get('combo')}"
+    if op == "mark":
+        return f"圈出 {names.get(a.get('id'), a.get('text') or '位置')}"
     if op == "capture_window":
         return f"截取 {a.get('app')} 窗口"
     return op or "?"

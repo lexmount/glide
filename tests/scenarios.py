@@ -26,6 +26,8 @@ SCENARIOS = {
     "feishu": [("打开飞书，打开和王枫的聊天，发一句：Glide 自测消息，请忽略", 70, r"done in"),
                ("不对，撤回刚才那条", 60, r"done in")],
     "cancelsend": [("打开飞书，打开和王枫的聊天，发一句：这条不应该发出去", 60, "@stopwhen:pausing before")],
+    "point": [("打开计算器，在屏幕上圈出等号按钮在哪", 40, r"done in")],
+    "teach": [("教我怎么在备忘录里新建一条笔记", 40, r"done in")],
     "shot": [("把计算器的窗口截图，发到飞书里和王枫的聊天", 80, r"done in")],
 }
 
