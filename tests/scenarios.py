@@ -34,6 +34,9 @@ SCENARIOS = {
     "wechat": [("打开微信，打开文件传输助手的聊天，不要发消息", 70, r"done in")],
     "nobody": [("打开飞书，找到和张三丰测试的聊天，不要发消息", 60, r"done in")],
     "wechatsearch": [("打开微信，搜索文件传输助手并打开它的聊天，不要发消息", 70, r"done in")],
+    "baike": [("打开 Safari，去百度百科查一下 macOS，告诉我第一段讲了什么", 90, r"done in")],
+    "tabs": [("在 Safari 里新开一个标签页，打开 bilibili.com", 60, r"done in"),
+             ("把这个标签页关掉", 40, r"done in")],
     "shot": [("把计算器的窗口截图，发到飞书里和王枫的聊天", 80, r"done in")],
 }
 
