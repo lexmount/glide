@@ -491,6 +491,7 @@ class RealtimeFront:
         elif kind == "input_audio_buffer.committed":
             self.t_commit = time.perf_counter()
             self.request = self.caption()
+            self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
             self.rounds = 0
             self.steps = [x for x in self.steps if x.endswith("（边听边做）")] if self.early_opened else []
             self.recent_ops = []
@@ -668,10 +669,6 @@ class RealtimeFront:
         if mine and bare and FILLER.match(bare):
             self.log(f"realtime: {self.caption()!r} is backchannel, ignored")
             await self.hands.status("idle", "")
-            return
-        url = self.pure_url(self.caption()) if mine else None
-        if url:
-            await self._instant_url(url, self.t_stop)
             return
         app = self.pure_open(self.caption()) if mine else None
         if app:  # "打开飞书" said and (usually) already opened while speaking
@@ -905,7 +902,10 @@ class RealtimeFront:
                 self.log(f"realtime: done in {secs:.1f} s after speech end, {self.rounds + 1} round(s): {finished}")
                 await self.hands.status("done", finished, self.steps)
                 asyncio.create_task(self.speak(finished))
-                if self.steps and self.rt.get("verify", True):
+                # Shortcuts alone (cmd+w, cmd+t…) do what they say; checking them
+                # only invites false alarms (two tabs with the same title).
+                only_keys = all(x.startswith("按 ") for x in self.steps)
+                if self.steps and not only_keys and self.rt.get("verify", True):
                     asyncio.create_task(self._verify(self.request, list(self.steps), finished, self.turn))
                 return
             self.rounds += 1
