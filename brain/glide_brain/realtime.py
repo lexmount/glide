@@ -46,10 +46,10 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的语音助手。麦
 操作规则：
 1. 界面元素清单里有的东西用 press 按编号点，最准；清单里没有的用 click_on 按描述点（会精确定位），坐标很明确时才用 click。不要编造编号。
 2. 打开 App、搜索、进入聊天、打开菜单这类会让界面变化的操作之后，先停下等新的屏幕，再继续。
-3. 找人/找群：左侧会话列表里有就直接 press 那一项；没有再 cmd+k 搜索，输入名字时绝不回车（飞书搜索框回车会把内容发给“豆包”AI），看新屏幕的搜索结果，用 press 编号点名字一致（或同音）的联系人/群那一项（不要点“问豆包/AI”之类的项）；结果里没有就 key esc 关掉搜索，done 告诉用户没找到，绝不能进别人的会话。发消息：进入聊天后确认标题是对方名字，再 type_text 输入并 enter=true。
+3. 找人/找群：先确认屏幕上是会话/聊天列表（如果停在“发现”“通讯录”“工作台”等别的页，先点侧边栏的聊天/消息图标回来）；左侧会话列表里有就直接 press 那一项；没有再搜索（飞书 cmd+k；微信 cmd+f 或点列表上方的搜索框），输入名字时绝不回车（飞书搜索框回车会把内容发给“豆包”AI），看新屏幕的搜索结果，用 press 编号点名字一致（或同音）的联系人/群那一项（不要点“问豆包/AI”之类的项；同名的文字也可能只是聊天记录里的一条消息——在“豆包工作”“消息”等分组下、旁边是别的会话名或一行消息内容——那不是这个人）；“豆包工作”里的 AI 对话（页面写着“AI 生成可能有误”）就算标题同名也不是人；打开后看标题，不是对方名字或打开的是 AI 对话，就 key esc 退回并告诉用户没找到这个人；结果里没有就 key esc 关掉搜索，done 告诉用户没找到，绝不能进别人的会话。发消息：进入聊天后确认标题是对方名字，再 type_text 输入并 enter=true。
 4. 每个动作只做一次。做完看新截图：界面没明显变化不代表失败（比如新建的备忘录可能已在列表顶部），先判断再决定，不要重复点同一个按钮。备忘录新建用 key cmd+n。
 5. 发截图/图片给某人：capture_window 截图 → 进入和对方的聊天并确认标题是对方 → 点消息输入框 → key cmd+v → 等新屏幕确认输入框里出现了图片 → key return 发送。不要往输入框里先输空格。
-6. 撤回飞书消息：right_click 自己刚发的那条消息，再点“撤回”。
+6. 撤回飞书消息：right_click 清单里那条消息文字（自己刚发的、最下面那条）→ 右键菜单不在元素清单里，用 click_on 点菜单里的“撤回” → 看新屏幕出现“你撤回了一条消息”再 done。不要先 press 别的按钮。
 7. 写作类要求（润色、加长）由你写出完整文字，用 type_text 配合 replace=true 替换原文。
 8. 用户问“在哪里/怎么做/圈出来/指给我看”时，用 point_at 在屏幕上圈出来并配说明，自己不要点击要圈的东西。相关 App 没在最前面时，先 open_app 打开它，等新屏幕再圈。教多步操作时只圈第一步要点的按钮，done 的 say 里说清后续步骤。
 9. 计算器：一次回复里连做 open_app 计算器 → key esc → type_text "12*34=" keystrokes=true，然后从新屏幕读结果再 done。不要逐个点按钮。
@@ -478,6 +478,8 @@ class RealtimeFront:
                 self.log(f"realtime error: {json.dumps(err, ensure_ascii=False)[:300]}")
 
     def _output(self, call_id: str, result: str) -> None:
+        if not call_id:  # a done we made up ourselves; nothing to answer
+            return
         self.outbox.put_nowait(_ev("conversation.item.create", item={
             "type": "function_call_output", "call_id": call_id, "output": result}))
 
@@ -687,6 +689,12 @@ class RealtimeFront:
     async def _execute(self, calls: list[dict], text: str) -> None:
         answered: set[str] = set()
         try:
+            if not calls and self.steps and self.rounds > 0:
+                # Mid-task the model sometimes just stops, or says the result
+                # instead of calling done: the task is finished, not ignored,
+                # and it still gets the result check and the step summary.
+                say = EMOJI.sub("", text or "").strip() or "完成了"
+                calls = [{"name": "done", "call_id": "", "arguments": json.dumps({"say": say}, ensure_ascii=False)}]
             if not calls:
                 # No tool: either not meant for Glide, or a plain answer.
                 if text:
@@ -722,12 +730,14 @@ class RealtimeFront:
                     t0 = time.perf_counter()
                     xy = await self._locate(str(a.get("what", "")))
                     if not xy:
-                        self.log(f"realtime: click_on {a.get('what')!r} -> not found")
-                        self._output(c["call_id"], "在当前截图上没找到这个东西")
+                        seen = getattr(self, "locate_seen", "")
+                        self.log(f"realtime: click_on {a.get('what')!r} -> not found ({seen})")
+                        self._output(c["call_id"], "在当前窗口里没找到这个东西" + (f"。现在看到的是：{seen}。"
+                                     "如果不在该在的页面，先切到对的页面/标签再找" if seen else ""))
                         answered.add(c["call_id"])
                         break
-                    op = self._point({"op": "right" if a.get("right") else "double" if a.get("double") else "click",
-                                      "x": xy[0], "y": xy[1]})
+                    op = {"op": "right" if a.get("right") else "double" if a.get("double") else "click",
+                          "x": xy[0], "y": xy[1]}
                     risky = self._risky({**op, "name_hint": a.get("what")})
                     if risky and self.rt.get("confirm_s", 2.5):
                         self.log(f"realtime: pausing before {risky}")
@@ -741,9 +751,9 @@ class RealtimeFront:
                     ok = r.get("ok")
                     label = f"点击 {str(a.get('what'))[:20]}"
                     self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
-                    self.log(f"realtime: click_on {a.get('what')!r} -> ({xy[0]},{xy[1]}) "
+                    self.log(f"realtime: click_on {a.get('what')!r} -> ({xy[0]:.0f},{xy[1]:.0f})pt "
                              f"{'ok' if ok else r.get('error')} (locate {(time.perf_counter() - t0) * 1000:.0f} ms)")
-                    self._output(c["call_id"], f"已点击截图位置 ({xy[0]},{xy[1]})" if ok else f"失败：{r.get('error')}")
+                    self._output(c["call_id"], "已点击" if ok else f"失败：{r.get('error')}")
                     answered.add(c["call_id"])
                     changed = True
                     if not ok:
@@ -864,9 +874,10 @@ class RealtimeFront:
             prompt = (f"用户的要求：{request}\n助手做了：{'；'.join(steps)}\n助手告诉用户：{claim}\n"
                       f"现在最前面的 App：{obs.get('app')}，窗口：{obs.get('window') or '-'}（截图是整个屏幕，后面可能露出别的 App）。\n"
                       "判断助手的结论是否被截图明确推翻：只看用户要求的核心结果（做成了/没做成、答案数值），忽略空格、标点、措辞；"
-                      "只按要求本身判断（例如关掉一个标签页不要求窗口消失，打开聊天不要求有新消息）。"
+                      "只按要求本身判断（例如关掉一个标签页不要求窗口消失，打开聊天不要求有新消息；但打开某人/某群的聊天，聊天标题必须是这个人/群，打开的是 AI 助手、AI 对话（豆包工作、“AI 生成可能有误”）或别的会话就是没做成，哪怕 AI 对话的标题同名）。"
                       "只有截图清楚显示结果和结论相反时才 agree=false；看不到、看不清或无法判断时一律 agree=true。"
-                      "只回复 JSON：{\"agree\": true/false, \"say\": \"agree=false 时，一句话说清实际结果\"}")
+                      "先看清再判断。只回复 JSON：{\"seen\": \"截图里和要求相关的关键事实（如聊天窗口顶部的会话名、输入框内容、显示的结果）\", "
+                      "\"agree\": true/false, \"say\": \"agree=false 时，一句话说清实际结果\"}")
             r = await self.checker.json([{"role": "user", "content": [
                 {"type": "text", "text": prompt},
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}}]}], max_tokens=200)
@@ -880,20 +891,44 @@ class RealtimeFront:
                 "type": "message", "role": "user", "content": [{"type": "input_text", "text": f"（核查：{say}）"}]}))
             await self.hands.status("done", "更正：" + say, steps)
 
-    async def _locate(self, what: str) -> tuple[int, int] | None:
-        """Ground a description to screenshot pixels with the fast vision model."""
-        s = self.shot
-        if not s or not what:
+    async def _locate(self, what: str) -> tuple[float, float] | None:
+        """Ground a description to screen points with the fast vision model.
+
+        The display screenshot shows other apps behind the front window, and
+        the locator happily picks their look-alike controls (Feishu's search
+        icon when asked for WeChat's). So it gets only the front window's
+        rectangle, captured fresh and sharper; the whole display only when
+        the window is unknown."""
+        self.locate_seen = ""
+        if not what:
+            return None
+        s = None
+        f = self.obs.get("frame") or []
+        if len(f) == 4 and f[2] > 80 and f[3] > 60:
+            try:
+                r = await self.hands.call("/screenshot", {"rect": [f[0] - 4, f[1] - 4, f[2] + 8, f[3] + 8]})
+                if r.get("image"):
+                    s = r
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"realtime: window shot failed: {exc}")
+        s = s or self.shot
+        if not s:
             return None
         try:
             r = await self.checker.json([{"role": "user", "content": [
-                {"type": "text", "text": f"这张屏幕截图是 {s['width']}x{s['height']} 像素。找到：{what}。"
-                 "只回复 JSON：{\"found\": true/false, \"x\": 中心点横坐标, \"y\": 中心点纵坐标}（截图像素）。找不到时 found=false。"},
+                {"type": "text", "text": f"这张截图是 {s['width']}x{s['height']} 像素。找到：{what}。必须确实是这个东西，不要用相近的别的控件代替。"
+                 "只回复 JSON：{\"found\": true/false, \"x\": 中心点横坐标, \"y\": 中心点纵坐标}（截图像素）。"
+                 "找不到时 {\"found\": false, \"seen\": \"一句话：现在是什么界面、有哪些主要按钮/入口\"}。"},
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + s["image"]}}]}], max_tokens=80)
         except Exception as exc:  # noqa: BLE001
-            self.log(f"realtime: locate failed: {exc}")
-            return None
+            # The model sometimes writes almost-JSON ({"x": 498, y: 225}).
+            m = re.search(r"found\W*(true|false).*?x\W*(\d+).*?y\W*(\d+)", str(exc), re.S)
+            if not m:
+                self.log(f"realtime: locate failed: {exc}")
+                return None
+            r = {"found": m.group(1) == "true", "x": m.group(2), "y": m.group(3)}
         if not r.get("found"):
+            self.locate_seen = str(r.get("seen") or "")[:120]
             return None
         try:
             x, y = int(float(r["x"])), int(float(r["y"]))
@@ -901,7 +936,8 @@ class RealtimeFront:
             return None
         if not (0 <= x < s["width"] and 0 <= y < s["height"]):
             return None
-        return x, y
+        k = s["pt_per_px"]
+        return s["origin_x"] + x * k, s["origin_y"] + y * k
 
     async def _look(self, question: str) -> str:
         s = self.shot

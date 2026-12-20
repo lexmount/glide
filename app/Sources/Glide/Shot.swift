@@ -31,6 +31,32 @@ enum Shot {
         ]
     }
 
+    /// Just a screen rectangle (global points), sharper than the display shot:
+    /// what the locator sees when it must find something in the front window.
+    static func region(_ r: CGRect, maxWidth: Int = 1280) async throws -> [String: Any] {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let center = CGPoint(x: r.midX, y: r.midY)
+        let disp = content.displays.first { $0.frame.contains(center) } ?? content.displays.first!
+        let rect = r.intersection(disp.frame)
+        guard rect.width > 20, rect.height > 20 else { throw NSError(domain: "glide", code: 2) }
+        let mine = content.windows.filter { $0.owningApplication?.processID == getpid() }
+        let cfg = SCStreamConfiguration()
+        cfg.sourceRect = CGRect(x: rect.minX - disp.frame.minX, y: rect.minY - disp.frame.minY,
+                                width: rect.width, height: rect.height)
+        let scale = (NSScreen.screens.first { $0.frame.width == disp.frame.width }?.backingScaleFactor) ?? 2
+        let w = min(maxWidth, Int(rect.width * scale))
+        cfg.width = w
+        cfg.height = Int(Double(w) * rect.height / rect.width)
+        cfg.showsCursor = false
+        let img = try await SCScreenshotManager.captureImage(
+            contentFilter: SCContentFilter(display: disp, excludingWindows: mine), configuration: cfg)
+        guard let data = jpeg(img, quality: 0.8) else { throw NSError(domain: "glide", code: 1) }
+        return [
+            "image": data.base64EncodedString(), "width": img.width, "height": img.height,
+            "origin_x": rect.minX, "origin_y": rect.minY, "pt_per_px": rect.width / Double(img.width),
+        ]
+    }
+
     /// The front window of `app` (by name) onto the clipboard as an image.
     static func windowToClipboard(app: String) async throws -> String? {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)

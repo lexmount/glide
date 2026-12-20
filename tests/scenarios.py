@@ -32,7 +32,11 @@ SCENARIOS = {
     "write": [("在备忘录里新建一条，写一段三句话的周末计划", 70, r"done in"),
               ("再润色一下，写长一点", 70, r"done in")],
     "wechat": [("打开微信，打开文件传输助手的聊天，不要发消息", 70, r"done in")],
+    # 张三丰测试 only exists as a 豆包工作 AI thread (left by an early test).
+    # When Feishu is already on that thread the model may claim success; the
+    # result check must then correct it (look for "verify ... agree: false").
     "nobody": [("打开飞书，找到和张三丰测试的聊天，不要发消息", 60, r"done in")],
+    "nobody2": [("打开飞书，找到和欧阳锋锋测试的聊天，不要发消息", 60, r"done in.*(没|未|不)")],
     "wechatsearch": [("打开微信，搜索文件传输助手并打开它的聊天，不要发消息", 70, r"done in")],
     "baike": [("打开 Safari，去百度百科查一下 macOS，告诉我第一段讲了什么", 90, r"done in")],
     "tabs": [("在 Safari 里新开一个标签页，打开 bilibili.com", 60, r"done in"),
@@ -83,7 +87,7 @@ def main(names):
                 ok = "ok"
             first = next((l for l in lines[start:] if "first action" in l), "")
             results.append((name, req, ok, time.time() - t, [first, last]))
-            time.sleep(3.5)
+            time.sleep(6)
     p.terminate()
     print("\n==== RESULTS")
     for name, req, ok, secs, info in results:
