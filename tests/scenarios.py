@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parent.parent
 END = re.compile(r"realtime: (done in|said|not a command|instant open|instant url)|步数用完|realtime error|Traceback")
 
 # name: list of (request, max seconds, regex the final log line must match or None)
+# Never add a scenario that types into a terminal: on a dev machine the front
+# terminal may be the one running your coding agent, and Glide would type
+# (and press Enter) into it.
 SCENARIOS = {
     "open": [("打开计算器", 25, r"done in")],
     "calc": [("打开计算器，算一下 12 乘以 34 等于多少，告诉我结果", 60, r"408")],

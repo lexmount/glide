@@ -24,6 +24,8 @@ struct Elem {
 /// Reads the frontmost app's accessibility tree into a flat, numbered list.
 final class AXReader {
     private(set) var last: [Elem] = []
+    /// The app the element list was read from: numbers mean nothing in another app.
+    private(set) var lastPid: pid_t = 0
     private var primed = Set<pid_t>()
 
     static let inputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
@@ -83,6 +85,7 @@ final class AXReader {
     func observe(maxElems: Int = 350) -> [String: Any] {
         guard let front = NSWorkspace.shared.frontmostApplication else { return ["error": "no frontmost app"] }
         let pid = front.processIdentifier
+        lastPid = pid
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
         prime(app, pid: pid)

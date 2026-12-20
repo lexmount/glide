@@ -255,6 +255,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return nil
         }
         var err: String? = nil
+        let front = NSWorkspace.shared.frontmostApplication
+        // Element numbers come from the last screen read; if another app has come
+        // to the front since, number 53 is something else entirely (focusing it
+        // would even pull the old app back). Ask for a fresh look instead.
+        if id != nil, ["press", "click", "double", "right", "type", "scroll"].contains(op),
+           let f = front, ax.lastPid != 0, f.processIdentifier != ax.lastPid, f.processIdentifier != getpid() {
+            return ["ok": false, "error": "stale: \(f.localizedName ?? "another app") is in front now, element numbers are from the previous screen; wait for the new screen"]
+        }
+        // Typing or Enter into a terminal runs commands: only when the request is about one.
+        let terminals = ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty",
+                         "net.kovidgoyal.kitty", "org.alacritty", "co.zeit.hyper"]
+        if ["type", "key"].contains(op), b["terminal_ok"] as? Bool != true,
+           let bid = front?.bundleIdentifier, terminals.contains(bid) {
+            return ["ok": false, "error": "refused: \(front?.localizedName ?? "a terminal") is in front; not typing into a terminal the user did not ask for. open_app the right app first"]
+        }
         switch op {
         case "open":
             err = await onAX { Input.open(b["app"] as? String ?? "") }

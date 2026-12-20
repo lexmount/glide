@@ -895,7 +895,17 @@ class RealtimeFront:
                     answered.add(c["call_id"])
                     continue
                 op = self._op(name, a)
+                if op and op.get("op") in ("type", "key") and re.search(r"终端|terminal|iterm|命令行|shell|warp|ghostty",
+                                                                       self.request or "", re.I):
+                    op["terminal_ok"] = True
                 sig = json.dumps(op, sort_keys=True, ensure_ascii=False) if op else ""
+                # Going round in circles (esc, cmd+k, esc, cmd+k…): this way does not work.
+                if op and op.get("op") == "key" and self.recent_ops[-8:].count(sig) >= 3:
+                    self.log(f"realtime: blocked a looping {name} {a}")
+                    self._output(c["call_id"], "已拦截：你在反复做同样的操作，这条路走不通。不要再试了，"
+                                               "根据现在看到的直接 done：做成了就说结果，没做成就如实告诉用户（例如没找到这个人）。")
+                    answered.add(c["call_id"])
+                    break
                 # A third identical action within the last few (shortcuts in
                 # between do not count: cmd+l, the same URL, cmd+l, the same URL…).
                 if op and op.get("op") not in ("scroll", "key") and self.recent_ops[-6:].count(sig) >= 2:
@@ -979,6 +989,12 @@ class RealtimeFront:
     def _risky(self, op: dict) -> str | None:
         """What an action would do that cannot be taken back, if anything."""
         app = (self.obs.get("app") or "").lower()
+        if any(t in app for t in ("终端", "terminal", "iterm", "warp", "ghostty", "kitty", "alacritty", "hyper")):
+            if op.get("op") == "type" and op.get("enter"):
+                t = op.get("text", "")
+                return f"在{self.obs.get('app')}里执行「{t[:16]}{'…' if len(t) > 16 else ''}」"
+            if op.get("op") == "key" and op.get("combo", "").lower() in ("return", "enter"):
+                return f"在{self.obs.get('app')}里执行命令"
         if op.get("op") == "type" and op.get("enter") and any(a in app for a in self.SEND_APPS):
             t = op.get("text", "")
             return f"发送「{t[:12]}{'…' if len(t) > 12 else ''}」"
@@ -1024,6 +1040,9 @@ class RealtimeFront:
             self.outbox.put_nowait(_ev("conversation.item.create", item={
                 "type": "message", "role": "user", "content": [{"type": "input_text", "text": f"（核查：{say}）"}]}))
             await self.hands.status("done", "更正：" + say, steps)
+            if self.rt.get("speak", True) and turn == self.turn:
+                short = say.split("。")[0]
+                asyncio.create_task(self.speak("更正：" + short if len(short) <= 34 else "更正一下，刚才的结果不对，详情看浮窗。"))
 
     async def _locate(self, what: str) -> tuple[float, float] | None:
         """Ground a description to screen points with the fast vision model.
