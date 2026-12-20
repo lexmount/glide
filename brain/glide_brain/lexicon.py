@@ -29,6 +29,9 @@ BUILTIN = [
     "撤回", "润色", "扩写", "加长", "缩短", "精简", "截图", "截屏", "发给", "转发", "置顶", "群聊", "私聊",
     "新建", "备忘", "搜索", "打开", "关掉", "撤销", "重做", "复制", "粘贴", "回复", "@所有人", "表情",
     "文档", "多维表格", "日程", "会议", "妙记", "云文档", "知识库",
+    # websites people name
+    "GitHub", "github.com", "bilibili", "B站", "百度", "百度百科", "知乎", "淘宝", "京东", "抖音", "小红书",
+    "微博", "YouTube", "Google", "谷歌", "OpenAI", "ChatGPT", "Claude", "点com", "点cn", "网址", "标签页",
 ]
 
 _CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -122,7 +125,7 @@ class Lexicon:
         out: list[str] = []
         seen = set()
         recent = sorted(self.screen, key=self.screen.get, reverse=True)
-        for w in self.feishu + recent + BUILTIN:
+        for w in BUILTIN + self.feishu + recent:  # built-ins first: never cut by a long contact list
             if w not in seen:
                 seen.add(w)
                 out.append(w)
