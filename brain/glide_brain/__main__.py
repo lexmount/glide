@@ -18,6 +18,7 @@ from .agent import Agent, fmt_obs
 from .asr import Listener, Utterance
 from .hands import Hands
 from .lexicon import Lexicon
+from .realtime import RealtimeFront
 from .llm import LLM
 
 STOP_ONLY = re.compile(r"^(停|停下|停止|别做了|算了|取消|stop)[。！!.\s]*$", re.I)
@@ -41,6 +42,8 @@ async def serve() -> None:
     running: asyncio.Task | None = None
     utt: Utterance | None = None
     listener: Listener | None = None
+    front: RealtimeFront | None = None
+    caption = ""
     resume_later: asyncio.Handle | None = None
     t_speech = 0.0
     asyncio.create_task(lexicon.refresh_feishu(log))
@@ -78,21 +81,40 @@ async def serve() -> None:
         log(f"task: {text}")
         running = asyncio.create_task(agent.run(text))
 
+    def stop_task() -> None:
+        if busy():
+            running.cancel()
+        resume()
+        asyncio.create_task(hands.status("stopped", "已停止"))
+
+    def ignore() -> None:
+        resume()
+        if not busy():
+            asyncio.create_task(hands.status("idle", "常听中" if listener else ""))
+
     def heard(text: str, how: str) -> None:
         bare = re.sub(r"[\s。，,.!！?？、~～]+", "", text)
         log(f"heard ({how}, {(time.perf_counter() - t_speech) * 1000:.0f} ms after speech start): {text!r}")
         if not bare or FILLER.match(bare):
-            resume()
-            if not busy():
-                asyncio.create_task(hands.status("idle", "常听中" if listener else ""))
-            return
+            return ignore()
         if STOP_ONLY.match(text):
-            if busy():
-                running.cancel()
-            resume()
-            asyncio.create_task(hands.status("stopped", "已停止"))
-            return
-        start_task(text)
+            return stop_task()
+        if how == "push to talk":
+            return start_task(text)
+        asyncio.create_task(judge(text))
+
+    async def judge(text: str) -> None:
+        # Always listening also hears conversations with other people: only
+        # what is meant for Glide may interrupt or start anything.
+        t = time.perf_counter()
+        kind = await agent.intent(text, agent.history[-1]["task"] if busy() and agent.history else None)
+        log(f"intent: {kind} ({(time.perf_counter() - t) * 1000:.0f} ms)")
+        if kind == "chat":
+            ignore()
+        elif kind == "stop":
+            stop_task()
+        else:
+            start_task(text)
 
     def partial(text: str) -> None:
         asyncio.create_task(hands.status("listening", text or "…"))
@@ -107,8 +129,25 @@ async def serve() -> None:
             resume()
             await hands.status("error", u.error or "没听清，再说一次")
 
+    def caption_final(text: str) -> None:
+        # Realtime mode: speech recognition only shows what was heard; the
+        # realtime model hears the audio itself and decides.
+        nonlocal caption
+        caption = text
+        lexicon.remember(text)
+        log(f"heard (caption): {text!r}")
+        if front and len(re.sub(r"[\s。，,.!！?？、~～]+", "", text)) > 1:
+            front.heard(text)
+
+    def caption_partial(text: str) -> None:
+        nonlocal caption
+        caption = text
+        asyncio.create_task(hands.status("listening", text or "…"))
+        if front:
+            front.partial(text)
+
     async def listen_on() -> None:
-        nonlocal listener
+        nonlocal listener, front
         if listener:
             return
         try:
@@ -116,10 +155,16 @@ async def serve() -> None:
         except Exception:  # noqa: BLE001 - context is a bonus
             pass
         await lexicon.refresh_feishu(log)
-        listener = Listener(cfg, lexicon.corpus, on_speech=pause, on_partial=partial,
-                            on_final=lambda t: heard(t, "listening"), log=log)
+        if cfg["realtime"].get("enabled"):
+            front = RealtimeFront(cfg, hands, log, lexicon, caption=lambda: caption)
+            front.start()
+            listener = Listener(cfg, lexicon.corpus, on_speech=lambda: None, on_partial=caption_partial,
+                                on_final=caption_final, log=log)
+        else:
+            listener = Listener(cfg, lexicon.corpus, on_speech=pause, on_partial=partial,
+                                on_final=lambda t: heard(t, "listening"), log=log)
         listener.start()
-        log("always listening: on")
+        log(f"always listening: on ({'realtime ' + cfg['realtime']['model'] if front else 'asr + planner'})")
 
     while line := await reader.readline():
         try:
@@ -132,8 +177,13 @@ async def serve() -> None:
             if utt:
                 utt.feed(pcm)
             elif listener:
-                listener.feed(pcm)
+                if not (front and front.speaking and not cfg["realtime"].get("barge_in", False)):
+                    listener.feed(pcm)
+                if front:
+                    front.feed(pcm)
         elif kind == "ptt_down":
+            if front:
+                front.hush()
             pause()
             utt = Utterance(cfg, lexicon.corpus(), partial)
             utt.start()
@@ -150,6 +200,9 @@ async def serve() -> None:
             elif listener:
                 listener.stop()
                 listener = None
+                if front:
+                    front.stop()
+                    front = None
                 resume()
                 log("always listening: off")
         elif kind == "log":
@@ -157,6 +210,8 @@ async def serve() -> None:
         elif kind == "task":
             start_task(msg.get("text", ""))
         elif kind == "stop":
+            if front:
+                front.interrupt()
             if busy():
                 running.cancel()
                 log("stopped by Esc")

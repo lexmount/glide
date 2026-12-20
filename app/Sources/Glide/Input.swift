@@ -91,9 +91,27 @@ enum Input {
         let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
         if let a = running.first(where: { ($0.localizedName ?? "").lowercased() == n })
             ?? running.first(where: { ($0.localizedName ?? "").lowercased().contains(n) }) {
+            // Since macOS 14 a background app's activate() is often ignored
+            // (cooperative activation), and activating an app whose windows
+            // are all closed (WeChat after cmd+w) shows nothing. Opening it
+            // through Launch Services does both: it comes to the front and
+            // gets the reopen event, which brings back its main window.
+            let pid = a.processIdentifier
             a.unhide()
-            a.activate(options: [.activateAllWindows])
-            return waitFront(a.processIdentifier)
+            if let url = a.bundleURL {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                let sem = DispatchSemaphore(value: 0)
+                NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in sem.signal() }
+                _ = sem.wait(timeout: .now() + 5)
+            }
+            if !isFront(pid, within: 1.5) {
+                a.activate(options: [.activateAllWindows])
+                if !isFront(pid, within: 1.5) { return "\(name) did not come to the front" }
+            }
+            for _ in 0..<15 where !hasWindow(pid) { usleep(100_000) }
+            usleep(200_000)
+            return nil
         }
         if let url = appURL(name) {
             let cfg = NSWorkspace.OpenConfiguration()
@@ -129,6 +147,26 @@ enum Input {
         let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         let paths = out.split(separator: "\n").map(String.init).filter { !$0.contains("/Library/") || $0.hasPrefix("/Applications") }
         return paths.sorted { $0.count < $1.count }.first.map { URL(fileURLWithPath: $0) }
+    }
+
+    /// Whether the app has a normal, reasonably sized window on screen.
+    static func hasWindow(_ pid: pid_t) -> Bool {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        return list.contains { w in
+            guard (w[kCGWindowOwnerPID as String] as? Int).map(pid_t.init) == pid,
+                  w[kCGWindowLayer as String] as? Int == 0,
+                  let b = w[kCGWindowBounds as String] as? [String: Double] else { return false }
+            return (b["Width"] ?? 0) > 200 && (b["Height"] ?? 0) > 150
+        }
+    }
+
+    static func isFront(_ pid: pid_t, within s: Double) -> Bool {
+        for _ in 0..<Int(s * 10) {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return true }
+            usleep(100_000)
+        }
+        return false
     }
 
     static func waitFront(_ pid: pid_t) -> String? {

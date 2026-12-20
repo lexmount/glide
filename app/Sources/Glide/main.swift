@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "输入任务…", action: #selector(askTask), keyEquivalent: "")
         listenItem.target = self
         menu.addItem(listenItem)
+        menu.addItem(withTitle: "显示浮条", action: #selector(showBar), keyEquivalent: "")
         menu.addItem(withTitle: "检查权限", action: #selector(checkPerms), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Glide", action: #selector(quit), keyEquivalent: "q")
@@ -47,7 +48,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         writeSession()
         startBrain()
         installKeys()
-        mic.onChunk = { [weak self] d in self?.toBrain(["type": "audio", "pcm": d.base64EncodedString()]) }
+        overlay.onSubmit = { [weak self] t in self?.toBrain(["type": "task", "text": t]) }
+        overlay.onToggleListen = { [weak self] in self?.toggleListening() }
+        overlay.onCheckPerms = { [weak self] in self?.checkPerms() }
+        overlay.onQuit = { [weak self] in self?.quit() }
+        mic.onChunk = { [weak self] d in
+            self?.toBrain(["type": "audio", "pcm": d.base64EncodedString()])
+            // Voice level for the orb: RMS of the chunk, scaled so speech reaches ~1.
+            var sum = 0.0
+            let n = d.count / 2
+            d.withUnsafeBytes { raw in
+                for v in raw.bindMemory(to: Int16.self) { let f = Double(v) / 32768; sum += f * f }
+            }
+            let level = n > 0 ? min(1, sqrt(sum / Double(n)) * 9) : 0
+            DispatchQueue.main.async { self?.overlay.setLevel(CGFloat(level)) }
+        }
         mic.onInfo = { [weak self] s in self?.toBrain(["type": "log", "text": s]) }
         checkPerms()
     }
@@ -100,10 +115,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // Audio arrives on the capture thread while clicks and keys come from the
+    // main thread; writes to the pipe must not interleave, or two lines turn
+    // into one unreadable line and the brain drops both.
+    let brainOut = DispatchQueue(label: "glide.brain.out")
+
     func toBrain(_ msg: [String: Any]) {
         guard let fh = brainIn, var d = try? JSONSerialization.data(withJSONObject: msg) else { return }
         d.append(0x0A)
-        try? fh.write(contentsOf: d)
+        brainOut.async { try? fh.write(contentsOf: d) }
     }
 
     // MARK: keys: hold Right Option to talk, Esc twice to stop
@@ -146,21 +166,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func toggleListening() { setListening(!listening) }
 
+    @objc func showBar() { overlay.setVisible(true) }
+
     func setListening(_ on: Bool) {
         listening = on
-        if on { mic.start() } else { mic.stop() }
         toBrain(["type": "listen", "on": on])
+        if on { mic.start() } else { mic.stop() }
         status.button?.title = on ? "◉ 听" : "◉"
         listenItem.state = on ? .on : .off
-        overlay.show(state: on ? "listening" : "stopped",
-                     text: on ? "常听已开启：直接说话，说话会打断正在做的事；连按两下右 Option 关闭" : "常听已关闭",
-                     steps: [])
-        if on {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                guard let self, self.listening else { return }
-                self.overlay.show(state: "idle", text: "常听中", steps: nil)
-            }
-        }
+        overlay.setListening(on)
+        overlay.show(state: "idle", text: "", steps: [])
     }
 
     func keyDown(_ e: NSEvent) {
@@ -297,8 +312,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var missing: [String] = []
         if !axOK { missing.append("辅助功能") }
         if !scOK { missing.append("屏幕录制") }
-        overlay.show(state: missing.isEmpty ? "idle" : "error",
-                     text: missing.isEmpty ? "就绪：按住右 Option 说话，连按两下右 Option 常听，连按两下 Esc 停止" : "缺少权限：" + missing.joined(separator: "、"),
+        overlay.show(state: missing.isEmpty ? "done" : "error",
+                     text: missing.isEmpty ? "权限正常，可以开始了" : "缺少权限：" + missing.joined(separator: "、"),
                      steps: nil)
     }
 

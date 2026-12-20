@@ -38,6 +38,24 @@ DEFAULTS = {
         "app_id_key": "DOUBAO_ASR_APP_ID",
         "token_key": "DOUBAO_ASR_ACCESS_TOKEN",
     },
+    # Always-listening mode on a realtime model: it hears the audio itself,
+    # sees the newest screenshot and acts through tool calls. enabled=false
+    # goes back to speech recognition + planner loop.
+    "realtime": {
+        "enabled": True,
+        "url": "wss://token-nj.local.lexmount.net/v1/realtime",
+        "key": "OPENAI_API_KEY",
+        "model": "gpt-realtime-2.1",
+        "silence_ms": 500,
+        "max_rounds": 12,
+        "speak": True,  # read replies aloud (macOS say)
+        # true keeps the mic open while Glide speaks (only with headphones:
+        # through speakers it hears itself). false pauses the mic meanwhile, so
+        # only the first short sentence is spoken and the rest stays in the bar.
+        "barge_in": False,
+        "voice": "Tingting",
+        "rate": 230,
+    },
     "max_steps": 15,
     "speak": False,  # read final answers aloud with macOS `say`
 }
