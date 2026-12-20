@@ -258,6 +258,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch op {
         case "open":
             err = await onAX { Input.open(b["app"] as? String ?? "") }
+        case "url":
+            // A web address in the default browser, like typing it in Spotlight.
+            var u = (b["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            if !u.contains("://") { u = "https://" + u }
+            if let url = URL(string: u), let host = url.host, host.contains(".") {
+                let ok = await MainActor.run { NSWorkspace.shared.open(url) }
+                if !ok { err = "could not open \(u)" }
+            } else { err = "not a web address: \(u)" }
         case "press":
             if let id { err = await onAX { self.ax.press(id) } } else if let p = pt() { Input.click(p) } else { err = "press needs id or x,y" }
         case "click", "double", "right":

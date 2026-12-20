@@ -8,7 +8,7 @@ import json, re, subprocess, sys, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-END = re.compile(r"realtime: (done in|said|not a command|instant open)|步数用完|realtime error|Traceback")
+END = re.compile(r"realtime: (done in|said|not a command|instant open|instant url)|步数用完|realtime error|Traceback")
 
 # name: list of (request, max seconds, regex the final log line must match or None)
 SCENARIOS = {
@@ -43,6 +43,12 @@ SCENARIOS = {
              ("把这个标签页关掉", 40, r"done in")],
     "cross": [("打开 Safari 去百度百科查一下 macOS，把第一段的内容记到一条新备忘录里", 100, r"done in")],
     "shot": [("把计算器的窗口截图，发到飞书里和王枫的聊天", 80, r"done in")],
+    "url": [("打开 github.com", 40, r"done in")],
+    "finder": [("打开下载文件夹", 40, r"done in")],
+    "english": [("open Notes and create a new note that says hello from Glide", 60, r"done in")],
+    "settings": [("打开系统设置里的显示器设置", 50, r"done in")],
+    "whatsup": [("我现在屏幕上开着的是什么", 30, r"said|done in")],
+    "vague": [("关掉它", 30, r"said|done in")],
 }
 
 
