@@ -37,6 +37,7 @@ SCENARIOS = {
     "baike": [("打开 Safari，去百度百科查一下 macOS，告诉我第一段讲了什么", 90, r"done in")],
     "tabs": [("在 Safari 里新开一个标签页，打开 bilibili.com", 60, r"done in"),
              ("把这个标签页关掉", 40, r"done in")],
+    "cross": [("打开 Safari 去百度百科查一下 macOS，把第一段的内容记到一条新备忘录里", 100, r"done in")],
     "shot": [("把计算器的窗口截图，发到飞书里和王枫的聊天", 80, r"done in")],
 }
 
