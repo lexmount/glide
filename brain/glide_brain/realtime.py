@@ -34,6 +34,7 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的语音助手。麦
 每次工具执行完，你会收到结果和新的屏幕，再决定下一步；全部做完时调用 done，say 用一句不超过 20 个字的中文告诉用户结果。用户问内容（查资料、读页面、问数值）时，say 必须直接给出答案本身，可以 2–4 句，不要只说“已查到”“第一段是概要”这种空话。
 如果最后一个动作执行完任务就一定完成了（打开 App、进入某个聊天、切换窗口、按快捷键、在已确认的输入框里输入文字），在同一次回复里紧接着调用 done，不要再等新屏幕确认；需要看结果才能回答或判断的（搜索后要读答案、找不准的目标、发送消息）才等新屏幕。
 浏览器：新开标签页用 key cmd+t，打开网址用 key cmd+l 再 type_text 网址 enter=true，关掉当前标签页用 key cmd+w（只在用户要求时）。
+上网查资料：不要猜具体页面的网址（猜的网址常常不存在）；用户点名了网站（如百度百科）就去该网站首页用它的搜索框搜，否则 cmd+l 直接输入关键词 enter=true 用搜索引擎搜，然后读结果页；结果页摘要里有答案就直接回答，不必点进去。
 涉及多个 App 的任务按顺序做：先在第一个 App 里把需要的内容拿到（读到的文字直接记在你的上下文里，不必复制粘贴），再切到下一个 App，不要来回切换。
 能确定结果的连续动作放进同一次回复一口气做完：例如“open_app 备忘录 → key cmd+n → type_text（不带 id，新建后光标已在新内容里）→ done”只需一次回复。
 用户说“新建”时一定要新建（通常 cmd+n），绝不能改写或替换已有文档、备忘录里的内容；只有用户明确说改刚才那段时才用 replace。
@@ -68,6 +69,10 @@ KNOWN_APPS = ["飞书", "Lark", "备忘录", "Safari", "Chrome", "Google Chrome"
 FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好|好的|好吧|行|行吧|可以|对|对对|是|是的|嗯嗯|ok|okay|谢谢|收到|知道了)+$", re.I)
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
 PURE_OPEN = re.compile(r"^(?:请|帮我|给我)?(?:打开|切到|切换到|回到|启动|开一下)(?:一下)?\s*(.{1,16}?)\s*(?:吧|一下)?[。.!！~～]*$")
+# "打开 github.com" / "访问 https://…": a web address alone, no model needed.
+PURE_URL = re.compile(r"^(?:请|帮我|给我)?(?:打开|访问|去|上|进入)(?:一下)?\s*((?:https?://)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*"
+                      r"\.(?:com|cn|net|org|io|ai|dev|app|co|edu|gov|tv|me|info|xyz)(?:\.[a-z]{2})?(?:[/?#][^\s]*)?)"
+                      r"\s*(?:吧|一下)?[。.!！~～]*$", re.I)
 OPEN_VERB = re.compile(r"(?:打开|切到|切换到|回到|开一下|启动)\s*([^\s，,。！？!?、]{1,16})")
 
 
@@ -85,7 +90,7 @@ TOOLS = [
     _tool("type_text", "输入文字。给 id 会先点进那个输入框；enter=true 输入后回车；replace=true 先清空原内容；"
           "keystrokes=true 用逐个按键代替粘贴（计算器、游戏等不接受粘贴的地方，只限英文数字符号）",
           {"text": _STR, "id": _INT, "enter": _BOOL, "replace": _BOOL, "keystrokes": _BOOL}, ["text"]),
-    _tool("key", "快捷键，例如 cmd+k、cmd+n、return、esc、cmd+z", {"combo": _STR}, ["combo"]),
+    _tool("key", "快捷键，例如 cmd+k、cmd+n、return、esc、cmd+z。只作用于最前面的 App：要用的 App 不在最前面时，先 open_app 再按", {"combo": _STR}, ["combo"]),
     _tool("scroll", "滚动，dy 是行数（-5 约半屏向下，正数向上，范围 -25..25）。可给 id 指定在哪个元素上滚动", {"dy": _INT, "id": _INT}, ["dy"]),
     _tool("open_app", "打开或切换到某个 App（用它显示的名字，如 飞书、备忘录、Safari）", {"name": _STR}, ["name"]),
     _tool("wait", "等界面加载，毫秒", {"ms": _INT}, ["ms"]),
@@ -159,8 +164,10 @@ class RealtimeFront:
         self.want_image = False
         self.retry_turn = -1
         self.done_n = 0
-        self.failed_once = False
+        self.failed_once = 0
         self.ask_after_done = False
+        self.items: list[tuple[str, int]] = []  # (conversation item id, turn), oldest first
+        self.in_tokens = 0  # input tokens of the last response
         self.t_active = 0.0  # last request; the screen stream runs for a while after it
         self.voice: asyncio.subprocess.Process | None = None
         self.speaking = False  # the mic is not forwarded while Glide talks
@@ -276,6 +283,26 @@ class RealtimeFront:
         app = self.resolve_app(m.group(1))
         return app if app and len(m.group(1)) <= len(app) + 1 else None
 
+    @staticmethod
+    def pure_url(text: str) -> str | None:
+        t = re.sub(r"\s*点\s*(com|cn|net|org|io|ai)\b", r".\1", text.strip(), flags=re.I)
+        m = PURE_URL.match(t)
+        return m.group(1).rstrip(".。") if m else None
+
+    async def _instant_url(self, url: str, t: float) -> None:
+        self.turn += 1
+        self.interrupt()
+        r = await self.hands.act({"op": "url", "url": url})
+        ok = bool(r.get("ok"))
+        self.t_last_act = time.perf_counter()
+        say = f"已打开 {url}" if ok else f"打不开 {url}"
+        self.log(f"realtime: instant url {url!r} -> {'ok' if ok else r.get('error')}; done in "
+                 f"{time.perf_counter() - t:.1f} s after speech end, 0 round(s): {say}")
+        self.outbox.put_nowait(_ev("conversation.item.create", item={
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": f"（用户说：打开 {url}。Glide 已直接用默认浏览器{say}。）"}]}))
+        self.steps = [f"打开 {url}"]
+        await self.hands.status("done" if ok else "error", say, self.steps)
+
     async def _instant_open(self, app: str, t: float, already: bool = False) -> None:
         self.turn += 1
         self.interrupt()
@@ -344,6 +371,10 @@ class RealtimeFront:
     def submit(self, text: str) -> None:
         """A typed request (Glide bar) or a push-to-talk sentence."""
         self.log(f"realtime: typed {text!r}")
+        url = self.pure_url(text)
+        if url:
+            asyncio.create_task(self._instant_url(url, time.perf_counter()))
+            return
         app = self.pure_open(text)
         if app:
             asyncio.create_task(self._instant_open(app, time.perf_counter()))
@@ -357,7 +388,9 @@ class RealtimeFront:
             await asyncio.sleep(0.1)
         self.turn += 1
         self.interrupt()
+        self._trim()
         self.rounds, self.steps, self.t_first_action, self.recent_ops = 0, [], 0.0, []
+        self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
         self.t_stop = t
         self.request = text
         await self.hands.status("thinking", text, [])
@@ -400,8 +433,46 @@ class RealtimeFront:
 
     # -- events -----------------------------------------------------------
 
+    def _trim(self) -> None:
+        """Forget old tasks once the conversation gets big.
+
+        Every request re-reads the whole conversation: past ~11k tokens the
+        gateway's per-minute token budget runs out within a few tasks ("too
+        many tokens"), and old tasks start to steer new ones (a request for
+        someone else ending in the chat of the person from the last three
+        tasks). Trimming breaks the cached prefix once, so it is done rarely
+        and deeply: only the last two turns stay."""
+        if self.in_tokens < int(self.rt.get("trim_tokens", 11000)):
+            return
+        keep_from = self.turn - 1
+        old = [i for i, t in self.items if t < keep_from and i != self.obs_item]
+        if not old:
+            return
+        for i in old:
+            self.outbox.put_nowait(_ev("conversation.item.delete", item_id=i))
+        gone = set(old)
+        self.items = [(i, t) for i, t in self.items if i not in gone]
+        self.obs_kept = [i for i in self.obs_kept if i not in gone]
+        self.log(f"realtime: trimmed {len(old)} old item(s) at {self.in_tokens} input tokens")
+        self.in_tokens = 0
+
+    def _trim_now(self) -> None:
+        saved, self.in_tokens = self.in_tokens, 10 ** 9
+        self._trim()
+        if self.in_tokens:
+            self.in_tokens = saved
+
     async def _on_event(self, e: dict) -> None:
         kind = e.get("type", "")
+        if kind in ("conversation.item.added", "conversation.item.created"):
+            iid = (e.get("item") or {}).get("id")
+            if iid and all(iid != i for i, _ in self.items[-50:]):
+                self.items.append((iid, self.turn))
+            return
+        if kind == "conversation.item.deleted":
+            iid = e.get("item_id")
+            self.items = [(i, t) for i, t in self.items if i != iid]
+            return
         if kind == "input_audio_buffer.speech_started":
             # The user talks: nothing more happens until we know what they want.
             self.log("realtime: speech started")
@@ -409,6 +480,7 @@ class RealtimeFront:
             busy = (self.exec_task and not self.exec_task.done()) or self.response_active
             self.turn += 1
             self.interrupt()
+            self._trim()
             if busy:
                 self.log("realtime: paused, user is talking")
             self.obs_task = asyncio.create_task(self._observe(fresh_s=1.0))
@@ -439,6 +511,7 @@ class RealtimeFront:
                 return
             r = e.get("response") or {}
             u = r.get("usage") or {}
+            self.in_tokens = int(u.get("input_tokens") or 0) or self.in_tokens
             self.log(f"realtime: response {r.get('status')} in {(time.perf_counter() - self.t_ask) * 1000:.0f} ms, "
                      f"{len([o for o in r.get('output') or [] if o.get('type') == 'function_call'])} call(s), "
                      f"in {u.get('input_tokens')} tok (cached {(u.get('input_token_details') or {}).get('cached_tokens')})"
@@ -452,16 +525,21 @@ class RealtimeFront:
                     # A gateway/model failure, not ours: ask once more, then say so.
                     self.log(f"realtime: response {r.get('status')}: {json.dumps(r.get('status_details'), ensure_ascii=False)[:200]}")
                     limited = "rate_limit" in json.dumps(r.get("status_details") or {})
-                    if not self.failed_once:
-                        self.failed_once = True
-                        await asyncio.sleep(3.0 if limited else 0.5)
-                        self._ask()
+                    if limited:  # the budget is per minute: shrink the conversation and wait it out
+                        self._trim_now()
+                    tries = 3 if limited else 1
+                    if self.failed_once < tries:
+                        self.failed_once += 1
+                        await asyncio.sleep((3.0 * self.failed_once) if limited else 0.5)
+                        if self.asked_turn == self.turn:
+                            await self.hands.status("thinking", "模型限流，稍等重试…" if limited else "重试中…", self.steps)
+                            self._ask()
                     else:
-                        self.failed_once = False
+                        self.failed_once = 0
                         await self.hands.status("error", "请求太频繁，模型限流了，稍等几秒再说" if limited
                                                 else "模型出错了，请再说一次", self.steps)
                 return
-            self.failed_once = False
+            self.failed_once = 0
             said = []
             for o in r.get("output") or []:
                 if o.get("type") == "message":
@@ -590,6 +668,10 @@ class RealtimeFront:
         if mine and bare and FILLER.match(bare):
             self.log(f"realtime: {self.caption()!r} is backchannel, ignored")
             await self.hands.status("idle", "")
+            return
+        url = self.pure_url(self.caption()) if mine else None
+        if url:
+            await self._instant_url(url, self.t_stop)
             return
         app = self.pure_open(self.caption()) if mine else None
         if app:  # "打开飞书" said and (usually) already opened while speaking
@@ -773,7 +855,9 @@ class RealtimeFront:
                     continue
                 op = self._op(name, a)
                 sig = json.dumps(op, sort_keys=True, ensure_ascii=False) if op else ""
-                if op and op.get("op") not in ("scroll", "key") and self.recent_ops[-2:] == [sig, sig]:
+                # A third identical action within the last few (shortcuts in
+                # between do not count: cmd+l, the same URL, cmd+l, the same URL…).
+                if op and op.get("op") not in ("scroll", "key") and self.recent_ops[-6:].count(sig) >= 2:
                     self.log(f"realtime: blocked a third identical {name} {a}")
                     self._output(c["call_id"], "已拦截：同一个操作刚连续做过两次。先看新截图判断它其实已经生效了没有；"
                                                "已经生效就调用 done，没生效就换一种做法（快捷键、别的元素）。")
@@ -797,7 +881,7 @@ class RealtimeFront:
                     self.log(f"realtime: first action {(self.t_first_action - self.t_stop) * 1000:.0f} ms after speech end")
                 r = await self.hands.act(op)
                 self.t_last_act = time.perf_counter()
-                self.recent_ops = (self.recent_ops + [sig])[-4:]
+                self.recent_ops = (self.recent_ops + [sig])[-8:]
                 ok = r.get("ok")
                 self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
                 self.log(f"realtime: {name} {json.dumps(a, ensure_ascii=False)[:120]} [{label}] -> {'ok' if ok else r.get('error')}")
@@ -807,7 +891,11 @@ class RealtimeFront:
                 if not ok:
                     break
                 # Short settle, then the next observation shows the result.
-                await asyncio.sleep(0.6 if name == "open_app" else 0.12 if name in ("type_text", "key") else 0.2)
+                settle = 0.6 if name == "open_app" else 0.12 if name in ("type_text", "key") else 0.2
+                app = (self.obs.get("app") or "").lower()
+                if op.get("enter") and any(b in app for b in ("safari", "chrome", "edge", "firefox", "arc", "浏览器")):
+                    settle = 1.2  # a page is loading: reading it now shows the old one, half drawn
+                await asyncio.sleep(settle)
             for c in calls:
                 if c["call_id"] not in answered:
                     self._output(c["call_id"], "前一步失败，没有执行")
@@ -871,10 +959,11 @@ class RealtimeFront:
             shot = obs.get("screenshot")
             if not shot or turn != self.turn:
                 return
-            prompt = (f"用户的要求：{request}\n助手做了：{'；'.join(steps)}\n助手告诉用户：{claim}\n"
+            prompt = (f"用户的要求：{request}\n动作前最前面的 App：{getattr(self, 'before', '-')}\n"
+                      f"助手做了：{'；'.join(steps)}\n助手告诉用户：{claim}\n"
                       f"现在最前面的 App：{obs.get('app')}，窗口：{obs.get('window') or '-'}（截图是整个屏幕，后面可能露出别的 App）。\n"
                       "判断助手的结论是否被截图明确推翻：只看用户要求的核心结果（做成了/没做成、答案数值），忽略空格、标点、措辞；"
-                      "只按要求本身判断（例如关掉一个标签页不要求窗口消失，打开聊天不要求有新消息；但打开某人/某群的聊天，聊天标题必须是这个人/群，打开的是 AI 助手、AI 对话（豆包工作、“AI 生成可能有误”）或别的会话就是没做成，哪怕 AI 对话的标题同名）。"
+                      "只按要求本身判断（例如关掉一个标签页不要求窗口消失；关掉标签页/窗口后显示的是另一个标签页或后面别的窗口是正常的，只看被关的那个（动作前的那个）是否还在；打开聊天不要求有新消息；但打开某人/某群的聊天，聊天标题必须是这个人/群，打开的是 AI 助手、AI 对话（豆包工作、“AI 生成可能有误”）或别的会话就是没做成，哪怕 AI 对话的标题同名）。"
                       "只有截图清楚显示结果和结论相反时才 agree=false；看不到、看不清或无法判断时一律 agree=true。"
                       "先看清再判断。只回复 JSON：{\"seen\": \"截图里和要求相关的关键事实（如聊天窗口顶部的会话名、输入框内容、显示的结果）\", "
                       "\"agree\": true/false, \"say\": \"agree=false 时，一句话说清实际结果\"}")
@@ -940,7 +1029,14 @@ class RealtimeFront:
         return s["origin_x"] + x * k, s["origin_y"] + y * k
 
     async def _look(self, question: str) -> str:
-        s = self.shot
+        s = None
+        try:  # a fresh look: the last observation may show a page still loading
+            r = await asyncio.wait_for(self.hands.call("/screenshot"), 4)
+            if r.get("image"):
+                s = r
+        except Exception:  # noqa: BLE001
+            pass
+        s = s or self.shot
         if not s:
             return "没有截图"
         try:
