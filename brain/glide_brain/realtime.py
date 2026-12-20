@@ -160,6 +160,7 @@ class RealtimeFront:
         self.retry_turn = -1
         self.done_n = 0
         self.failed_once = False
+        self.ask_after_done = False
         self.t_active = 0.0  # last request; the screen stream runs for a while after it
         self.voice: asyncio.subprocess.Process | None = None
         self.speaking = False  # the mic is not forwarded while Glide talks
@@ -363,7 +364,7 @@ class RealtimeFront:
         await self._observe(fresh_s=2.0)
         self.outbox.put_nowait(_ev("conversation.item.create", item={
             "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}))
-        self._ask()
+        await self._ask_when_free()
 
     # -- voice ------------------------------------------------------------
 
@@ -431,6 +432,11 @@ class RealtimeFront:
         elif kind == "response.done":
             self.response_active = False
             self.done_n = self.ask_n
+            if self.ask_after_done:  # our request was refused while this one ran
+                self.ask_after_done = False
+                self.log("realtime: asking again now that the previous response has ended")
+                asyncio.get_running_loop().call_later(0.2, self._ask)
+                return
             r = e.get("response") or {}
             u = r.get("usage") or {}
             self.log(f"realtime: response {r.get('status')} in {(time.perf_counter() - self.t_ask) * 1000:.0f} ms, "
@@ -445,13 +451,15 @@ class RealtimeFront:
                 if r.get("status") in ("failed", "incomplete") and self.asked_turn == self.turn:
                     # A gateway/model failure, not ours: ask once more, then say so.
                     self.log(f"realtime: response {r.get('status')}: {json.dumps(r.get('status_details'), ensure_ascii=False)[:200]}")
+                    limited = "rate_limit" in json.dumps(r.get("status_details") or {})
                     if not self.failed_once:
                         self.failed_once = True
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(3.0 if limited else 0.5)
                         self._ask()
                     else:
                         self.failed_once = False
-                        await self.hands.status("error", "模型出错了，请再说一次", self.steps)
+                        await self.hands.status("error", "请求太频繁，模型限流了，稍等几秒再说" if limited
+                                                else "模型出错了，请再说一次", self.steps)
                 return
             self.failed_once = False
             said = []
@@ -463,6 +471,9 @@ class RealtimeFront:
             self.exec_task = asyncio.create_task(self._execute(calls, text))
         elif kind == "error":
             err = e.get("error") or {}
+            if "active response in progress" in str(err.get("message", "")):
+                self.ask_after_done = True
+                return
             if err.get("code") not in ("response_cancel_not_active",):
                 self.log(f"realtime error: {json.dumps(err, ensure_ascii=False)[:300]}")
 
@@ -553,16 +564,16 @@ class RealtimeFront:
             self.outbox.put_nowait(_ev("conversation.item.delete", item_id=self.obs_item))
         elif self.obs_item:
             self.obs_kept.append(self.obs_item)
-            if len(self.obs_kept) > int(self.rt.get("keep_screens", 4)):
-                for old in self.obs_kept[:-3]:
+            if len(self.obs_kept) > int(self.rt.get("keep_screens", 3)):
+                for old in self.obs_kept[:-1]:
                     self.outbox.put_nowait(_ev("conversation.item.delete", item_id=old))
-                self.obs_kept = self.obs_kept[-3:]
+                self.obs_kept = self.obs_kept[-1:]
         self.obs_n += 1
         self.obs_item = f"glideobs{self.obs_n}"
         self.obs_consumed = False
         note = "" if image or not shot else "（这次只有元素清单、没附截图；需要看画面就调用 look）"
         content = [{"type": "input_text", "text": f"屏幕 #{self.obs_n}（{time.strftime('%H:%M:%S')}，以编号最大的屏幕为准）{note}：\n"
-                    + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 5000)))}]
+                    + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 3500)))}]
         if shot and image:
             content.append({"type": "input_image", "image_url": "data:image/jpeg;base64," + shot["image"]})
         self.outbox.put_nowait(_ev("conversation.item.create", item={
@@ -583,6 +594,15 @@ class RealtimeFront:
             await self._instant_open(app, self.t_stop, already=app in self.early_opened)
             return
         asyncio.create_task(self.hands.status("thinking", self.caption() or "…", []))
+        await self._ask_when_free()
+
+    async def _ask_when_free(self) -> None:
+        """The server allows one response at a time: after an interruption the
+        cancelled one may still be finishing. Wait for it (at most 4 s)."""
+        for _ in range(40):
+            if self.done_n >= self.ask_n:
+                break
+            await asyncio.sleep(0.1)
         self._ask()
 
     def _ask(self, retry: bool = True) -> None:
