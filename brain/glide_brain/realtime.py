@@ -35,6 +35,7 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的语音助手。麦
 如果最后一个动作执行完任务就一定完成了（打开 App、进入某个聊天、切换窗口、按快捷键），在同一次回复里紧接着调用 done，不要再等新屏幕确认；需要看结果才能回答或判断的（搜索后要读答案、找不准的目标）才等新屏幕。
 用户问屏幕上的内容：截图能看清就直接 done 回答；图片里的细节看不清时，用 look_closely 让看图模型帮你看。
 你的回复会被朗读出来，麦克风可能录到一部分：听到和你上一句回复相同或相近的话时，那是你自己的声音，什么都不做。
+回复用纯文字，不要表情符号。用户只是附和（嗯、好的、谢谢）时什么都不做也不回复。
 用户不是在对你说话（和别人聊天、自言自语、感叹、只说了半句）：什么工具都不调用，也不要回复任何文字。
 用户在你做事时说“停/算了”：调用 done，say 为“已停止”。说“不对，改成…/撤回/再长一点”：结合刚才做过的事继续操作。
 
@@ -45,9 +46,10 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的语音助手。麦
 4. 每个动作只做一次。做完看新截图：界面没明显变化不代表失败（比如新建的备忘录可能已在列表顶部），先判断再决定，不要重复点同一个按钮。备忘录新建用 key cmd+n。
 5. 撤回飞书消息：right_click 自己刚发的那条消息，再点“撤回”。
 6. 写作类要求（润色、加长）由你写出完整文字，用 type_text 配合 replace=true 替换原文。
-7. 计算器：先 key esc 清零，再 type_text 输入算式（如 "12*34="）并 keystrokes=true，然后从新屏幕读结果。不要逐个点按钮。
-8. 人名、群名可能是同音字，以屏幕上读音相近的为准。
-9. 不要退出 App、关闭窗口、删除文件，除非用户明确要求。"""
+7. 用户问“在哪里/怎么做/圈出来/指给我看”时，用 point_at 在屏幕上圈出来并配说明，自己不要点击要圈的东西。相关 App 没在最前面时，先 open_app 打开它，等新屏幕再圈。教多步操作时只圈第一步要点的按钮，done 的 say 里说清后续步骤。
+8. 计算器：先 key esc 清零，再 type_text 输入算式（如 "12*34="）并 keystrokes=true，然后从新屏幕读结果。不要逐个点按钮。
+9. 人名、群名可能是同音字，以屏幕上读音相近的为准。
+10. 不要退出 App、关闭窗口、删除文件，除非用户明确要求。"""
 
 
 # Apps that may be opened from half a sentence, before the model is asked
@@ -57,6 +59,9 @@ KNOWN_APPS = ["飞书", "Lark", "备忘录", "Safari", "Chrome", "Google Chrome"
               "Finder", "系统设置", "日历", "提醒事项", "邮件", "信息", "音乐", "照片", "预览", "终端", "计算器",
               "Terminal", "Cursor", "Xcode", "Notion", "Slack", "Zoom", "腾讯会议", "QQ", "网易云音乐", "Keynote",
               "Pages", "Numbers", "Word", "Excel", "PowerPoint", "iTerm", "文本编辑", "地图", "天气"]
+# Backchannel and noises: never a request, never worth an answer.
+FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好|好的|好吧|行|行吧|可以|对|对对|是|是的|嗯嗯|ok|okay|谢谢|收到|知道了)+$", re.I)
+EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
 PURE_OPEN = re.compile(r"^(?:请|帮我|给我)?(?:打开|切到|切换到|回到|启动|开一下)(?:一下)?\s*(.{1,16}?)\s*(?:吧|一下)?[。.!！~～]*$")
 OPEN_VERB = re.compile(r"(?:打开|切到|切换到|回到|开一下|启动)\s*([^\s，,。！？!?、]{1,16})")
 
@@ -80,6 +85,9 @@ TOOLS = [
     _tool("open_app", "打开或切换到某个 App（用它显示的名字，如 飞书、备忘录、Safari）", {"name": _STR}, ["name"]),
     _tool("wait", "等界面加载，毫秒", {"ms": _INT}, ["ms"]),
     _tool("capture_window", "把某个 App 的窗口截图复制到剪贴板，之后可以 cmd+v 粘贴发送", {"app": _STR}, ["app"]),
+    _tool("point_at", "在屏幕上画圈标出某个东西并配一句说明，不点击。用于“圈出/指给我看/在哪里/教我怎么做”；"
+          "给 id（清单元素）或截图坐标 x,y；text 是不超过 12 个字的说明",
+          {"id": _INT, "x": _INT, "y": _INT, "text": _STR}, []),
     _tool("look_closely", "截图细节看不清时，让更强的看图模型看当前屏幕并回答问题", {"question": _STR}, ["question"]),
     _tool("done", "任务完成，或回答用户的问题", {"say": _STR}, ["say"]),
 ]
@@ -355,6 +363,7 @@ class RealtimeFront:
             return
         # The mic is deaf while Glide talks: say one short sentence, the rest is
         # in the bar's card.
+        text = EMOJI.sub("", text)
         first = re.split(r"(?<=[。！？!?；;])", text.strip())[0]
         if len(first) > 24:
             first = "好了，结果在浮窗里。"
@@ -507,7 +516,13 @@ class RealtimeFront:
         if obs_task:
             await obs_task
         # Only a caption of this utterance counts, never the previous one.
-        app = self.pure_open(self.caption()) if self.caption_at > self.t_speech_start else None
+        mine = self.caption_at > self.t_speech_start
+        bare = re.sub(r"[\s。，,.!！?？、~～…]+", "", self.caption())
+        if mine and bare and FILLER.match(bare):
+            self.log(f"realtime: {self.caption()!r} is backchannel, ignored")
+            await self.hands.status("idle", "")
+            return
+        app = self.pure_open(self.caption()) if mine else None
         if app:  # "打开飞书" said and (usually) already opened while speaking
             await self._instant_open(app, self.t_stop, already=app in self.early_opened)
             return
@@ -553,6 +568,12 @@ class RealtimeFront:
             return op
         if name == "open_app":
             return {"op": "open", "app": a.get("name", "")}
+        if name == "point_at":
+            op = {"op": "mark", "text": str(a.get("text") or "")[:20], "ttl": 7.0}
+            if a.get("id") is not None:
+                op["id"] = a["id"]
+                return op
+            return self._point({**op, "x": a.get("x"), "y": a.get("y")})
         if name == "capture_window":
             return {"op": "capture_window", "app": a.get("app", "")}
         return None
@@ -563,6 +584,7 @@ class RealtimeFront:
             if not calls:
                 # No tool: either not meant for Glide, or a plain answer.
                 if text:
+                    text = EMOJI.sub("", text).strip()
                     self.log(f"realtime: said {text[:120]!r}")
                     await self.hands.status("done", text, self.steps)
                     asyncio.create_task(self.speak(text))

@@ -296,6 +296,12 @@ final class Overlay: NSObject, NSTextFieldDelegate {
 
     func setLevel(_ v: CGFloat) { orb.level(v) }
 
+    /// Whether a point (global, top-left origin) is on the Glide bar.
+    func covers(_ p: CGPoint) -> Bool {
+        guard visible, let main = NSScreen.screens.first else { return false }
+        return panel.frame.insetBy(dx: -4, dy: -4).contains(CGPoint(x: p.x, y: main.frame.maxY - p.y))
+    }
+
     func setVisible(_ on: Bool) {
         visible = on
         if on { panel.orderFrontRegardless() } else { panel.orderOut(nil) }

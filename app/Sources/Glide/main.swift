@@ -13,6 +13,7 @@ let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathCompon
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var status: NSStatusItem!
     let overlay = Overlay()
+    let marks = Marks()
     let ax = AXReader()
     let axQueue = DispatchQueue(label: "glide.ax")
     let mic = Mic()
@@ -256,7 +257,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "click", "double", "right":
             var p = pt()
             if p == nil, let id { p = await onAX { self.ax.center(id) } }
-            if let p { Input.click(p, right: op == "right", count: op == "double" ? 2 : 1) } else { err = "no target" }
+            if let p {
+                // The Glide bar must not swallow a click meant for the app beneath it.
+                let covered = await MainActor.run { overlay.covers(p) }
+                if covered { await MainActor.run { overlay.setVisible(false) } }
+                Input.click(p, right: op == "right", count: op == "double" ? 2 : 1)
+                if covered {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    await MainActor.run { overlay.setVisible(true) }
+                }
+            } else { err = "no target" }
+        case "mark":
+            var p = pt()
+            var radius = CGFloat(b["r"] as? Double ?? Double(b["r"] as? Int ?? 0))
+            if p == nil, let id, let f = await onAX({ self.ax.frame(id) }) {
+                p = CGPoint(x: f.midX, y: f.midY)
+                if radius == 0 { radius = max(f.width, f.height) / 2 + 10 }
+            }
+            guard let p else { return ["ok": false, "error": "no target"] }
+            let text = b["text"] as? String
+            let ttl = b["ttl"] as? Double ?? 6
+            let r = radius == 0 ? 34 : radius
+            await MainActor.run { marks.mark(at: p, radius: r, text: text, ttl: ttl) }
+        case "clear_marks":
+            await MainActor.run { marks.clear() }
         case "type":
             // Focus the field with a real click (Electron ignores AXFocused), select its
             // text when asked to replace it, then paste.

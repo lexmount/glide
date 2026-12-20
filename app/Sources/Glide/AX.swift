@@ -165,4 +165,5 @@ final class AXReader {
     }
 
     func center(_ id: Int) -> CGPoint? { elem(id).map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) } }
+    func frame(_ id: Int) -> CGRect? { elem(id)?.frame }
 }
