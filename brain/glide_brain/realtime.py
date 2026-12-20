@@ -158,6 +158,7 @@ class RealtimeFront:
         self.retry_turn = -1
         self.done_n = 0
         self.failed_once = False
+        self.t_active = 0.0  # last request; the screen stream runs for a while after it
         self.voice: asyncio.subprocess.Process | None = None
         self.speaking = False  # the mic is not forwarded while Glide talks
         self.last_said = ""
@@ -519,7 +520,10 @@ class RealtimeFront:
         while not self.closed:
             await asyncio.sleep(every)
             busy = (self.exec_task and not self.exec_task.done()) or self.response_active or self.speaking
-            if self.ws is None or busy or time.perf_counter() - self.obs_at < every:
+            # Only while Glide is in use: listening, or within a minute of the
+            # last request. Otherwise no screenshots are taken at all.
+            active = self.listening or time.perf_counter() - self.t_active < float(self.rt.get("stream_idle_s", 60))
+            if self.ws is None or busy or not active or time.perf_counter() - self.obs_at < every:
                 continue
             try:
                 obs = await self.hands.observe(screenshot=True)
@@ -580,6 +584,7 @@ class RealtimeFront:
         self._ask()
 
     def _ask(self, retry: bool = True) -> None:
+        self.t_active = time.perf_counter()
         self.obs_consumed = True
         self.asked_turn = self.turn
         self.t_ask = time.perf_counter()
