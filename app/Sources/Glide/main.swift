@@ -217,7 +217,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             out["apps"] = NSWorkspace.shared.runningApplications
                 .filter { $0.activationPolicy == .regular }.compactMap(\.localizedName)
             if b["screenshot"] as? Bool == true {
-                do { out["screenshot"] = try await Shot.display() } catch { out["screenshot_error"] = "\(error)" }
+                // ScreenCaptureKit can stall now and then; never let one capture hold up the task.
+                do { out["screenshot"] = try await withTimeout(3) { try await Shot.display() } }
+                catch { out["screenshot_error"] = "\(error)" }
             }
             return out
         case "/screenshot":
@@ -345,6 +347,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         brain?.terminationHandler = nil
         brain?.terminate()
         NSApp.terminate(nil)
+    }
+}
+
+struct TimedOut: Error {}
+
+func withTimeout<T: Sendable>(_ seconds: Double, _ work: @escaping @Sendable () async throws -> T) async throws -> T {
+    try await withThrowingTaskGroup(of: T.self) { g in
+        g.addTask { try await work() }
+        g.addTask { try await Task.sleep(nanoseconds: UInt64(seconds * 1e9)); throw TimedOut() }
+        let r = try await g.next()!
+        g.cancelAll()
+        return r
     }
 }
 
