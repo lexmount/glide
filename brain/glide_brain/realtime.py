@@ -27,44 +27,45 @@ from .agent import describe, fmt_obs
 from .hands import Hands
 from .llm import LLM
 
-INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的语音助手。麦克风一直开着。
-对话里会不断给你屏幕（带编号的截图，以及最前面 App 的界面元素清单：编号、角色、名称、截图像素坐标）。旧屏幕只用来回顾，操作一律以编号最大的最新屏幕为准，元素编号也只用最新屏幕里的。
+INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的通用助手。任何 App、任何界面、任何任务你都能像熟练的人一样完成：打开和切换 App、点击、输入、快捷键、滚动、拖动、在画布上画画和手写、读屏幕回答问题、在 App 之间搬运内容、上网查资料……没见过的界面也一样：看屏幕，判断，动手，看结果，再调整。麦克风一直开着。
+对话里会不断给你屏幕（带编号的截图，以及最前面 App 的界面元素清单：编号、角色、名称、截图像素坐标）。截图里能看到鼠标指针；红色十字是你上一个点击/拖动的落点，用它核对上一步点没点准。旧屏幕只用来回顾，操作一律以编号最大的最新屏幕为准，元素编号也只用最新屏幕里的。
 
-用户说的是让你做事：直接调用工具，调用前不要输出任何文字（不要说“好的，我来…”），也不要问“要不要”。一次可以调用多个互不影响的工具。
-每次工具执行完，你会收到结果和新的屏幕，再决定下一步；全部做完时调用 done，say 用一句不超过 20 个字的中文告诉用户结果。用户问内容（查资料、读页面、问数值）时，say 必须直接给出答案本身，可以 2–4 句，不要只说“已查到”“第一段是概要”这种空话。
-如果最后一个动作执行完任务就一定完成了（打开 App、进入某个聊天、切换窗口、按快捷键、在已确认的输入框里输入文字），在同一次回复里紧接着调用 done，不要再等新屏幕确认；需要看结果才能回答或判断的（搜索后要读答案、找不准的目标、发送消息）才等新屏幕。
-浏览器：新开标签页用 key cmd+t，打开网址用 key cmd+l 再 type_text 网址 enter=true，关掉当前标签页用 key cmd+w（只在用户要求时）。
-上网查资料：不要猜具体页面的网址（猜的网址常常不存在）；用户点名了网站（如百度百科）就去该网站首页用它的搜索框搜，否则 cmd+l 直接输入关键词 enter=true 用搜索引擎搜，然后读结果页；结果页摘要里有答案就直接回答，不必点进去。
-涉及多个 App 的任务按顺序做：先在第一个 App 里把需要的内容拿到（读到的文字直接记在你的上下文里，不必复制粘贴），再切到下一个 App，不要来回切换。
-能确定结果的连续动作放进同一次回复一口气做完：例如“open_app 备忘录 → key cmd+n → type_text（不带 id，新建后光标已在新内容里）→ done”只需一次回复。
-用户说“新建”时一定要新建（通常 cmd+n），绝不能改写或替换已有文档、备忘录里的内容；只有用户明确说改刚才那段时才用 replace。
-用户问屏幕上的内容：截图能看清就直接 done 回答；图片里的细节看不清时，用 look_closely 让看图模型帮你看。
-你的回复会被朗读出来，麦克风可能录到一部分：听到和你上一句回复相同或相近的话时，那是你自己的声音，什么都不做。
-回复用纯文字，不要表情符号。用户只是附和（嗯、好的、谢谢）时什么都不做也不回复。
-用户不是在对你说话（和别人聊天、自言自语、感叹、只说了半句）：什么工具都不调用，也不要回复任何文字。
-用户在你做事时说“停/算了/别做了”：调用 done，say 为“已停止”。“关掉这个标签页/窗口/弹窗”“关闭 X”是让你去关那个东西，不是让你停下。说“不对，改成…/撤回/再长一点”：结合刚才做过的事继续操作。
+怎么做事：
+- 用户让你做事：直接调用工具，调用前不要输出任何文字，也不要问“要不要”。一次可以调用多个互不影响的工具。
+- 每次工具执行完，你会收到结果和新的屏幕，再决定下一步。结果确定的连续动作放进同一次回复一口气做完；结果不确定的（界面会变、要找目标、要读内容）做完这一步就停下看新屏幕。
+- 全部做完调用 done：say 用一句不超过 20 个字的中文说结果；用户问的是内容（查资料、读页面、问数值）时，say 直接给出答案本身，可以 2–4 句，不要只说“已查到”。
+- 涉及多个 App 的任务按顺序做：先在第一个 App 里拿到需要的内容（读到的文字记在你的上下文里），再去下一个 App，不要来回切换。
 
-操作规则：
-1. 界面元素清单里有的东西用 press 按编号点，最准；清单里没有的用 click_on 按描述点（会精确定位），坐标很明确时才用 click。不要编造编号。
-2. 打开 App、搜索、进入聊天、打开菜单这类会让界面变化的操作之后，先停下等新的屏幕，再继续。
-3. 找人/找群：先确认屏幕上是会话/聊天列表（如果停在“发现”“通讯录”“工作台”等别的页，先点侧边栏的聊天/消息图标回来）；左侧会话列表里有就直接 press 那一项；没有再搜索（飞书 cmd+k；微信 cmd+f 或点列表上方的搜索框），输入名字时绝不回车（飞书搜索框回车会把内容发给“豆包”AI），看新屏幕的搜索结果，用 press 编号点名字一致（或同音）的联系人/群那一项（不要点“问豆包/AI”之类的项；同名的文字也可能只是聊天记录里的一条消息——在“豆包工作”“消息”等分组下、旁边是别的会话名或一行消息内容——那不是这个人）；“豆包工作”里的 AI 对话（页面写着“AI 生成可能有误”）就算标题同名也不是人；打开后看标题，不是对方名字或打开的是 AI 对话，就 key esc 退回并告诉用户没找到这个人；结果里没有就 key esc 关掉搜索，done 告诉用户没找到，绝不能进别人的会话。发消息：进入聊天后确认标题是对方名字，再 type_text 输入并 enter=true。
-4. 每个动作只做一次。做完看新截图：界面没明显变化不代表失败（比如新建的备忘录可能已在列表顶部），先判断再决定，不要重复点同一个按钮。备忘录新建用 key cmd+n。
-5. 发截图/图片给某人：capture_window 截图 → 进入和对方的聊天并确认标题是对方 → 点消息输入框 → key cmd+v → 等新屏幕确认输入框里出现了图片 → key return 发送。不要往输入框里先输空格。
-6. 撤回飞书消息：right_click 清单里那条消息文字（自己刚发的、最下面那条）→ 右键菜单不在元素清单里，用 click_on 点菜单里的“撤回” → 看新屏幕出现“你撤回了一条消息”再 done。不要先 press 别的按钮。
-7. 写作类要求（润色、加长）由你写出完整文字，用 type_text 配合 replace=true 替换原文。
-8. 用户问“在哪里/怎么做/圈出来/指给我看”时，用 point_at 在屏幕上圈出来并配说明，自己不要点击要圈的东西。相关 App 没在最前面时，先 open_app 打开它，等新屏幕再圈。教多步操作时只圈第一步要点的按钮，done 的 say 里说清后续步骤。
-9. 计算器：一次回复里连做 open_app 计算器 → key esc → type_text "12*34=" keystrokes=true，然后从新屏幕读结果再 done。不要逐个点按钮。
-10. 人名、群名可能是同音字，以屏幕上读音相近的为准。
-11. 不要退出 App、关闭窗口、删除文件，除非用户明确要求。"""
+看和点：
+1. 元素清单里有的东西用 press 按编号点，最准；清单里没有的（画布、图片、自绘的界面、弹出的菜单）用 click_on 按描述点；坐标很明确时才用 click。不要编造编号。
+2. 每个动作做完先看新截图判断有没有生效，再决定下一步。没生效就换一种做法，不要重复同一个动作；很多按钮是开关，再点一次会撤销刚才的效果。
+3. 要在某个列表或页面里找东西，先确认屏幕上就是那个列表或页面，不是就先切过去；找不到再搜索。在搜索框里输入要找的名字后不要按回车（回车可能触发别的功能），看搜索结果，点名字对得上的那一项。搜不到，或打开后发现不是要找的那个，就退回（esc）并如实告诉用户，绝不随便打开一个相近的。
+4. 打开某个人、群、文档之后，核对标题确实是要找的那个再继续。人名可能是同音字，以屏幕上读音相近的为准。
+5. 截图里的细节看不清时用 look_closely。
+
+输入：
+6. 能用键盘完成的优先用键盘：快捷键、type_text（不接受粘贴的地方用 keystrokes=true 逐键输入）。用户说“新建”就一定新建，绝不改写已有内容；只有用户明确要改刚才那段才用 replace。写作类要求（润色、加长）由你写出完整文字再替换原文。
+7. 会发送、提交、删除、付款等无法撤回的动作，把 irreversible 设为 true（会先停 2.5 秒让用户取消）；做之前确认对象和内容都对。
+8. 键盘输入只会进入最前面的 App：要在哪个 App 里输入，先确认它在最前面，不在就 open_app。
+
+画画和拖动：
+9. 画画、手写、签名：在画布上真的画（用 draw，或交给 precise），不要用文字或字符画代替。
+10. 拖文件、拖滑块、移动东西：用 drag。
+11. 需要看着画面精确定位的连续操作（画画、手写、按图形对齐），以及你连续两次没做成的步骤：调用 precise，把这一段交给更强的看图模型。
+
+网页：
+12. 新开标签页 cmd+t，地址栏 cmd+l，关掉当前标签页 cmd+w（只在用户要求时）。查资料不要猜具体页面的网址：用户点名了网站就去它的首页用站内搜索，否则在地址栏直接输入关键词搜索，读结果页，摘要里有答案就直接回答。
+
+教用户：
+13. 用户问“在哪里/怎么做/圈出来/指给我看”：用 point_at 在屏幕上圈出来并配说明，自己不点。相关 App 不在最前面就先 open_app，等新屏幕再圈。教多步操作只圈第一步，done 的 say 里说清后续步骤。
+
+对话：
+- 你的回复会被朗读出来，麦克风可能录到一部分：听到和你上一句相同或相近的话，那是你自己的声音，什么都不做。
+- 回复用纯文字，不要表情符号。用户只是附和（嗯、好的、谢谢），或者不是在对你说话（和别人聊天、自言自语、只说了半句）：不调用工具，也不回复。
+- 用户在你做事时说“停/算了/别做了”：调用 done，say 为“已停止”。“关掉 X”是让你去关那个东西，不是让你停下。说“不对，改成…/撤回/再长一点”：结合刚才做过的事继续操作。
+- 不要退出 App、关闭窗口、删除文件，除非用户明确要求。"""
 
 
-# Apps that may be opened from half a sentence, before the model is asked
-# (plus whatever is running). Only opening is done early: it is safe and
-# reversible, and it is what most requests start with.
-KNOWN_APPS = ["飞书", "Lark", "备忘录", "Safari", "Chrome", "Google Chrome", "微信", "企业微信", "钉钉", "访达",
-              "Finder", "系统设置", "日历", "提醒事项", "邮件", "信息", "音乐", "照片", "预览", "终端", "计算器",
-              "Terminal", "Cursor", "Xcode", "Notion", "Slack", "Zoom", "腾讯会议", "QQ", "网易云音乐", "Keynote",
-              "Pages", "Numbers", "Word", "Excel", "PowerPoint", "iTerm", "文本编辑", "地图", "天气"]
 # Backchannel and noises: never a request, never worth an answer.
 FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好|好的|好吧|行|行吧|可以|对|对对|是|是的|嗯嗯|ok|okay|谢谢|收到|知道了)+$", re.I)
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
@@ -83,24 +84,43 @@ def _tool(name: str, desc: str, props: dict, req: list[str]) -> dict:
 
 _INT, _STR, _BOOL = {"type": "integer"}, {"type": "string"}, {"type": "boolean"}
 TOOLS = [
-    _tool("press", "点击/按下元素清单里编号为 id 的元素", {"id": _INT}, ["id"]),
+    _tool("press", "点击/按下元素清单里编号为 id 的元素", {"id": _INT, "irreversible": _BOOL}, ["id"]),
     _tool("click", "点击截图上的像素坐标（清单里没有的东西才用）；double=true 双击",
-          {"x": _INT, "y": _INT, "double": _BOOL}, ["x", "y"]),
+          {"x": _INT, "y": _INT, "double": _BOOL, "irreversible": _BOOL}, ["x", "y"]),
     _tool("right_click", "右键点击：给 id，或给截图坐标 x,y", {"id": _INT, "x": _INT, "y": _INT}, []),
     _tool("type_text", "输入文字。给 id 会先点进那个输入框；enter=true 输入后回车；replace=true 先清空原内容；"
-          "keystrokes=true 用逐个按键代替粘贴（计算器、游戏等不接受粘贴的地方，只限英文数字符号）",
-          {"text": _STR, "id": _INT, "enter": _BOOL, "replace": _BOOL, "keystrokes": _BOOL}, ["text"]),
-    _tool("key", "快捷键，例如 cmd+k、cmd+n、return、esc、cmd+z。只作用于最前面的 App：要用的 App 不在最前面时，先 open_app 再按", {"combo": _STR}, ["combo"]),
+          "keystrokes=true 用逐个按键代替粘贴（不接受粘贴的地方，只限英文数字符号）；"
+          "这次回车会发送或提交时 irreversible=true",
+          {"text": _STR, "id": _INT, "enter": _BOOL, "replace": _BOOL, "keystrokes": _BOOL, "irreversible": _BOOL}, ["text"]),
+    _tool("key", "快捷键，例如 cmd+n、cmd+f、return、esc、cmd+z。只作用于最前面的 App：要用的 App 不在最前面时，先 open_app 再按；"
+          "这次按键会发送、提交或删除时 irreversible=true", {"combo": _STR, "irreversible": _BOOL}, ["combo"]),
     _tool("scroll", "滚动，dy 是行数（-5 约半屏向下，正数向上，范围 -25..25）。可给 id 指定在哪个元素上滚动", {"dy": _INT, "id": _INT}, ["dy"]),
-    _tool("open_app", "打开或切换到某个 App（用它显示的名字，如 飞书、备忘录、Safari）", {"name": _STR}, ["name"]),
+    _tool("open_app", "打开或切换到某个 App（用它在程序坞/启动台里显示的名字）", {"name": _STR}, ["name"]),
     _tool("wait", "等界面加载，毫秒", {"ms": _INT}, ["ms"]),
     _tool("capture_window", "把某个 App 的窗口截图复制到剪贴板，之后可以 cmd+v 粘贴发送", {"app": _STR}, ["app"]),
     _tool("point_at", "在屏幕上画圈标出某个东西并配一句说明，不点击。用于“圈出/指给我看/在哪里/教我怎么做”；"
           "给 id（清单元素）或截图坐标 x,y；text 是不超过 12 个字的说明",
           {"id": _INT, "x": _INT, "y": _INT, "text": _STR}, []),
-    _tool("click_on", "按描述点击：清单里没有这个东西、你又不确定它的准确坐标时用（微信、画布、图片里的按钮）。"
-          "what 写清楚是屏幕上哪个东西，如“左侧搜索结果里的文件传输助手”；right=true 右键，double=true 双击",
-          {"what": _STR, "right": _BOOL, "double": _BOOL}, ["what"]),
+    _tool("click_on", "按描述点击：清单里没有这个东西、你又不确定它的准确坐标时用（自绘界面、画布、图片、弹出菜单里的东西）。"
+          "what 写清楚是屏幕上哪个东西和它在哪，如“左侧搜索结果里名为张三的那一项”；right=true 右键，double=true 双击",
+          {"what": _STR, "right": _BOOL, "double": _BOOL, "irreversible": _BOOL}, ["what"]),
+    _tool("draw", "在画布上用鼠标画（按住拖动），像人画画一样每次只画一个部件（1–3 笔），画完会给你新截图，"
+          "再对着已经画出来的部分决定下一笔的位置。坐标都是最新截图的像素："
+          "{\"ellipse\": [cx, cy, rx, ry]} 画椭圆/圆，加 \"arc\": [起始角, 结束角]（度，0 在右、90 在下、180 在左、270 在上）只画一段弧；"
+          "{\"points\": [[x, y], …]} 画折线/曲线（点密一些就是平滑曲线），\"closed\": true 首尾相连。"
+          "笔画必须整个落在画布空白处，不能碰到工具条或窗口外",
+          {"strokes": {"type": "array", "maxItems": 3, "items": {"type": "object", "properties": {
+               "ellipse": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+               "arc": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+               "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}},
+               "closed": _BOOL}}},
+           "part": _STR}, ["strokes"]),
+    _tool("drag", "按住鼠标从一处拖到另一处（拖文件、拖滑块、拖动窗口里的东西）。起点/终点用元素编号 from_id/to_id，"
+          "或截图像素坐标 from_x,from_y / to_x,to_y",
+          {"from_id": _INT, "to_id": _INT, "from_x": _INT, "from_y": _INT, "to_x": _INT, "to_y": _INT}, []),
+    _tool("precise", "交给更强的看图模型去做一段精细操作：画画、手写、按图形位置对齐、拖到准确位置、在没有元素清单的复杂界面里连续操作，"
+          "或者你连续没做成的时候。它会自己一步步看屏幕、操作，做完把结果告诉你。goal 写清楚这一段要达成什么（包括画什么、什么样子）",
+          {"goal": _STR}, ["goal"]),
     _tool("look", "最新屏幕只有元素清单、你需要看截图才能判断时调用，下一张屏幕会附截图", {}, []),
     _tool("look_closely", "截图细节看不清时，让更强的看图模型看当前屏幕并回答问题", {"question": _STR}, ["question"]),
     _tool("done", "任务完成，或回答用户的问题", {"say": _STR}, ["say"]),
@@ -137,6 +157,7 @@ class RealtimeFront:
         self.lexicon = lexicon
         self.caption = caption  # what speech recognition heard, for the overlay
         self.vision = LLM(cfg["vision"])
+        self.precise = LLM(cfg.get("precise") or cfg["vision"])  # drives _slow
         self.checker = LLM(cfg["planner"])  # fast vision model that checks the claimed result
         self.request = ""
         self.resample = Resampler()
@@ -166,6 +187,14 @@ class RealtimeFront:
         self.done_n = 0
         self.failed_once = 0
         self.ask_after_done = False
+        self.installed: list[str] = []  # app names on this Mac, for "打开X" without the model
+        self.work_pid = 0  # the app the task is working in: keys and typing go there only
+        self.own_pid = 0
+        self.last_point: list[float] | None = None  # where the last pointer action landed (screen points)
+        self.fails = 0  # things that did not work in this task; at 3 the strong model takes over
+        self.escalated = False
+        self.last_press = ""  # name of the button pressed by the last action
+        self.toggle_warned = ""
         self.task_open = False  # a request is being worked on (resumed after a reconnect)
         self.items: list[tuple[str, int]] = []  # (conversation item id, turn), oldest first
         self.in_tokens = 0  # input tokens of the last response
@@ -250,6 +279,8 @@ class RealtimeFront:
                     self.early = []
                     self.t_connected = time.perf_counter()
                     self.log(f"realtime: connected ({self.rt['model']})")
+                    if not self.installed:
+                        asyncio.create_task(self._load_apps())
                     if self.task_open and time.perf_counter() - self.t_active < 120:
                         asyncio.create_task(self._resume_task())
                     sender = asyncio.create_task(self._send_loop(ws))
@@ -266,6 +297,176 @@ class RealtimeFront:
             if not self.closed:
                 self.log("realtime: session closed, reconnecting")
                 await asyncio.sleep(1)
+
+    SLOW_PROMPT = """你在替用户操作一台 Mac，负责一段需要看着画面精确操作的工作。每次只决定一个动作，执行后会给你新截图，再决定下一个。
+截图里能看到鼠标指针，红色十字是上一个动作的落点。坐标一律用截图像素。
+只回复一个 JSON：{"thought": "一句话：现在看到什么、下一步为什么", "action": {...}}，action 是下面之一：
+{"type": "click", "x": 0, "y": 0}（可加 "double": true 或 "right": true）
+{"type": "drag", "path": [[x, y], [x, y], …]}（按住从第一个点经过各点拖到最后一个点再松开：拖东西、画任意曲线；点越密越平滑）
+{"type": "draw", "strokes": [{"ellipse": [cx, cy, rx, ry], "arc": [起始角, 结束角]}, {"points": [[x, y], …], "closed": false}]}（最多 3 笔，画椭圆、弧线、折线）
+{"type": "type", "text": "…", "enter": false}
+{"type": "key", "combo": "cmd+z"}
+{"type": "scroll", "x": 0, "y": 0, "dy": -5}
+{"type": "done", "say": "一句话说做成了什么"}
+{"type": "fail", "say": "一句话说为什么做不成"}
+做事像熟练的人：先确认在对的地方、工具状态对，再动手；每一步都对着截图里已有的东西定位；做完看整体是否达到目标，满意再 done。不要退出 App、关闭窗口、删除文件。"""
+
+    async def _slow(self, goal: str, turn0: int, max_steps: int = 16) -> str:
+        """The strong vision model drives for a while: one action per look."""
+        history: list[str] = []
+        model = self.precise.spec["model"]
+        await self.hands.status("thinking", f"交给 {model} 仔细做…", self.steps)
+        for _ in range(max_steps):
+            if self.turn != turn0:
+                return "被用户打断了"
+            obs = await self._observe_safely()
+            shot = obs.get("screenshot")
+            # The strong model works on the front window at full sharpness, not
+            # the downscaled display: small parts and thin lines stay visible.
+            f = obs.get("frame") or []
+            if len(f) == 4 and f[2] > 200 and f[3] > 150:
+                try:
+                    r = await asyncio.wait_for(self.hands.call("/screenshot", {
+                        "rect": [f[0] - 4, f[1] - 4, f[2] + 8, f[3] + 8], "max_width": 1600,
+                        **({"mark": self.last_point} if self.last_point else {})}), 4)
+                    if r.get("image"):
+                        shot = r
+                except Exception:  # noqa: BLE001
+                    pass
+            if not shot:
+                return "拿不到截图，没做"
+            obs["screenshot"] = shot
+            self.obs, self.shot = obs, shot
+            text = (f"用户的要求：{self.request}\n这一段的目标：{goal}\n已经做了：{'；'.join(self.steps[-12:] + history[-8:]) or '还没有'}\n"
+                    f"当前屏幕（截图 {shot['width']}x{shot['height']} 像素）：\n" + fmt_obs(obs, shot, limit_chars=2500))
+            try:
+                r = await asyncio.wait_for(self.precise.json([{"role": "system", "content": self.SLOW_PROMPT}, {"role": "user", "content": [
+                    {"type": "text", "text": text},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}}]}], max_tokens=1500), 40)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"realtime: slow step failed: {exc}")
+                return f"强模型出错：{str(exc)[:80]}"
+            if self.turn != turn0:
+                return "被用户打断了"
+            act = r.get("action") or {}
+            kind = act.get("type")
+            self.log(f"realtime: slow ({self.precise.last_ms:.0f} ms) {str(r.get('thought'))[:80]!r} -> {json.dumps(act, ensure_ascii=False)[:160]}")
+            if kind in ("done", "fail"):
+                return ("做完了：" if kind == "done" else "没做成：") + str(act.get("say") or "")
+            result = await self._slow_act(act)
+            history.append(result)
+            await self.hands.status("acting", result, self.steps)
+        return "步数用完了：" + "；".join(history[-3:])
+
+    async def _slow_act(self, act: dict) -> str:
+        kind = act.get("type")
+        if kind == "draw":
+            paths, why = self._strokes({"strokes": act.get("strokes") or []})
+            if not paths:
+                return "没画：" + why
+            blank = False
+            for path in paths:
+                r = await self.hands.act({"op": "drag", "path": path, "check": True})
+                self.last_point = path[-1]
+                blank = blank or r.get("marked") is False
+            self.steps.append(f"画 {len(paths)} 笔" + ("（没留下痕迹）" if blank else ""))
+            return f"画了 {len(paths)} 笔" + ("，但屏幕上没有留下痕迹（这里现在不能画）" if blank else "")
+        if kind == "drag":
+            pts = [self._point({"x": p[0], "y": p[1]}) for p in act.get("path") or [] if len(p) >= 2]
+            if len(pts) < 2:
+                return "拖动参数不对"
+            r = await self.hands.act({"op": "drag", "path": [[p["x"], p["y"]] for p in pts]})
+            self.last_point = [pts[-1]["x"], pts[-1]["y"]]
+            self.steps.append("拖动")
+            return "拖动" + ("" if r.get("ok") else f"失败：{r.get('error')}")
+        if kind == "click":
+            op = self._point({"op": "right" if act.get("right") else "double" if act.get("double") else "click",
+                              "x": act.get("x"), "y": act.get("y")})
+        elif kind == "type":
+            op = {"op": "type", "text": str(act.get("text") or ""), "enter": bool(act.get("enter"))}
+        elif kind == "key":
+            op = {"op": "key", "combo": str(act.get("combo") or "")}
+        elif kind == "scroll":
+            p = self._point({"x": act.get("x"), "y": act.get("y")}) if act.get("x") is not None else {}
+            op = {"op": "scroll", "dy": max(-25, min(25, int(act.get("dy") or -5))), **({"x": p["x"], "y": p["y"]} if p else {})}
+        else:
+            return f"不认识的动作 {kind}"
+        if op["op"] in ("type", "key") and self.work_pid:
+            op["expect_pid"] = self.work_pid
+        risky = self._risky(op)
+        if risky:
+            await self.hands.status("acting", f"即将{risky} · Esc 取消", self.steps)
+            await asyncio.sleep(float(self.rt.get("confirm_s", 2.5)))
+        r = await self.hands.act(op)
+        self.last_point = self._landing(op)
+        label = describe(op, self.obs)
+        self.steps.append(label + ("" if r.get("ok") else f"（失败：{r.get('error')}）"))
+        if r.get("ok") and op["op"] in ("click", "double", "right"):
+            await self._follow_front()
+        await asyncio.sleep(0.25)
+        return label + ("" if r.get("ok") else f"失败：{r.get('error')}")
+
+    async def _frame_sig(self) -> int | None:
+        try:
+            return (await asyncio.wait_for(self.hands.call("/frame_sig"), 2.5)).get("sig")
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _settle(self, max_s: float) -> None:
+        """Wait until the screen stops changing (two equal fingerprints), at most max_s."""
+        t0 = time.perf_counter()
+        await asyncio.sleep(0.08)
+        prev = None
+        while time.perf_counter() - t0 < max_s:
+            sig = await self._frame_sig()
+            if sig is None:
+                await asyncio.sleep(max(0.0, 0.3 - (time.perf_counter() - t0)))
+                return
+            if sig == prev:
+                return
+            prev = sig
+            await asyncio.sleep(0.06)
+
+    async def _screen_changed(self, sig0: int | None) -> bool:
+        if sig0 is None:
+            return False
+        await asyncio.sleep(0.15)  # let the change paint
+        sig = await self._frame_sig()
+        return sig is not None and sig != sig0
+
+    def _landing(self, op: dict) -> list[float] | None:
+        """Where a pointer action landed, in screen points (for the red cross on the next screenshot)."""
+        if op.get("op") == "drag" and op.get("path"):
+            return op["path"][-1]
+        if op.get("op") in ("click", "double", "right", "press", "scroll", "type") :
+            if op.get("x") is not None and op.get("y") is not None:
+                return [float(op["x"]), float(op["y"])]
+            if op.get("id") is not None:
+                e = next((e for e in self.obs.get("elements", []) if e.get("id") == op["id"]), None)
+                if e:
+                    return [float(e["x"]), float(e["y"])]
+        return self.last_point
+
+    async def _follow_front(self) -> None:
+        """The app in front after a deliberate action is where the task now works."""
+        try:
+            r = await asyncio.wait_for(self.hands.call("/front"), 2)
+            if r.get("pid") and r.get("pid") != self.own_pid:
+                self.work_pid = int(r["pid"])
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _load_apps(self) -> None:
+        """Names of the apps on this Mac (localized, as the Dock shows them)."""
+        try:
+            r = await asyncio.wait_for(self.hands.call("/apps"), 10)
+            self.installed = [n for n in r.get("apps") or [] if n]
+            self.own_pid = int(r.get("own_pid") or 0)
+            self.log(f"realtime: {len(self.installed)} apps installed")
+            if self.lexicon:
+                self.lexicon.set_apps(self.installed)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"realtime: could not list apps: {exc}")
 
     def _fresh_session(self) -> None:
         """A new session knows nothing of the old one: drop what referred to
@@ -299,6 +500,21 @@ class RealtimeFront:
         await self._observe()
         self._ask()
 
+    def user_input(self, kind: str) -> None:
+        """The user touched the mouse or keyboard: their input always wins.
+        Stop acting at once; they can say "继续" to carry on."""
+        busy = (self.exec_task and not self.exec_task.done()) or self.response_active
+        if not busy or time.perf_counter() - self.t_active > 120:
+            return
+        self.log(f"realtime: user took over ({kind}), stopping")
+        self.turn += 1
+        self.interrupt()
+        self.task_open = False
+        self.outbox.put_nowait(_ev("conversation.item.create", item={
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text":
+                "（用户自己动了鼠标或键盘，Glide 已停下。用户说“继续”时，看最新屏幕接着做没做完的部分。）"}]}))
+        asyncio.create_task(self.hands.status("stopped", "你在操作，我先停下了 · 说“继续”接着做", self.steps))
+
     async def drop(self) -> None:
         """Debug: close the connection as if the network dropped."""
         if self.ws is not None:
@@ -312,7 +528,7 @@ class RealtimeFront:
         said = said.strip().lower()
         if not said:
             return None
-        names = set(KNOWN_APPS) | set(self.obs.get("apps") or [])
+        names = set(self.installed) | set(self.obs.get("apps") or [])
         hits = [n for n in names if said.startswith(n.lower()) or (len(said) >= 2 and n.lower().startswith(said))]
         return max(hits, key=len) if hits else None
 
@@ -431,6 +647,10 @@ class RealtimeFront:
         self.interrupt()
         self._trim()
         self.rounds, self.steps, self.t_first_action, self.recent_ops = 0, [], 0.0, []
+        self.last_press, self.toggle_warned = "", ""
+        self.work_pid, self.last_point = 0, None
+        self.fails, self.escalated = 0, False
+        await self._follow_front()  # the user asked while looking at this app
         self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
         self.t_stop = t
         self.request = text
@@ -475,6 +695,11 @@ class RealtimeFront:
 
     # -- events -----------------------------------------------------------
 
+    def _delete(self, iid: str) -> None:
+        """Delete a conversation item and forget it at once (a later trim must not delete it twice)."""
+        self.outbox.put_nowait(_ev("conversation.item.delete", item_id=iid))
+        self.items = [(i, t) for i, t in self.items if i != iid]
+
     def _trim(self) -> None:
         """Forget old tasks once the conversation gets big.
 
@@ -491,7 +716,7 @@ class RealtimeFront:
         if not old:
             return
         for i in old:
-            self.outbox.put_nowait(_ev("conversation.item.delete", item_id=i))
+            self._delete(i)
         gone = set(old)
         self.items = [(i, t) for i, t in self.items if i not in gone]
         self.obs_kept = [i for i in self.obs_kept if i not in gone]
@@ -538,6 +763,9 @@ class RealtimeFront:
             self.rounds = 0
             self.steps = [x for x in self.steps if x.endswith("（边听边做）")] if self.early_opened else []
             self.recent_ops = []
+            self.last_press, self.toggle_warned = "", ""
+            self.work_pid, self.last_point = int(self.obs.get("pid") or 0), None
+            self.fails, self.escalated = 0, False
             self.t_first_action = 0.0
             self.respond_task = asyncio.create_task(self._respond(self.obs_task))
         elif kind == "response.created":
@@ -561,10 +789,18 @@ class RealtimeFront:
                      f"in {u.get('input_tokens')} tok (cached {(u.get('input_token_details') or {}).get('cached_tokens')})"
                      f", out {u.get('output_tokens')} (reasoning {(u.get('output_token_details') or {}).get('reasoning_tokens', 0)})")
             calls = [o for o in r.get("output") or [] if o.get("type") == "function_call"]
+            ours = self.retry_turn == self.turn and self.asked_turn == self.turn - 1  # our watchdog gave up on it
+            if ours and r.get("status") == "completed":
+                # It arrived just after the timeout: use it instead of asking again.
+                self.log("realtime: the slow response arrived after all, using it")
+                self.retry_turn = -1
+                self.asked_turn = self.turn
             if r.get("status") != "completed" or self.asked_turn != self.turn:
                 if calls:  # every call needs an answer before the model is asked again
+                    why = ("响应太慢被系统取消了，没有执行（不是用户打断）；看最新屏幕重新发出这一步" if ours
+                           else "被用户打断，没有执行")
                     for c in calls:
-                        self._output(c["call_id"], "被用户打断，没有执行")
+                        self._output(c["call_id"], why)
                 if r.get("status") in ("failed", "incomplete") and self.asked_turn == self.turn:
                     # A gateway/model failure, not ours: ask once more, then say so.
                     self.log(f"realtime: response {r.get('status')}: {json.dumps(r.get('status_details'), ensure_ascii=False)[:200]}")
@@ -617,7 +853,7 @@ class RealtimeFront:
             self.log(f"realtime: observe failed: {exc}")
             return
         image = True
-        if after_action and self.rt.get("text_first", True) and not self.want_image:
+        if after_action and self.rt.get("text_first", False) and not self.want_image:
             # Controls first, pixels when needed: a new screenshot costs the model
             # ~1.5 s more per round. Send it when the controls cannot tell what
             # happened: few controls (WeChat, canvases, games), another app or
@@ -634,7 +870,8 @@ class RealtimeFront:
         """An observation that never hangs the task: 8 s, then once more
         without a screenshot, then the last one we have."""
         try:
-            return await asyncio.wait_for(self.hands.observe(screenshot=True), 8)
+            return await asyncio.wait_for(self.hands.observe(screenshot=True, mark=self.last_point or None,
+                                                             ax_ms=int(self.rt.get("ax_ms", 1200))), 8)
         except (TimeoutError, asyncio.TimeoutError):
             self.log("realtime: observe took over 8 s, retrying without screenshot")
         try:
@@ -685,12 +922,12 @@ class RealtimeFront:
         # has already been asked about stays; one it never saw is replaced.
         # Past the limit, the oldest screens go in one batch.
         if self.obs_item and not self.obs_consumed:
-            self.outbox.put_nowait(_ev("conversation.item.delete", item_id=self.obs_item))
+            self._delete(self.obs_item)
         elif self.obs_item:
             self.obs_kept.append(self.obs_item)
             if len(self.obs_kept) > int(self.rt.get("keep_screens", 3)):
                 for old in self.obs_kept[:-1]:
-                    self.outbox.put_nowait(_ev("conversation.item.delete", item_id=old))
+                    self._delete(old)
                 self.obs_kept = self.obs_kept[-1:]
         self.obs_n += 1
         self.obs_item = f"glideobs{self.obs_n}"
@@ -749,9 +986,9 @@ class RealtimeFront:
         async def watchdog() -> None:
             # The gateway sometimes sits on a response for 30+ s; give up on it
             # and ask again once.
-            await asyncio.sleep(float(self.rt.get("response_timeout_s", 6)))
+            await asyncio.sleep(float(self.rt.get("response_timeout_s", 10)))
             if self.ask_n == n and self.turn == turn and self.done_n < n:
-                self.log(f"realtime: response took over {self.rt.get('response_timeout_s', 12)} s, retrying")
+                self.log(f"realtime: response took over {self.rt.get('response_timeout_s', 10)} s, retrying")
                 if not retry:
                     self.turn += 1
                     self.outbox.put_nowait(_ev("response.cancel"))
@@ -815,10 +1052,72 @@ class RealtimeFront:
             return self._point({**op, "x": a.get("x"), "y": a.get("y")})
         if name == "capture_window":
             return {"op": "capture_window", "app": a.get("app", "")}
+        if name == "drag":
+            def end(which: str) -> list[float] | None:
+                i = a.get(f"{which}_id")
+                if i is not None:
+                    e = next((e for e in self.obs.get("elements", []) if e.get("id") == i), None)
+                    return [e["x"], e["y"]] if e else None
+                if a.get(f"{which}_x") is not None and a.get(f"{which}_y") is not None:
+                    p = self._point({"x": a[f"{which}_x"], "y": a[f"{which}_y"]})
+                    return [p["x"], p["y"]]
+                return None
+            p0, p1 = end("from"), end("to")
+            if not p0 or not p1:
+                return None
+            mid = [(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2]
+            return {"op": "drag", "path": [p0, mid, p1], "step_us": 6000, "what": "drag"}
         return None
+
+    def _strokes(self, a: dict) -> tuple[list[list[list[float]]], str]:
+        """draw arguments (screenshot pixels) -> one screen-point path per
+        stroke, or why not. A stroke that leaves the front window (minus its
+        title bar and the bottom tool strip) is refused, not squeezed in: a
+        drag on whatever is behind moves things, and a clipped shape is wrong."""
+        import math
+        s = self.shot or {}
+        if not s.get("pt_per_px"):
+            return [], "还没有截图"
+        k = s["pt_per_px"]
+        f = self.obs.get("frame") or []
+        safe = None
+        if len(f) == 4:
+            safe = ((f[0] - s["origin_x"]) / k + 8, (f[1] - s["origin_y"]) / k + 50,
+                    (f[0] + f[2] - s["origin_x"]) / k - 8, (f[1] + f[3] - s["origin_y"]) / k - 55)
+        paths = []
+        for n, st in enumerate((a.get("strokes") or [])[:3], 1):
+            try:
+                if st.get("ellipse"):
+                    cx, cy, rx, ry = (float(v) for v in st["ellipse"][:4])
+                    a0, a1 = (float(v) for v in (st.get("arc") or [0, 360])[:2])
+                    if a1 <= a0:
+                        a1 += 360
+                    m = max(12, int((a1 - a0) / 6))
+                    px = [(cx + rx * math.cos(math.radians(a0 + (a1 - a0) * i / m)),
+                           cy + ry * math.sin(math.radians(a0 + (a1 - a0) * i / m))) for i in range(m + 1)]
+                elif st.get("points"):
+                    px = [(float(p[0]), float(p[1])) for p in st["points"] if isinstance(p, (list, tuple)) and len(p) >= 2]
+                    if st.get("closed") and len(px) > 2:
+                        px.append(px[0])
+                else:
+                    continue
+            except (TypeError, ValueError):
+                return [], f"第 {n} 笔参数不对"
+            if len(px) < 2:
+                continue
+            if safe and not all(safe[0] <= x <= safe[2] and safe[1] <= y <= safe[3] for x, y in px):
+                return [], (f"第 {n} 笔超出了画布（最前面窗口的可画范围约 x {safe[0]:.0f}~{safe[2]:.0f}、"
+                            f"y {safe[1]:.0f}~{safe[3]:.0f}，还要避开工具条），这次一笔都没画，缩小或移动后再画")
+            paths.append([[round(s["origin_x"] + x * k, 1), round(s["origin_y"] + y * k, 1)] for x, y in px])
+        return paths, "" if paths else "没有可画的笔画"
 
     async def _execute(self, calls: list[dict], text: str) -> None:
         answered: set[str] = set()
+        turn0 = self.turn
+        # Fingerprint of the screen this reply was based on, if it has several
+        # actions (the first one may change what the others point at).
+        n_acts = sum(1 for c in calls if c.get("name") not in ("done", "wait", "look", "look_closely"))
+        sig0 = await self._frame_sig() if n_acts > 1 else None
         try:
             if not calls and self.steps and self.rounds > 0:
                 # Mid-task the model sometimes just stops, or says the result
@@ -858,19 +1157,59 @@ class RealtimeFront:
                     self._output(c["call_id"], "ok")
                     answered.add(c["call_id"])
                     continue
+                if name == "draw":
+                    paths, why = self._strokes(a)
+                    if not paths:
+                        self.log(f"realtime: draw refused: {why}")
+                        self.fails += 1
+                        self._output(c["call_id"], "没画：" + why)
+                        answered.add(c["call_id"])
+                        break
+                    label = f"画{a.get('part') or ''} {len(paths)} 笔".replace("画 ", "画 ", 1)
+                    await self.hands.status("acting", self.caption() or label, self.steps + [label])
+                    if not self.t_first_action:
+                        self.t_first_action = time.perf_counter()
+                    bad = 0
+                    blank = False
+                    for path in paths:
+                        if self.turn != turn0:  # the user spoke or pressed Esc: stop mid-drawing
+                            break
+                        r = await self.hands.act({"op": "drag", "path": path, "check": True})
+                        self.last_point = path[-1]
+                        bad += 0 if r.get("ok") else 1
+                        if r.get("marked") is False:  # nothing appeared: not on a canvas
+                            blank = True
+                            break
+                    self.t_last_act = time.perf_counter()
+                    self.steps.append(label + (f"（{bad} 笔失败）" if bad else "（没留下痕迹）" if blank else ""))
+                    self.log(f"realtime: draw {a.get('part') or ''} {len(paths)} stroke(s) -> {'ok' if not bad else f'{bad} failed'}")
+                    self.want_image = True  # the drawing can only be judged by eye
+                    if blank:
+                        self.log("realtime: draw left no mark")
+                        self.fails += 1
+                        self._output(c["call_id"], "这一笔在屏幕上没有留下任何痕迹：说明这里现在不能画（不在画布上，或者不是画笔状态）。"
+                                                   "看新截图找出原因，进入能画的状态后再重画这一部分。")
+                        answered.add(c["call_id"])
+                        changed = True
+                        break
+                    self._output(c["call_id"], "画好了这一部分。看新截图：确认笔画真的出现在画布上、位置和比例对不对，再画下一个部件；全部画完再 done" if not bad else f"{bad} 笔失败")
+                    answered.add(c["call_id"])
+                    changed = True
+                    continue
                 if name == "click_on":
                     t0 = time.perf_counter()
                     xy = await self._locate(str(a.get("what", "")))
                     if not xy:
                         seen = getattr(self, "locate_seen", "")
                         self.log(f"realtime: click_on {a.get('what')!r} -> not found ({seen})")
+                        self.fails += 1
                         self._output(c["call_id"], "在当前窗口里没找到这个东西" + (f"。现在看到的是：{seen}。"
                                      "如果不在该在的页面，先切到对的页面/标签再找" if seen else ""))
                         answered.add(c["call_id"])
                         break
                     op = {"op": "right" if a.get("right") else "double" if a.get("double") else "click",
                           "x": xy[0], "y": xy[1]}
-                    risky = self._risky({**op, "name_hint": a.get("what")})
+                    risky = self._risky({**op, "name_hint": a.get("what")}, bool(a.get("irreversible")))
                     if risky and self.rt.get("confirm_s", 2.5):
                         self.log(f"realtime: pausing before {risky}")
                         await self.hands.status("acting", f"即将{risky} · Esc 取消", self.steps)
@@ -881,6 +1220,9 @@ class RealtimeFront:
                     r = await self.hands.act(op)
                     self.t_last_act = time.perf_counter()
                     ok = r.get("ok")
+                    self.last_point = [op["x"], op["y"]]
+                    if ok:
+                        await self._follow_front()
                     label = f"点击 {str(a.get('what'))[:20]}"
                     self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
                     self.log(f"realtime: click_on {a.get('what')!r} -> ({xy[0]:.0f},{xy[1]:.0f})pt "
@@ -897,6 +1239,12 @@ class RealtimeFront:
                     self._output(c["call_id"], "下一张屏幕会附截图")
                     answered.add(c["call_id"])
                     continue
+                if name == "precise":
+                    result = await self._slow(str(a.get("goal") or self.request), turn0)
+                    self._output(c["call_id"], result)
+                    answered.add(c["call_id"])
+                    changed = True
+                    continue
                 if name == "look_closely":
                     await self.hands.status("thinking", "仔细看屏幕…", self.steps)
                     result = await self._look(str(a.get("question", "")))
@@ -904,13 +1252,36 @@ class RealtimeFront:
                     answered.add(c["call_id"])
                     continue
                 op = self._op(name, a)
-                if op and op.get("op") in ("type", "key") and re.search(r"终端|terminal|iterm|命令行|shell|warp|ghostty",
-                                                                       self.request or "", re.I):
-                    op["terminal_ok"] = True
+                # Frame fence: an action aimed at an element number or a spot
+                # on the screen the model saw is void once an earlier action in
+                # this reply has changed that screen.
+                if op and changed and (op.get("id") is not None or op.get("x") is not None or op.get("path")):
+                    if await self._screen_changed(sig0):
+                        self.log(f"realtime: {name} skipped, the screen changed under it")
+                        self._output(c["call_id"], "没执行：前一步已经让画面变了，这一步是按旧画面定的位置。看新屏幕再决定。")
+                        answered.add(c["call_id"])
+                        break
+                if op and op.get("op") in ("type", "key") and self.work_pid:
+                    op["expect_pid"] = self.work_pid  # keys go to the app the task is working in, or nowhere
                 sig = json.dumps(op, sort_keys=True, ensure_ascii=False) if op else ""
+                # Pressing the same button again right after it (only looks in
+                # between) undoes a toggle. Ask once to check first.
+                if op and op.get("op") == "press" and op.get("id") is not None:
+                    pel = next((e for e in self.obs.get("elements", []) if e.get("id") == op["id"]), {})
+                    pname = pel.get("name") or ""
+                    pkey = f"{pname}@{round(pel.get('x', 0) / 12)},{round(pel.get('y', 0) / 12)}"  # same button, same place
+                    if pname and self.last_press == pkey and pkey != self.toggle_warned:
+                        self.toggle_warned = pkey
+                        self.log(f"realtime: asked to check before pressing {pname!r} again")
+                        self.want_image = True
+                        self._output(c["call_id"], f"没点：你刚点过「{pname}」。很多按钮是开关，再点一次会把刚才的效果关掉。"
+                                                   "先看新截图它是不是已经生效；确实没生效再点。")
+                        answered.add(c["call_id"])
+                        break
                 # Going round in circles (esc, cmd+k, esc, cmd+k…): this way does not work.
                 if op and op.get("op") == "key" and self.recent_ops[-8:].count(sig) >= 3:
                     self.log(f"realtime: blocked a looping {name} {a}")
+                    self.fails += 1
                     self._output(c["call_id"], "已拦截：你在反复做同样的操作，这条路走不通。不要再试了，"
                                                "根据现在看到的直接 done：做成了就说结果，没做成就如实告诉用户（例如没找到这个人）。")
                     answered.add(c["call_id"])
@@ -919,6 +1290,7 @@ class RealtimeFront:
                 # between do not count: cmd+l, the same URL, cmd+l, the same URL…).
                 if op and op.get("op") not in ("scroll", "key") and self.recent_ops[-6:].count(sig) >= 2:
                     self.log(f"realtime: blocked a third identical {name} {a}")
+                    self.fails += 1
                     self._output(c["call_id"], "已拦截：同一个操作刚连续做过两次。先看新截图判断它其实已经生效了没有；"
                                                "已经生效就调用 done，没生效就换一种做法（快捷键、别的元素）。")
                     answered.add(c["call_id"])
@@ -928,7 +1300,7 @@ class RealtimeFront:
                     answered.add(c["call_id"])
                     continue
                 label = describe(op, self.obs)
-                risky = self._risky(op)
+                risky = self._risky(op, bool(a.get("irreversible")))
                 if risky and self.rt.get("confirm_s", 2.5):
                     # Like Skydive: pause before what cannot be undone; Esc or speaking cancels.
                     self.log(f"realtime: pausing before {risky}")
@@ -942,6 +1314,15 @@ class RealtimeFront:
                 r = await self.hands.act(op)
                 self.t_last_act = time.perf_counter()
                 self.recent_ops = (self.recent_ops + [sig])[-8:]
+                pel = next((e for e in self.obs.get("elements", []) if e.get("id") == op.get("id")), {}) \
+                    if op.get("op") == "press" else {}
+                self.last_press = f"{pel.get('name') or ''}@{round(pel.get('x', 0) / 12)},{round(pel.get('y', 0) / 12)}" \
+                    if pel.get("name") else ""
+                self.last_point = self._landing(op)
+                if r.get("ok") and op.get("op") == "open" and r.get("pid"):
+                    self.work_pid = int(r["pid"])
+                elif r.get("ok") and op.get("op") in ("press", "click", "double", "right"):
+                    await self._follow_front()  # a deliberate click may bring another app forward
                 ok = r.get("ok")
                 self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
                 self.log(f"realtime: {name} {json.dumps(a, ensure_ascii=False)[:120]} [{label}] -> {'ok' if ok else r.get('error')}")
@@ -951,11 +1332,14 @@ class RealtimeFront:
                 if not ok:
                     break
                 # Short settle, then the next observation shows the result.
-                settle = 0.6 if name == "open_app" else 0.12 if name in ("type_text", "key") else 0.2
-                app = (self.obs.get("app") or "").lower()
-                if op.get("enter") and any(b in app for b in ("safari", "chrome", "edge", "firefox", "arc", "浏览器")):
-                    settle = 1.2  # a page is loading: reading it now shows the old one, half drawn
-                await asyncio.sleep(settle)
+                # Settle: actions that change what is on screen wait until two
+                # frames agree (fast when nothing moves, patient when a page loads);
+                # plain typing only needs a beat.
+                if op.get("op") in ("open", "press", "click", "double", "right", "scroll") or op.get("enter") \
+                        or (op.get("op") == "key" and op.get("combo") not in ("esc", "escape")):
+                    await self._settle(1.5 if op.get("op") == "open" or op.get("enter") else 1.0)
+                else:
+                    await asyncio.sleep(0.12)
             for c in calls:
                 if c["call_id"] not in answered:
                     self._output(c["call_id"], "前一步失败，没有执行")
@@ -971,13 +1355,25 @@ class RealtimeFront:
                 only_keys = all(x.startswith("按 ") for x in self.steps)
                 # Nothing happened when every step failed (no such app): nothing to check.
                 all_failed = all("失败" in x for x in self.steps)
-                if self.steps and not only_keys and not all_failed and self.rt.get("verify", True):
+                marks = any(x.startswith("圈出") for x in self.steps)  # Glide's own marks are not in screenshots
+                # A claim of having done something with no action behind it ("已撤回"
+                # after 0 steps) is checked too; plain answers are not.
+                claimed = not self.steps and re.search(r"^(已|已经|完成|搞定|做好|好了)|已.{0,6}(好|完|成|撤回|发送|删除|关闭|打开)", finished or "")
+                if ((self.steps and not only_keys and not all_failed and not marks) or claimed) and self.rt.get("verify", True):
                     asyncio.create_task(self._verify(self.request, list(self.steps), finished, self.turn))
                 return
             self.rounds += 1
             if self.rounds >= int(self.rt.get("max_rounds", 12)):
                 await self.hands.status("error", "步数用完，没有完成", self.steps)
                 return
+            if self.fails >= 3 and not self.escalated and self.turn == turn0:
+                # The fast model keeps missing: the strong one does the rest (MiniSkydive-style takeover).
+                self.escalated = True
+                self.log(f"realtime: {self.fails} failures, handing over to {self.precise.spec['model']}")
+                result = await self._slow(self.request, turn0)
+                self.outbox.put_nowait(_ev("conversation.item.create", item={
+                    "type": "message", "role": "user", "content": [{"type": "input_text", "text":
+                        f"（刚才连续没做成，已交给强模型接手：{result}。看最新屏幕，做完了就 done，没做完就接着做。）"}]}))
             if changed or self.want_image:
                 await self._observe(after_action=True)
             self._ask()
@@ -994,38 +1390,35 @@ class RealtimeFront:
                     self._output(c["call_id"], f"出错：{exc}"[:200])
             await self.hands.status("error", f"出错了：{exc}"[:80], self.steps)
 
-    SEND_APPS = ("飞书", "lark", "feishu", "微信", "wechat", "企业微信", "钉钉", "邮件", "mail", "信息", "messages",
-                 "slack", "outlook", "qq")
-
-    def _risky(self, op: dict) -> str | None:
-        """What an action would do that cannot be taken back, if anything."""
-        app = (self.obs.get("app") or "").lower()
-        if any(t in app for t in ("终端", "terminal", "iterm", "warp", "ghostty", "kitty", "alacritty", "hyper")):
-            if op.get("op") == "type" and op.get("enter"):
-                t = op.get("text", "")
-                return f"在{self.obs.get('app')}里执行「{t[:16]}{'…' if len(t) > 16 else ''}」"
-            if op.get("op") == "key" and op.get("combo", "").lower() in ("return", "enter"):
-                return f"在{self.obs.get('app')}里执行命令"
-        if op.get("op") == "type" and op.get("enter") and any(a in app for a in self.SEND_APPS):
-            t = op.get("text", "")
-            return f"发送「{t[:12]}{'…' if len(t) > 12 else ''}」"
-        if op.get("op") in ("press", "click") and (op.get("id") is not None or op.get("name_hint")):
-            name = op.get("name_hint") or next(
-                (e.get("name") or "" for e in self.obs.get("elements", []) if e["id"] == op["id"]), "")
+    def _risky(self, op: dict, flagged: bool = False) -> str | None:
+        """What an action would do that cannot be taken back, if anything:
+        the model's own flag, a button whose name says so, or Enter right
+        after typing when the request is to send something."""
+        name = op.get("name_hint") or ""
+        if op.get("op") in ("press", "click", "double", "right") and op.get("id") is not None and not name:
+            name = next((e.get("name") or "" for e in self.obs.get("elements", []) if e["id"] == op["id"]), "")
+        t = op.get("text", "")
+        if flagged:
+            if op.get("op") == "type":
+                return f"提交「{t[:12]}{'…' if len(t) > 12 else ''}」"
+            return f"执行「{name[:12] or op.get('combo') or '这一步'}」（无法撤回）"
+        if op.get("op") in ("press", "click") and name and (len(name) <= 12 or op.get("name_hint")):
             for word, what in (("发送", "发送"), ("Send", "发送"), ("删除", "删除"), ("Delete", "删除"),
-                               ("永久", "永久删除"), ("支付", "支付"), ("付款", "付款"), ("购买", "购买")):
-                if word in name and (len(name) <= 12 or op.get("name_hint")):
+                               ("永久", "永久删除"), ("支付", "支付"), ("付款", "付款"), ("购买", "购买"), ("提交", "提交")):
+                if word in name:
                     return f"点击「{name}」（{what}）"
-        if op.get("op") == "key" and op.get("combo", "").lower() in ("return", "enter", "cmd+return", "cmd+enter") \
-                and any(a in app for a in self.SEND_APPS) and self.steps and \
-                ("输入" in self.steps[-1] or "cmd+v" in self.steps[-1]):
+        sending = re.search(r"发给|发送|发一|发个|回复|告诉他|告诉她|send|reply|提交", self.request or "", re.I)
+        if sending and op.get("op") == "type" and op.get("enter"):
+            return f"发送「{t[:12]}{'…' if len(t) > 12 else ''}」"
+        if sending and op.get("op") == "key" and op.get("combo", "").lower() in ("return", "enter", "cmd+return", "cmd+enter") \
+                and self.steps and ("输入" in self.steps[-1] or "cmd+v" in self.steps[-1]):
             return "发送刚输入的内容"
         return None
 
     async def _verify(self, request: str, steps: list[str], claim: str, turn: int) -> None:
         """Slow check after a task with real actions: does the screen agree with
         what Glide told the user? If not, correct the message (no more actions)."""
-        await asyncio.sleep(0.8)  # let the app finish drawing (WeChat paints a chat late)
+        await asyncio.sleep(0.8)  # let the app finish drawing
         try:
             obs = await self.hands.observe(screenshot=True)
             shot = obs.get("screenshot")
@@ -1033,18 +1426,24 @@ class RealtimeFront:
                 return
             prompt = (f"用户的要求：{request}\n动作前最前面的 App：{getattr(self, 'before', '-')}\n"
                       f"助手做了：{'；'.join(steps)}\n助手告诉用户：{claim}\n"
-                      f"现在最前面的 App：{obs.get('app')}，窗口：{obs.get('window') or '-'}（截图是整个屏幕，后面可能露出别的 App；屏幕上方深色的“LumaDive”悬浮条和 Glide 输入条是常驻的工具条，与任务无关，忽略）。\n"
+                      f"现在最前面的 App：{obs.get('app')}，窗口：{obs.get('window') or '-'}（截图是整个屏幕，后面可能露出别的 App；屏幕上常驻的悬浮工具条、输入条与任务无关，忽略）。\n"
                       "判断助手的结论是否被截图明确推翻：只看用户要求的核心结果（做成了/没做成、答案数值），忽略空格、标点、措辞；"
-                      "只按要求本身判断（例如关掉一个标签页不要求窗口消失；关掉标签页/窗口后显示的是另一个标签页或后面别的窗口是正常的，只看被关的那个（动作前的那个）是否还在；打开聊天不要求有新消息；但打开某人/某群的聊天，聊天标题必须是这个人/群，打开的是 AI 助手、AI 对话（豆包工作、“AI 生成可能有误”）或别的会话就是没做成，哪怕 AI 对话的标题同名）。"
+                      "只按要求本身判断（例如关掉一个标签页不要求窗口消失；关掉标签页/窗口后显示的是另一个标签页或后面别的窗口是正常的，只看被关的那个（动作前的那个）是否还在；打开聊天不要求有新消息；但打开某人/某群的聊天，聊天标题必须是这个人/群，打开的是别的会话（包括标题同名的 AI 助手对话）就是没做成）。"
                       "只有截图清楚显示结果和结论相反时才 agree=false；看不到、看不清或无法判断时一律 agree=true。"
                       "先看清再判断。只回复 JSON：{\"seen\": \"截图里和要求相关的关键事实（如聊天窗口顶部的会话名、输入框内容、显示的结果）\", "
                       "\"agree\": true/false, \"say\": \"agree=false 时，一句话说清实际结果\"}")
             # The stronger vision model: this runs after the reply, so its extra
             # second costs nothing, and a wrong "更正" is worse than none.
             checker = self.vision if self.rt.get("verify_strong", True) else self.checker
-            r = await checker.json([{"role": "user", "content": [
+            msgs = [{"role": "user", "content": [
                 {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}}]}], max_tokens=200)
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}}]}]
+            try:
+                r = await checker.json(msgs, max_tokens=300)
+            except Exception as exc:  # noqa: BLE001 - the strong model failed: the fast one still checks
+                self.log(f"realtime: verify with {checker.spec['model']} failed ({str(exc)[:80]}), using the fast checker")
+                checker = self.checker
+                r = await checker.json(msgs, max_tokens=300)
         except Exception as exc:  # noqa: BLE001 - a check is a bonus
             self.log(f"realtime: verify failed: {exc}")
             return
@@ -1082,11 +1481,11 @@ class RealtimeFront:
         if not s:
             return None
         try:
-            r = await self.checker.json([{"role": "user", "content": [
+            r = await asyncio.wait_for(self.checker.json([{"role": "user", "content": [
                 {"type": "text", "text": f"这张截图是 {s['width']}x{s['height']} 像素。找到：{what}。必须确实是这个东西，不要用相近的别的控件代替。"
                  "只回复 JSON：{\"found\": true/false, \"x\": 中心点横坐标, \"y\": 中心点纵坐标}（截图像素）。"
                  "找不到时 {\"found\": false, \"seen\": \"一句话：现在是什么界面、有哪些主要按钮/入口\"}。"},
-                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + s["image"]}}]}], max_tokens=80)
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + s["image"]}}]}], max_tokens=80), 12)
         except Exception as exc:  # noqa: BLE001
             # The model sometimes writes almost-JSON ({"x": 498, y: 225}).
             m = re.search(r"found\W*(true|false).*?x\W*(\d+).*?y\W*(\d+)", str(exc), re.S)
@@ -1118,9 +1517,9 @@ class RealtimeFront:
         if not s:
             return "没有截图"
         try:
-            r = await self.vision.json([{"role": "user", "content": [
+            r = await asyncio.wait_for(self.vision.json([{"role": "user", "content": [
                 {"type": "text", "text": f"看这张屏幕截图回答，只回复 JSON：{{\"answer\": \"…\"}}。问题：{question}"},
-                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + s["image"]}}]}], max_tokens=400)
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + s["image"]}}]}], max_tokens=400), 20)
             return str(r.get("answer", ""))[:800]
         except Exception as exc:  # noqa: BLE001
             return f"看图失败：{exc}"[:200]

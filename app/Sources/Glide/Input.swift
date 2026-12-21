@@ -3,30 +3,68 @@ import Carbon.HIToolbox
 
 /// Mouse, keyboard, clipboard typing and app launching. Coordinates are
 /// global screen points (top-left of the primary display), like AX frames.
+extension CGEvent {
+    /// Post as Glide: tagged, so a watcher can tell Glide's input from the user's.
+    func glidePost() {
+        setIntegerValueField(.eventSourceUserData, value: Input.tag)
+        post(tap: .cghidEventTap)
+    }
+}
+
 enum Input {
     static let src = CGEventSource(stateID: .hidSystemState)
+    static let tag: Int64 = 0x474C_4944  // "GLID"
+    /// Set when the user touches the mouse or keyboard: a drag in progress lets
+    /// go at once and typing stops. Cleared when the next action starts.
+    nonisolated(unsafe) static var abort = false
 
     static func click(_ p: CGPoint, right: Bool = false, count: Int = 1) {
         let (down, up, btn): (CGEventType, CGEventType, CGMouseButton) =
             right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn)?.post(tap: .cghidEventTap)
+        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn)?.glidePost()
         usleep(30_000)
         for i in 1...max(1, count) {
             let d = CGEvent(mouseEventSource: src, mouseType: down, mouseCursorPosition: p, mouseButton: btn)
             d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-            d?.post(tap: .cghidEventTap)
+            d?.glidePost()
             let u = CGEvent(mouseEventSource: src, mouseType: up, mouseCursorPosition: p, mouseButton: btn)
             u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-            u?.post(tap: .cghidEventTap)
+            u?.glidePost()
             usleep(40_000)
         }
     }
 
+    /// Press at the first point, move through the rest with the button held,
+    /// release at the last: drawing a stroke, dragging a file or a slider.
+    /// Long segments are split into small steps so apps see a smooth path.
+    static func drag(_ path: [CGPoint], stepPt: CGFloat = 4, stepUs: useconds_t = 3_000) {
+        guard let first = path.first else { return }
+        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
+        usleep(40_000)
+        CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
+        usleep(60_000)  // a drag source needs a moment before the motion counts
+        var last = first
+        for p in path.dropFirst() where !abort {
+            let d = hypot(p.x - last.x, p.y - last.y)
+            let n = max(1, Int(d / stepPt))
+            for i in 1...n where !abort {
+                let t = CGFloat(i) / CGFloat(n)
+                let q = CGPoint(x: last.x + (p.x - last.x) * t, y: last.y + (p.y - last.y) * t)
+                CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: q, mouseButton: .left)?.glidePost()
+                usleep(stepUs)
+            }
+            last = p
+        }
+        usleep(40_000)
+        CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: last, mouseButton: .left)?.glidePost()
+        usleep(30_000)
+    }
+
     static func scroll(_ p: CGPoint, dy: Int) {
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.glidePost()
         usleep(20_000)
         CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: Int32(dy), wheel2: 0, wheel3: 0)?
-            .post(tap: .cghidEventTap)
+            .glidePost()
     }
 
     static let keyCodes: [String: Int] = [
@@ -65,10 +103,10 @@ enum Input {
         if flags.contains(.maskCommand) && c == kVK_Tab { return "refused: cmd+tab, use open_app to switch apps" }
         let d = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(c), keyDown: true)
         d?.flags = flags
-        d?.post(tap: .cghidEventTap)
+        d?.glidePost()
         let u = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(c), keyDown: false)
         u?.flags = flags
-        u?.post(tap: .cghidEventTap)
+        u?.glidePost()
         usleep(30_000)
         return nil
     }
@@ -105,12 +143,12 @@ enum Input {
     /// Types ASCII text as real key presses, for apps that ignore paste
     /// (Calculator, games, terminals in some modes). Other characters are pasted.
     static func typeKeys(_ text: String) {
-        for ch in text {
+        for ch in text where !abort {
             guard let (code, shift) = charKeys[ch] else { paste(String(ch)); usleep(120_000); continue }
             for down in [true, false] {
                 let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(code), keyDown: down)
                 e?.flags = shift ? .maskShift : []
-                e?.post(tap: .cghidEventTap)
+                e?.glidePost()
             }
             usleep(25_000)
         }
@@ -184,6 +222,28 @@ enum Input {
             return pid == 0 ? "could not launch \(name)" : waitFront(pid)
         }
         return "no app named \(name)"
+    }
+
+    /// Display names of the apps on this Mac (localized, as the Dock shows them).
+    static func installedApps() -> [String] {
+        let fm = FileManager.default
+        var names = Set<String>()
+        func scan(_ dir: String, depth: Int) {
+            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { return }
+            for it in items {
+                let path = (dir as NSString).appendingPathComponent(it)
+                if it.hasSuffix(".app") {
+                    names.insert(String(it.dropLast(4)))
+                    // Spotlight's display name follows the user's language (备忘录 for Notes.app).
+                    if let md = MDItemCreate(nil, path as CFString),
+                       let dn = MDItemCopyAttribute(md, kMDItemDisplayName) as? String {
+                        names.insert(dn.hasSuffix(".app") ? String(dn.dropLast(4)) : dn)
+                    }
+                } else if depth > 0 { scan(path, depth: depth - 1) }
+            }
+        }
+        for d in ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications"] { scan(d, depth: 1) }
+        return names.sorted()
     }
 
     static func appURL(_ name: String) -> URL? {

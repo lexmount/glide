@@ -33,7 +33,11 @@ class LLM:
                 continue
             data = r.json()
             self.last_usage = data.get("usage") or {}
-            text = (data["choices"][0]["message"].get("content") or "").strip()
+            choices = data.get("choices") or []
+            if not choices:  # the gateway sometimes answers 200 with no choices
+                last_err = f"empty reply: {str(data)[:160]}"
+                continue
+            text = (choices[0].get("message", {}).get("content") or "").strip()
             obj = parse_json(text)
             if obj is not None:
                 self.last_ms = (time.perf_counter() - t0) * 1000

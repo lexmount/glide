@@ -82,7 +82,7 @@ final class AXReader {
         usleep(250_000)
     }
 
-    func observe(maxElems: Int = 350) -> [String: Any] {
+    func observe(maxElems: Int = 350, budget: Double = 2.5) -> [String: Any] {
         guard let front = NSWorkspace.shared.frontmostApplication else { return ["error": "no frontmost app"] }
         let pid = front.processIdentifier
         lastPid = pid
@@ -103,7 +103,7 @@ final class AXReader {
 
         func walk(_ e: AXUIElement, depth: Int, parentName: String) {
             if out.count >= maxElems || visited > 4000 || depth > 60 { return }
-            if Date().timeIntervalSince(t0) > 2.5 { return }
+            if Date().timeIntervalSince(t0) > budget { return }
             visited += 1
             let role = str(e, kAXRoleAttribute)
             let subrole = str(e, kAXSubroleAttribute)
@@ -151,7 +151,7 @@ final class AXReader {
         last = out
         let ms = Int(Date().timeIntervalSince(t0) * 1000)
         return [
-            "app": front.localizedName ?? "", "bundle": front.bundleIdentifier ?? "", "window": title,
+            "app": front.localizedName ?? "", "bundle": front.bundleIdentifier ?? "", "window": title, "pid": Int(pid),
             "elements": out.enumerated().map { $0.element.json($0.offset + 1) },
             "read_ms": ms, "visited": visited,
             "frame": winFrame.map { [$0.minX, $0.minY, $0.width, $0.height] } ?? [],

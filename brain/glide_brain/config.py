@@ -28,6 +28,14 @@ DEFAULTS = {
         "model": "gpt-6-luna",
         "extra": {"reasoning_effort": "low"},
     },
+    # Takes over precise, step-by-step work (drawing, aligning) and tasks the
+    # realtime model keeps failing: the model OpenAI built Skydive on.
+    "precise": {
+        "base_url": "https://token-nj.local.lexmount.net/v1",
+        "key": "OPENAI_API_KEY",
+        "model": "gpt-6.1-terra",
+        "extra": {"reasoning_effort": "low"},
+    },
     # Doubao streaming ASR (SeedASR 2.0) with a second, non-streaming pass per
     # sentence: partial text while you talk, the more accurate text when a
     # sentence ends. end_window_ms is the pause that ends a sentence.
@@ -47,7 +55,7 @@ DEFAULTS = {
         "key": "OPENAI_API_KEY",
         "model": "gpt-realtime-2.1",
         "silence_ms": 500,
-        "max_rounds": 12,
+        "max_rounds": 24,  # a drawing takes a dozen parts, each looked at
         "speak": True,  # read replies aloud (macOS say)
         # true keeps the mic open while Glide speaks (only with headphones:
         # through speakers it hears itself). false pauses the mic meanwhile, so
