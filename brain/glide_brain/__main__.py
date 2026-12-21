@@ -52,7 +52,8 @@ async def serve() -> None:
         # so every request sees the same conversation ("撤回刚才那条").
         front = RealtimeFront(cfg, hands, log, lexicon, caption=lambda: caption)
         front.start()
-    log(f"brain ready: planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, asr {cfg['asr']['resource']}")
+    log(f"brain ready: planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, "
+        f"precise {cfg['precise']['model']}, asr {cfg['asr']['resource']}")
 
     def busy() -> bool:
         return bool(running and not running.done())
@@ -263,7 +264,7 @@ async def check() -> None:
         print(f"{'✓' if good else '✗'} {what}" + (f"：{detail}" if detail else ""))
 
     line(config.CONF_PATH.is_file(), "配置文件", str(config.CONF_PATH))
-    for role in ("planner", "vision"):
+    for role in ("planner", "vision", "precise"):
         spec = cfg[role]
         if not config.secret(spec["key"]):
             line(False, f"{role} {spec['model']}", f"缺少 {spec['key']}")

@@ -58,8 +58,26 @@
 
 设置按顺序覆盖：`brain/glide_brain/config.py` 默认值 → `~/.config/glide/glide.conf`（团队配置） → `~/.config/glide/config.json`（个人覆盖，可选）。改了配置后，在菜单栏退出并重开 Glide。
 
+### 模型
+
+所有模型都走 `glide.conf` 里的同一个网关（OpenAI 兼容接口）。推荐用默认值；要换的话，在 `~/.config/glide/config.json` 里只写要改的项，例如：
+
+```json
+{"precise": {"model": "gpt-6-luna"}, "realtime": {"model": "gpt-realtime-2.1-mini"}}
+```
+
+| 用途 | 配置项 | 推荐（默认） | 可替换 | 说明 |
+| --- | --- | --- | --- | --- |
+| 实时主模型：听语音、看屏幕、调用工具做事 | `realtime.model` | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini`（更快更省，复杂任务弱一些；未完整回归） | 必须支持 OpenAI Realtime 协议（音频输入 + 工具调用）。网关上的 qwen omni / audio realtime 系列协议不同，目前不能直接替换 |
+| 精细操作与接管：画画、手写、对齐，快模型连续失败时接手 | `precise.model` | `gpt-6.1-terra`（Skydive 同款） | `gpt-6-luna`（测过，空间定位明显差一些）；`gpt-6.3-astra`、`gpt-6.2-sol`（未测） | 一步一看，每步约 5 秒；需要支持图片输入 |
+| 看图问答（look_closely）与结果核查 | `vision.model` | `gpt-6-luna` | `gpt-6.1-terra`（测过，核查能力相当） | 核查在回复之后运行，不影响响应速度 |
+| 按描述定位点击（click_on）、核查失败时的兜底 | `planner.model` | `qwen3.8-flash` | `qwen3.8-max`（更准更慢；未测） | 要快：每次 click_on 都会调用 |
+| 语音字幕与热词 | `asr` | 豆包 SeedASR 2.0（流式） | 目前只支持豆包 | 只用于显示字幕、提供热词、把字幕给主模型参考；实际听懂指令的是实时主模型 |
+
+换模型后在菜单栏退出并重开 Glide，然后跑 `make check` 确认能连上。
+
 语音识别的热词是自动生成的，不用自己设：
-- 内置的 App 名和指令词；
+- 这台 Mac 上安装的 App 名和常用指令词；
 - 执行任务时在屏幕上看到的名字；
 - 如果装了并登录了 [lark-cli](https://github.com/larksuite/cli)，还会自动读取你最近的飞书会话名（人名、群名），30 分钟刷新一次。
   这能显著减少人名识别错误，强烈建议装上。`brain/.venv/bin/python -m glide_brain hotwords` 可以看当前热词。
