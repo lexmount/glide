@@ -183,11 +183,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if type == .keyDown && e.getIntegerValueField(.keyboardEventKeycode) == 53 { return }  // Esc has its own meaning
+        // The window server sends pointer events of its own when windows change
+        // under the pointer (an app Glide just opened): not the user.
+        if Date().timeIntervalSince(Input.lastActAt) < 0.6 { lastMouse = e.location; return }
         if type == .mouseMoved {
+            let dx = e.getDoubleValueField(.mouseEventDeltaX), dy = e.getDoubleValueField(.mouseEventDeltaY)
+            lastMouse = e.location
+            if dx == 0 && dy == 0 { return }  // a real mouse or trackpad always moves by some delta
             if Date().timeIntervalSince(movedSince) > 0.4 { moved = 0; movedSince = Date() }
-            let here = e.location
-            moved += hypot(here.x - lastMouse.x, here.y - lastMouse.y)
-            lastMouse = here
+            moved += hypot(dx, dy)
             if moved < 40 { return }  // a nudge is not a takeover
             moved = 0
         }
@@ -337,6 +341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         var err: String? = nil
         Input.abort = false
+        Input.lastActAt = Date()
+        defer { Input.lastActAt = Date() }
         let front = NSWorkspace.shared.frontmostApplication
         // Element numbers come from the last screen read; if another app has come
         // to the front since, number 53 is something else entirely (focusing it
@@ -382,12 +388,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "test_user_move":
             // Tests only: an untagged mouse move, as if the user nudged the mouse.
             var p = CGEvent(source: nil)?.location ?? .zero
+            Input.lastActAt = .distantPast
             for _ in 0..<12 {
                 p.x += 10; p.y += 4
-                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?
-                    .post(tap: .cghidEventTap)
+                let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)
+                ev?.setIntegerValueField(.mouseEventDeltaX, value: 10)
+                ev?.setIntegerValueField(.mouseEventDeltaY, value: 4)
+                ev?.post(tap: .cghidEventTap)
                 usleep(15_000)
             }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            return ["ok": true]
         case "drag":
             // [[x, y], …] in screen points; the bar and marks step aside meanwhile.
             let raw = b["path"] as? [[Double]] ?? []
