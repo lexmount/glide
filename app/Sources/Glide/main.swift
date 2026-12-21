@@ -192,7 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if dx == 0 && dy == 0 { return }  // a real mouse or trackpad always moves by some delta
             if Date().timeIntervalSince(movedSince) > 0.4 { moved = 0; movedSince = Date() }
             moved += hypot(dx, dy)
-            if moved < 40 { return }  // a nudge is not a takeover
+            if moved < 80 { return }  // a nudge is not a takeover
             moved = 0
         }
         Input.abort = true  // a drag in progress lets go now, not after the brain hears about it
