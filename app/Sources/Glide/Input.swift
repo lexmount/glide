@@ -20,7 +20,31 @@ enum Input {
     /// When Glide last acted: pointer events right after are the window server's, not the user's.
     nonisolated(unsafe) static var lastActAt = Date.distantPast
 
+    /// Hooks for the on-screen trail (set by the app; called off the main thread).
+    nonisolated(unsafe) static var onTravel: (([CGPoint], Double, Bool) -> Void)?
+    nonisolated(unsafe) static var onRipple: ((CGPoint, Bool) -> Void)?
+
+    /// Move the pointer to `p` the way a hand would: eased, quick, visible
+    /// (a jump would leave the user wondering what happened).
+    static func glide(to p: CGPoint) {
+        let from = CGEvent(source: nil)?.location ?? p
+        let d = hypot(p.x - from.x, p.y - from.y)
+        guard d > 3 else { return }
+        let dur = min(0.35, 0.12 + Double(d) / 3000)
+        onTravel?([from, p], dur, false)
+        let steps = max(6, Int(dur / 0.008))
+        for i in 1...steps where !abort {
+            let t = Double(i) / Double(steps)
+            let e = t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2
+            let q = CGPoint(x: from.x + (p.x - from.x) * e, y: from.y + (p.y - from.y) * e)
+            CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: q, mouseButton: .left)?.glidePost()
+            usleep(useconds_t(dur / Double(steps) * 1_000_000))
+        }
+    }
+
     static func click(_ p: CGPoint, right: Bool = false, count: Int = 1) {
+        glide(to: p)
+        onRipple?(p, right)
         let (down, up, btn): (CGEventType, CGEventType, CGMouseButton) =
             right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn)?.glidePost()
@@ -41,6 +65,10 @@ enum Input {
     /// Long segments are split into small steps so apps see a smooth path.
     static func drag(_ path: [CGPoint], stepPt: CGFloat = 4, stepUs: useconds_t = 3_000) {
         guard let first = path.first else { return }
+        glide(to: first)
+        var length: CGFloat = 0
+        for (a, b) in zip(path, path.dropFirst()) { length += hypot(b.x - a.x, b.y - a.y) }
+        onTravel?(path, max(0.08, Double(length / stepPt) * (Double(stepUs) / 1_000_000 + 0.0004)) + 0.06, true)
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
         usleep(40_000)
         CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
@@ -63,6 +91,7 @@ enum Input {
     }
 
     static func scroll(_ p: CGPoint, dy: Int) {
+        glide(to: p)
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.glidePost()
         usleep(20_000)
         CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: Int32(dy), wheel2: 0, wheel3: 0)?

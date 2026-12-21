@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var status: NSStatusItem!
     let overlay = Overlay()
     let marks = Marks()
+    let trail = Trail()
     let ax = AXReader()
     let axQueue = DispatchQueue(label: "glide.ax")
     let mic = Mic()
@@ -32,6 +33,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         installEditMenu()
+        Input.onTravel = { [weak self] path, dur, ink in
+            Task { @MainActor in self?.trail.travel(path, duration: dur, ink: ink) }
+        }
+        Input.onRipple = { [weak self] p, right in
+            Task { @MainActor in self?.trail.ripple(at: p, right: right) }
+        }
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "◉"
         let menu = NSMenu()
@@ -371,7 +378,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if !ok { err = "could not open \(u)" }
             } else { err = "not a web address: \(u)" }
         case "press":
-            if let id { err = await onAX { self.ax.press(id) } } else if let p = pt() { Input.click(p) } else { err = "press needs id or x,y" }
+            if let id {
+                // Bring the pointer over first, so the user sees what Glide presses.
+                if let c = await onAX({ self.ax.center(id) }) { Input.glide(to: c); Input.onRipple?(c, false) }
+                err = await onAX { self.ax.press(id) }
+            } else if let p = pt() { Input.click(p) } else { err = "press needs id or x,y" }
         case "click", "double", "right":
             var p = pt()
             if p == nil, let id { p = await onAX { self.ax.center(id) } }
