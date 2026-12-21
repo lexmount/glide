@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let port: UInt16 = 8777
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        installEditMenu()
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "◉"
         let menu = NSMenu()
@@ -132,7 +133,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func installKeys() {
         NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged]) { [weak self] e in self?.flags(e) }
         NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] e in self?.keyDown(e) }
+        installUserWatch()
+        NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] e in
+            guard let self, let cg = e.cgEvent else { return }
+            self.userEvent(.keyDown, cg)
+        }
     }
+
+    // The user's own mouse and keyboard always win (like Skydive): a listen-only
+    // event tap sees every input; Glide's own events carry a tag and are skipped.
+    private var userTap: CFMachPort?
+
+    func installUserWatch() {
+        // Mouse only: watching keys this way needs the Input Monitoring permission;
+        // keys come from the NSEvent monitor below, which Accessibility covers.
+        let types: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
+                                    .mouseMoved, .leftMouseDragged]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
+                                          eventsOfInterest: mask, callback: { _, type, event, refcon in
+            if let refcon {
+                let me = Unmanaged<AppDelegate>.fromOpaque(refcon).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let t = me.userTap { CGEvent.tapEnable(tap: t, enable: true) }
+                } else {
+                    me.userEvent(type, event)
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }, userInfo: me) else {
+            try? "tap: failed".write(toFile: NSTemporaryDirectory() + "glide-tap.txt", atomically: true, encoding: .utf8)
+            return
+        }
+        try? "tap: installed".write(toFile: NSTemporaryDirectory() + "glide-tap.txt", atomically: true, encoding: .utf8)
+        userTap = tap
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    private var moved: CGFloat = 0
+    private var movedSince = Date.distantPast
+    private var lastUserInput = Date.distantPast
+    private var lastMouse = CGEvent(source: nil)?.location ?? .zero
+
+    func userEvent(_ type: CGEventType, _ e: CGEvent) {
+        if e.getIntegerValueField(.eventSourceUserData) == Input.tag {
+            if type == .mouseMoved || type == .leftMouseDragged { lastMouse = e.location }  // Glide moved the pointer
+            return
+        }
+        if type == .keyDown && e.getIntegerValueField(.keyboardEventKeycode) == 53 { return }  // Esc has its own meaning
+        if type == .mouseMoved {
+            if Date().timeIntervalSince(movedSince) > 0.4 { moved = 0; movedSince = Date() }
+            let here = e.location
+            moved += hypot(here.x - lastMouse.x, here.y - lastMouse.y)
+            lastMouse = here
+            if moved < 40 { return }  // a nudge is not a takeover
+            moved = 0
+        }
+        Input.abort = true  // a drag in progress lets go now, not after the brain hears about it
+        guard Date().timeIntervalSince(lastUserInput) > 0.5 else { return }
+        lastUserInput = Date()
+        let kind = type == .keyDown ? "key" : type == .scrollWheel ? "scroll" : type == .mouseMoved ? "move" : "click"
+        toBrain(["type": "user_input", "kind": kind])
+    }
+
 
     // Hold Right Option: push to talk. Tap it twice: always listening on/off.
     func flags(_ e: NSEvent) {
@@ -213,19 +278,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return ["ok": true, "ax": AXIsProcessTrusted(), "screen": CGPreflightScreenCaptureAccess(),
                     "mic": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized]
         case "/observe":
-            var out = await onAX { self.ax.observe() }
+            // The screenshot and the element list are read at the same time; the
+            // list gets a time budget, the pixels are what the model relies on.
+            let m = b["mark"] as? [Double] ?? []
+            let mark: CGPoint? = m.count == 2 ? CGPoint(x: m[0], y: m[1]) : nil
+            let wantShot = b["screenshot"] as? Bool == true
+            let budget = (b["ax_ms"] as? Double ?? 2500) / 1000
+            async let shot: [String: Any]? = wantShot
+                ? (try? await withTimeout(3) { try await Shot.display(mark: mark) }) : nil
+            var out = await onAX { self.ax.observe(budget: budget) }
             out["apps"] = NSWorkspace.shared.runningApplications
                 .filter { $0.activationPolicy == .regular }.compactMap(\.localizedName)
-            if b["screenshot"] as? Bool == true {
-                // ScreenCaptureKit can stall now and then; never let one capture hold up the task.
-                do { out["screenshot"] = try await withTimeout(3) { try await Shot.display() } }
-                catch { out["screenshot_error"] = "\(error)" }
+            if wantShot {
+                if let s = await shot { out["screenshot"] = s } else { out["screenshot_error"] = "capture failed or timed out" }
             }
             return out
+        case "/frame_sig":
+            do { return ["sig": try await withTimeout(2) { try await Shot.signature() }] } catch { return ["error": "\(error)"] }
+        case "/front":
+            let f = NSWorkspace.shared.frontmostApplication
+            return ["pid": Int(f?.processIdentifier ?? 0), "app": f?.localizedName ?? ""]
+        case "/apps":
+            return ["apps": Input.installedApps(), "own_pid": Int(getpid())]
         case "/screenshot":
             if let f = b["rect"] as? [Double], f.count == 4 {
                 let r = CGRect(x: f[0], y: f[1], width: f[2], height: f[3])
-                do { return try await withTimeout(3) { try await Shot.region(r) } } catch { return ["error": "\(error)"] }
+                let m = b["mark"] as? [Double] ?? []
+                let mark: CGPoint? = m.count == 2 ? CGPoint(x: m[0], y: m[1]) : nil
+                let w = b["max_width"] as? Int ?? 1280
+                do { return try await withTimeout(3) { try await Shot.region(r, maxWidth: w, mark: mark) } } catch { return ["error": "\(error)"] }
             }
             do { return try await Shot.display() } catch { return ["error": "\(error)"] }
         case "/act":
@@ -255,6 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return nil
         }
         var err: String? = nil
+        Input.abort = false
         let front = NSWorkspace.shared.frontmostApplication
         // Element numbers come from the last screen read; if another app has come
         // to the front since, number 53 is something else entirely (focusing it
@@ -263,16 +345,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            let f = front, ax.lastPid != 0, f.processIdentifier != ax.lastPid, f.processIdentifier != getpid() {
             return ["ok": false, "error": "stale: \(f.localizedName ?? "another app") is in front now, element numbers are from the previous screen; wait for the new screen"]
         }
-        // Typing or Enter into a terminal runs commands: only when the request is about one.
-        let terminals = ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty",
-                         "net.kovidgoyal.kitty", "org.alacritty", "co.zeit.hyper"]
-        if ["type", "key"].contains(op), b["terminal_ok"] as? Bool != true,
-           let bid = front?.bundleIdentifier, terminals.contains(bid) {
-            return ["ok": false, "error": "refused: \(front?.localizedName ?? "a terminal") is in front; not typing into a terminal the user did not ask for. open_app the right app first"]
+        // Keys and typing go to the app the task is working in, never to one that
+        // came forward by itself (a stray switch, a window that popped up).
+        if ["type", "key"].contains(op), let want = b["expect_pid"] as? Int, want != 0, let f = front,
+           Int(f.processIdentifier) != want, f.processIdentifier != getpid() {
+            let wanted = NSRunningApplication(processIdentifier: pid_t(want))?.localizedName ?? "the app you were working in"
+            return ["ok": false, "error": "refused: \(f.localizedName ?? "another app") is in front, not \(wanted); open_app the app you mean to type in first"]
         }
         switch op {
         case "open":
             err = await onAX { Input.open(b["app"] as? String ?? "") }
+            if err == nil { return ["ok": true, "pid": Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)] }
         case "url":
             // A web address in the default browser, like typing it in Spotlight.
             var u = (b["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)
@@ -296,6 +379,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     await MainActor.run { overlay.setVisible(true) }
                 }
             } else { err = "no target" }
+        case "test_user_move":
+            // Tests only: an untagged mouse move, as if the user nudged the mouse.
+            var p = CGEvent(source: nil)?.location ?? .zero
+            for _ in 0..<12 {
+                p.x += 10; p.y += 4
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?
+                    .post(tap: .cghidEventTap)
+                usleep(15_000)
+            }
+        case "drag":
+            // [[x, y], …] in screen points; the bar and marks step aside meanwhile.
+            let raw = b["path"] as? [[Double]] ?? []
+            let path = raw.filter { $0.count == 2 }.map { CGPoint(x: $0[0], y: $0[1]) }
+            guard path.count >= 2 else { return ["ok": false, "error": "drag needs at least 2 points"] }
+            let covered = await MainActor.run { () -> Bool in
+                marks.clear()
+                let c = path.contains { overlay.covers($0) }
+                if c { overlay.setVisible(false) }
+                return c
+            }
+            // Did the stroke leave a mark? Compare the stroke's area before and
+            // after (JPEG of identical pixels is identical): drawing on a page
+            // that is not a canvas, or with no tool, changes nothing.
+            let box = path.reduce(CGRect.null) { $0.union(CGRect(x: $1.x, y: $1.y, width: 1, height: 1)) }
+                .insetBy(dx: -6, dy: -6)
+            let check = b["check"] as? Bool == true
+            let before = check ? (try? await withTimeout(2) { try await Shot.region(box, maxWidth: 600) })?["image"] as? String : nil
+            Input.drag(path, stepUs: useconds_t(b["step_us"] as? Int ?? 3_000))
+            if covered { await MainActor.run { overlay.setVisible(true) } }
+            if let before {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                let after = (try? await withTimeout(2) { try await Shot.region(box, maxWidth: 600) })?["image"] as? String
+                if let after { return ["ok": true, "marked": after != before] }
+            }
         case "mark":
             var p = pt()
             var radius = CGFloat(b["r"] as? Double ?? Double(b["r"] as? Int ?? 0))
@@ -338,6 +455,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: menu
+
+    /// A menu-bar app has no visible menu bar, but text fields still need the
+    /// Edit menu's key equivalents (cmd+V in the task box, the bar's field).
+    func installEditMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        appItem.submenu = NSMenu(title: "Glide")
+        main.addItem(appItem)
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editItem = NSMenuItem()
+        editItem.submenu = edit
+        main.addItem(editItem)
+        NSApp.mainMenu = main
+    }
 
     @objc func askTask() {
         let prev = NSWorkspace.shared.frontmostApplication

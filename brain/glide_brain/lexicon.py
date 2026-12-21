@@ -20,18 +20,10 @@ FEISHU_TTL = 30 * 60
 SCREEN_KEEP = 300
 
 BUILTIN = [
-    # apps
-    "飞书", "Lark", "备忘录", "Safari", "Chrome", "微信", "企业微信", "钉钉", "访达", "Finder", "系统设置",
-    "日历", "提醒事项", "邮件", "信息", "音乐", "照片", "预览", "终端", "Terminal", "VS Code", "Cursor",
-    "Xcode", "Notion", "Slack", "Zoom", "腾讯会议", "QQ", "网易云音乐", "Keynote", "Pages", "Numbers",
-    "Word", "Excel", "PowerPoint", "Glide",
-    # what people ask for
+    # what people ask for (app names come from the apps installed on this Mac)
     "撤回", "润色", "扩写", "加长", "缩短", "精简", "截图", "截屏", "发给", "转发", "置顶", "群聊", "私聊",
     "新建", "备忘", "搜索", "打开", "关掉", "撤销", "重做", "复制", "粘贴", "回复", "@所有人", "表情",
-    "文档", "多维表格", "日程", "会议", "妙记", "云文档", "知识库",
-    # websites people name
-    "GitHub", "github.com", "bilibili", "B站", "百度", "百度百科", "知乎", "淘宝", "京东", "抖音", "小红书",
-    "微博", "YouTube", "Google", "谷歌", "OpenAI", "ChatGPT", "Claude", "点com", "点cn", "网址", "标签页",
+    "文档", "日程", "会议", "网址", "标签页", "画一个", "手写",
 ]
 
 _CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -118,6 +110,9 @@ class Lexicon:
             self.screen = dict(keep)
         self._save()
 
+    def set_apps(self, names: list[str]) -> None:
+        self.apps = [n for n in names if 1 < len(n) <= 20]
+
     def remember(self, text: str) -> None:
         self.heard = (self.heard + [text])[-5:]
 
@@ -125,7 +120,7 @@ class Lexicon:
         out: list[str] = []
         seen = set()
         recent = sorted(self.screen, key=self.screen.get, reverse=True)
-        for w in BUILTIN + self.feishu + recent:  # built-ins first: never cut by a long contact list
+        for w in BUILTIN + getattr(self, "apps", []) + self.feishu + recent:  # never cut by a long contact list
             if w not in seen:
                 seen.add(w)
                 out.append(w)

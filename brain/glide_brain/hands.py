@@ -17,8 +17,11 @@ class Hands:
         r = await self.http.post(path, json=body or {})
         return r.json()
 
-    async def observe(self, screenshot: bool = False) -> dict:
-        return await self.call("/observe", {"screenshot": screenshot})
+    async def observe(self, screenshot: bool = False, mark: list[float] | None = None, ax_ms: int = 2500) -> dict:
+        body: dict = {"screenshot": screenshot, "ax_ms": ax_ms}
+        if mark:
+            body["mark"] = mark
+        return await self.call("/observe", body)
 
     async def act(self, op: dict) -> dict:
         return await self.call("/act", op)

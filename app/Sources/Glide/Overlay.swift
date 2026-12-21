@@ -10,6 +10,26 @@ import QuartzCore
 private final class BarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    /// cmd+V/C/X/A/Z normally reach a text field through the Edit menu, which
+    /// a menu-bar app does not show; route them to the field directly.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard mods.contains(.command), let k = e.charactersIgnoringModifiers?.lowercased() else {
+            return super.performKeyEquivalent(with: e)
+        }
+        let action: Selector? = switch (k, mods.contains(.shift)) {
+        case ("v", _): #selector(NSText.paste(_:))
+        case ("c", _): #selector(NSText.copy(_:))
+        case ("x", _): #selector(NSText.cut(_:))
+        case ("a", _): #selector(NSText.selectAll(_:))
+        case ("z", false): Selector(("undo:"))
+        case ("z", true): Selector(("redo:"))
+        default: nil
+        }
+        if let action, NSApp.sendAction(action, to: nil, from: self) { return true }
+        return super.performKeyEquivalent(with: e)
+    }
 }
 
 private func rgb(_ hex: UInt32, _ a: CGFloat = 1) -> NSColor {
