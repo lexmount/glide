@@ -195,6 +195,7 @@ class RealtimeFront:
         self.escalated = False
         self.last_press = ""  # name of the button pressed by the last action
         self.toggle_warned = ""
+        self.t_task = 0.0  # when the current request was made
         self.task_open = False  # a request is being worked on (resumed after a reconnect)
         self.items: list[tuple[str, int]] = []  # (conversation item id, turn), oldest first
         self.in_tokens = 0  # input tokens of the last response
@@ -506,6 +507,8 @@ class RealtimeFront:
         busy = (self.exec_task and not self.exec_task.done()) or self.response_active
         if not busy or time.perf_counter() - self.t_active > 120:
             return
+        if time.perf_counter() - self.t_task < 1.5:  # still finishing the request (hand leaving the keyboard)
+            return
         self.log(f"realtime: user took over ({kind}), stopping")
         self.turn += 1
         self.interrupt()
@@ -655,6 +658,7 @@ class RealtimeFront:
         self.t_stop = t
         self.request = text
         self.task_open = True
+        self.t_task = time.perf_counter()
         await self.hands.status("thinking", text, [])
         await self._observe(fresh_s=2.0)
         self.outbox.put_nowait(_ev("conversation.item.create", item={
@@ -759,6 +763,7 @@ class RealtimeFront:
             self.t_commit = time.perf_counter()
             self.request = self.caption()
             self.task_open = True
+            self.t_task = time.perf_counter()
             self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
             self.rounds = 0
             self.steps = [x for x in self.steps if x.endswith("（边听边做）")] if self.early_opened else []
@@ -897,6 +902,13 @@ class RealtimeFront:
             # Only while Glide is in use: listening, or within a minute of the
             # last request. Otherwise no screenshots are taken at all.
             active = self.listening or time.perf_counter() - self.t_active < float(self.rt.get("stream_idle_s", 60))
+            # The gateway ends a session after 60 minutes, mid-task if it must:
+            # start a fresh one while nothing is going on.
+            if self.ws is not None and not busy and not self.task_open and not self.speaking \
+                    and time.perf_counter() - self.t_connected > float(self.rt.get("session_s", 3300)):
+                self.log("realtime: renewing the session before its 60-minute limit")
+                asyncio.create_task(self.ws.close())
+                continue
             if self.ws is None or busy or not active or time.perf_counter() - self.obs_at < every:
                 continue
             try:

@@ -17,6 +17,8 @@ enum Input {
     /// Set when the user touches the mouse or keyboard: a drag in progress lets
     /// go at once and typing stops. Cleared when the next action starts.
     nonisolated(unsafe) static var abort = false
+    /// When Glide last acted: pointer events right after are the window server's, not the user's.
+    nonisolated(unsafe) static var lastActAt = Date.distantPast
 
     static func click(_ p: CGPoint, right: Bool = false, count: Int = 1) {
         let (down, up, btn): (CGEventType, CGEventType, CGMouseButton) =
