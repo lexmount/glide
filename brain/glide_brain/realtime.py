@@ -196,6 +196,8 @@ class RealtimeFront:
         self.last_press = ""  # name of the button pressed by the last action
         self.toggle_warned = ""
         self.t_task = 0.0  # when the current request was made
+        self.user_quiet_at = 0.0  # carry on once the user has left mouse and keyboard alone until then
+        self.yielding = False
         self.task_open = False  # a request is being worked on (resumed after a reconnect)
         self.items: list[tuple[str, int]] = []  # (conversation item id, turn), oldest first
         self.in_tokens = 0  # input tokens of the last response
@@ -502,21 +504,50 @@ class RealtimeFront:
         self._ask()
 
     def user_input(self, kind: str) -> None:
-        """The user touched the mouse or keyboard: their input always wins.
-        Stop acting at once; they can say "继续" to carry on."""
-        busy = (self.exec_task and not self.exec_task.done()) or self.response_active
-        if not busy or time.perf_counter() - self.t_active > 120:
+        """The user touched the mouse or keyboard while Glide was acting. Like
+        Skydive: let go at once, drop what was queued, wait until the user is
+        done, then look at the screen again and carry on. Only a long stretch
+        of the user's own work pauses the task for good."""
+        if not self.task_open or not self.t_first_action:
+            return  # nothing to yield yet: the user still owns the screen while the model thinks
+        if time.perf_counter() - self.t_task < 1.5:
             return
-        if time.perf_counter() - self.t_task < 1.5:  # still finishing the request (hand leaving the keyboard)
+        now = time.perf_counter()
+        self.user_quiet_at = now + (3.0 if kind == "key" else 1.5)  # typing pauses between keys
+        if self.yielding:
             return
-        self.log(f"realtime: user took over ({kind}), stopping")
+        self.yielding = True
+        self.log(f"realtime: user input ({kind}), yielding")
         self.turn += 1
         self.interrupt()
-        self.task_open = False
-        self.outbox.put_nowait(_ev("conversation.item.create", item={
-            "type": "message", "role": "user", "content": [{"type": "input_text", "text":
-                "（用户自己动了鼠标或键盘，Glide 已停下。用户说“继续”时，看最新屏幕接着做没做完的部分。）"}]}))
-        asyncio.create_task(self.hands.status("stopped", "你在操作，我先停下了 · 说“继续”接着做", self.steps))
+        asyncio.create_task(self.hands.status("listening", "你在操作，我先让开 · 停手后接着做", self.steps))
+        asyncio.create_task(self._resume_after_user(self.turn, now))
+
+    async def _resume_after_user(self, turn: int, since: float) -> None:
+        try:
+            while time.perf_counter() < self.user_quiet_at:
+                if self.turn != turn:  # a new request or a stop: nothing to resume
+                    return
+                if time.perf_counter() - since > 20:
+                    self.task_open = False
+                    self.log("realtime: the user kept working, task paused")
+                    await self.hands.status("stopped", "你在操作，任务先暂停 · 说“继续”接着做", self.steps)
+                    self.outbox.put_nowait(_ev("conversation.item.create", item={
+                        "type": "message", "role": "user", "content": [{"type": "input_text", "text":
+                            "（用户自己操作了一会儿，Glide 暂停了。用户说“继续”时，看最新屏幕接着做没做完的部分。）"}]}))
+                    return
+                await asyncio.sleep(0.2)
+            if self.turn != turn or not self.task_open:
+                return
+            self.log("realtime: user is done, carrying on")
+            await self.hands.status("thinking", "接着做…", self.steps)
+            self.outbox.put_nowait(_ev("conversation.item.create", item={
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text":
+                    "（用户刚才动了鼠标或键盘，Glide 让开了一下，没执行完的动作已丢弃。看最新屏幕，接着把任务做完。）"}]}))
+            await self._observe(after_action=True)
+            await self._ask_when_free()
+        finally:
+            self.yielding = False
 
     async def drop(self) -> None:
         """Debug: close the connection as if the network dropped."""
