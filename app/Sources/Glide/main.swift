@@ -204,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             moved = 0
         }
         Input.abort = true  // a drag in progress lets go now, not after the brain hears about it
+        Input.release()
         guard Date().timeIntervalSince(lastUserInput) > 0.5 else { return }
         lastUserInput = Date()
         let kind = type == .keyDown ? "key" : type == .scrollWheel ? "scroll" : type == .mouseMoved ? "move" : "click"
@@ -343,6 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             toBrain(["type": "task", "text": b["text"] as? String ?? ""])
             return ["ok": true]
         case "/stop":  // like Esc twice
+            Input.release()
             toBrain(["type": "stop"])
             return ["ok": true]
         case "/reset":  // forget the conversation: a fresh session for the next task (benchmarks)
@@ -366,6 +368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Input.lastActAt = Date()
         Input.acting = true
         defer { Input.acting = false; Input.lastActAt = Date() }
+        if op != "drag" { Input.release() }  // anything else is done with a free hand
         let front = NSWorkspace.shared.frontmostApplication
         // Element numbers come from the last screen read; if another app has come
         // to the front since, number 53 is something else entirely (focusing it
@@ -431,11 +434,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             try? await Task.sleep(nanoseconds: 300_000_000)
             return ["ok": true]
+        case "release":
+            Input.release()
         case "drag":
             // [[x, y], …] in screen points; the bar and marks step aside meanwhile.
             let raw = b["path"] as? [[Double]] ?? []
             let path = raw.filter { $0.count == 2 }.map { CGPoint(x: $0[0], y: $0[1]) }
-            guard path.count >= 2 else { return ["ok": false, "error": "drag needs at least 2 points"] }
+            guard path.count >= (Input.held == nil ? 2 : 1) else { return ["ok": false, "error": "drag needs at least 2 points"] }
             let covered = await MainActor.run { () -> Bool in
                 marks.clear()
                 let c = path.contains { overlay.covers($0) }
@@ -449,8 +454,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .insetBy(dx: -6, dy: -6)
             let check = b["check"] as? Bool == true
             let before = check ? (try? await withTimeout(2) { try await Shot.region(box, maxWidth: 600) })?["image"] as? String : nil
-            Input.drag(path, stepUs: useconds_t(b["step_us"] as? Int ?? 3_000))
+            let hold = b["hold"] as? Bool == true
+            Input.drag(path, stepUs: useconds_t(b["step_us"] as? Int ?? 3_000), hold: hold)
             if covered { await MainActor.run { overlay.setVisible(true) } }
+            if hold, Input.held != nil {
+                let mine = Input.heldCount
+                // Never leave the button down if nobody comes back for it.
+                Task { try? await Task.sleep(nanoseconds: 20_000_000_000); if Input.heldCount == mine { Input.release() } }
+                return ["ok": true, "held": true]
+            }
             if let before {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 let after = (try? await withTimeout(2) { try await Shot.region(box, maxWidth: 600) })?["image"] as? String

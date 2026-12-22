@@ -70,19 +70,36 @@ enum Input {
         }
     }
 
+    /// Where the button is being held down between two actions, if it is: a drag
+    /// whose thing did not follow the pointer is looked at before letting go.
+    nonisolated(unsafe) static var held: CGPoint? { didSet { heldCount += 1 } }
+    nonisolated(unsafe) static var heldCount = 0  // tells one hold from the next
+
+    static func release() {
+        guard let p = held else { return }
+        held = nil
+        CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left)?.glidePost()
+        usleep(30_000)
+    }
+
     /// Press at the first point, move through the rest with the button held,
     /// release at the last: drawing a stroke, dragging a file or a slider.
+    /// With `hold` the button stays down at the end; a drag that starts while
+    /// it is down carries on from there.
     /// Long segments are split into small steps so apps see a smooth path.
-    static func drag(_ path: [CGPoint], stepPt: CGFloat = 4, stepUs: useconds_t = 3_000) {
+    static func drag(_ given: [CGPoint], stepPt: CGFloat = 4, stepUs: useconds_t = 3_000, hold: Bool = false) {
+        let path = (held.map { [$0] } ?? []) + given
         guard let first = path.first else { return }
-        glide(to: first)
+        if held == nil { glide(to: first) }
         var length: CGFloat = 0
         for (a, b) in zip(path, path.dropFirst()) { length += hypot(b.x - a.x, b.y - a.y) }
         onTravel?(path, max(0.08, Double(length / stepPt) * (Double(stepUs) / 1_000_000 + 0.0004)) + 0.06, true)
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
-        usleep(40_000)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
-        usleep(60_000)  // a drag source needs a moment before the motion counts
+        if held == nil {
+            CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
+            usleep(40_000)
+            CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
+            usleep(60_000)  // a drag source needs a moment before the motion counts
+        }
         var last = first
         for p in path.dropFirst() where !abort {
             let d = hypot(p.x - last.x, p.y - last.y)
@@ -96,8 +113,8 @@ enum Input {
             last = p
         }
         usleep(40_000)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: last, mouseButton: .left)?.glidePost()
-        usleep(30_000)
+        held = last
+        if !hold || abort { release() }
     }
 
     static func scroll(_ p: CGPoint, dy: Int) {

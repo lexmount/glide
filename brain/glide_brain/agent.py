@@ -107,6 +107,8 @@ def describe(a: dict, obs: dict) -> str:
         return f"指向 {names.get(a.get('id')) or a.get('name_hint') or ''}"
     if op == "drag":
         return "拖动"
+    if op == "release":
+        return "松手"
     if op == "capture_window":
         return f"截取 {a.get('app')} 窗口"
     return op or "?"

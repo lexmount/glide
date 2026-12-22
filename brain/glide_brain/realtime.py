@@ -42,7 +42,7 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的通用助手。任
 2. 没生效就换一种做法（别的元素、键盘、先点开再选），不要重复同一个动作；很多按钮是开关，再点一次会撤销刚才的效果。
 3. 要在某个列表或页面里找东西，先确认屏幕上就是那个列表或页面，不是就先切过去；找不到再搜索。在搜索框里输入要找的名字后不要按回车（回车可能触发别的功能），看搜索结果，点名字对得上的那一项。搜不到，或打开后发现不是要找的那个，就退回（esc）并如实告诉用户，绝不随便打开一个相近的。
 4. 打开某个人、群、文档之后，核对标题确实是要找的那个再继续。人名可能是同音字，以屏幕上读音相近的为准。
-5. 你的第一次回复之后如果还没做完，会有一个看图更准的模型接着做。第一次回复里把有把握的动作做了就好；没把握的、要数要比要看画面判断的，直接 precise。
+5. 你的第一次回复之后如果还没做完，会有一个看图更准的模型接着做。第一次回复里把有把握的动作做了就好；没把握的直接 precise。
 
 输入：
 6. 能用键盘完成的优先用键盘：快捷键、type_text（不接受粘贴的地方用 keystrokes=true 逐键输入）。用户说“新建”就一定新建，绝不改写已有内容；只有用户明确要改刚才那段才用 replace。写作类要求（润色、加长）由你写出完整文字再替换原文。
@@ -50,7 +50,7 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的通用助手。任
 8. 键盘输入只会进入最前面的 App：要在哪个 App 里输入，先确认它在最前面，不在就 open_app。
 
 画画和拖动：
-9. 画画、手写、拖动、拖选文字、多级菜单、要把鼠标停在某处才出现的东西、看图回答：用 precise。不要用文字或字符画代替画画。
+9. 画画、手写、拖动、拖选文字、看图回答：用 precise。不要用文字或字符画代替画画。
 
 网页：
 10. 新开标签页 cmd+t，地址栏 cmd+l，关掉当前标签页 cmd+w（只在用户要求时）。查资料不要猜具体页面的网址：用户点名了网站就去它的首页用站内搜索，否则在地址栏直接输入关键词搜索，读结果页，摘要里有答案就直接回答。
@@ -90,7 +90,7 @@ TOOLS = [
           "这次回车会发送或提交时 irreversible=true",
           {"text": _STR, "id": _INT, "enter": _BOOL, "replace": _BOOL, "keystrokes": _BOOL, "irreversible": _BOOL}, ["text"]),
     _tool("key", "快捷键，例如 cmd+n、cmd+f、return、esc、cmd+z。只作用于最前面的 App：要用的 App 不在最前面时，先 open_app 再按；"
-          "times 连按次数（如方向键调数值）；这次按键会发送、提交或删除时 irreversible=true",
+          "times 连按次数；这次按键会发送、提交或删除时 irreversible=true",
           {"combo": _STR, "times": _INT, "irreversible": _BOOL}, ["combo"]),
     _tool("scroll", "滚动，dy 是行数（-5 约半屏向下，正数向上；要直接到底可以给 -200）。页面里有自己滚动条的列表/区域：给里面任意一个元素的 id", {"dy": _INT, "id": _INT}, ["dy"]),
     _tool("open_app", "打开或切换到某个 App（用它在程序坞/启动台里显示的名字）", {"name": _STR}, ["name"]),
@@ -167,6 +167,8 @@ class RealtimeFront:
         self.work_pid = 0  # the app the task is working in: keys and typing go there only
         self.own_pid = 0
         self.last_point: list[float] | None = None  # where the last pointer action landed (screen points)
+        self.gain = [1.0, 1.0]  # how far dragged things go for each point the pointer goes
+        self.held: dict | None = None  # a drag not let go yet: the pointer, and where the thing was seen
         self.past: list[dict] = []  # recent tasks, for "改一下刚才那个"
         self.notes: list[str] = []  # this task's actions and what came of each
         self.ahead: asyncio.Task | None = None  # the strong model's first look, started early
@@ -305,10 +307,6 @@ class RealtimeFront:
 做事的原则：
 - 名称是‹…›的是没有文字的图标，‹›里是它在程序里的名字。“可视区域外”的元素可以直接按编号操作，会自动滚过去。
 - 每个动作的效果会告诉你。没有效果就换一种做法，不要重复；已经生效就往下走，不要为了确认而等待。很多按钮是开关，再点一次会撤销。
-- 多级菜单先 hover 到上一级让子菜单出来，看到了再点最后要的那一项。
-- 凭位置对准的动作（拖、画、在图上点某个位置）做完先看结果，不准就调整，准了再确认或提交。
-- 不要刷新或离开当前页面，除非要求里需要。
-- 有的输入框不接受直接输入或要从弹出的候选里选（日期、城市）：看清弹出的东西，从里面点。
 - 找人、找文件、找内容：在搜索框输入名字后先看结果，不要急着回车；点名字对得上的那一项，打开后核对标题。找不到就如实说，绝不用相近的代替。
 - 用户说“新建”就新建，绝不改写已有内容，除非要求就是改它。要输入的内容照原话，不加字不改字。
 - 会发送、提交到外面、删除、付款等无法撤回的动作加 "irreversible": true（会先停一下让用户取消）；做之前确认对象和内容都对。普通网页或软件里的确定、下一步不算。
@@ -382,6 +380,9 @@ class RealtimeFront:
             for n, act in enumerate(acts):
                 kind = act.get("type")
                 if kind in ("done", "fail"):
+                    if self.held:
+                        await self.hands.act({"op": "release"})
+                        self.held = None
                     return str(act.get("say") or ("完成了" if kind == "done" else "没做成")), n == 0
                 if patches.get(n) and self._moved(patches[n], await self._patch(self._point({"x": act["x"], "y": act["y"]})), 24) > 60:
                     self.notes.append(f"{kind}：没执行，前面的动作让这个位置变了")
@@ -398,8 +399,10 @@ class RealtimeFront:
                 if bad:
                     dead.append(sig)
                     break  # what follows assumed this worked
+                if self.held and not (n + 1 < len(acts) and acts[n + 1].get("type") == "release"):
+                    break  # look at where the thing is before going on
                 if kind in ("drag", "draw") and any(x.get("type") not in ("drag", "draw", "done") for x in acts[n + 1:]):
-                    self.notes.append("（对准类的动作做完先看一眼结果，对了再继续）")
+                    self.notes.append("（后面的动作还没执行，先看这一步的结果）")
                     break
         return "步数用完了，没有做完", False
 
@@ -440,7 +443,17 @@ class RealtimeFront:
             pts = [self._point({"x": q[0], "y": q[1]}) for q in act.get("path") or [] if len(q) >= 2]
             if len(pts) < 2:
                 return "拖动", "至少要两个点", True
-            op = {"op": "drag", "path": [[q["x"], q["y"]] for q in pts], "step_us": 5000}
+            op = {"op": "drag", "path": [[q["x"], q["y"]] for q in pts], "step_us": 5000, "hold": True}
+        elif kind == "carry":
+            if not self.held:
+                return "带着走", "现在没有按住东西，用 drag", True
+            now, to = act.get("now") or [], act.get("to") or []
+            if len(now) < 2 or len(to) < 2:
+                return "带着走", "要给 now 和 to", True
+            now, to = (self._point({"x": q[0], "y": q[1]}) for q in (now, to))
+            op = {"op": "drag", "path": [self._carry([now["x"], now["y"]], [to["x"], to["y"]])], "step_us": 5000, "hold": True}
+        elif kind == "release":
+            op = {"op": "release"}
         elif kind == "select":
             op = {"op": "select", "id": eid, **({"to_id": act["to_id"]} if act.get("to_id") is not None else {})}
         elif kind == "hover":
@@ -455,6 +468,63 @@ class RealtimeFront:
             return str(kind), "没有这种动作", True
         ok, note, dead = await self._perform(op, bool(act.get("irreversible")))
         return describe(op, self.obs), note, dead or not ok
+
+    def _carry(self, now: list[float], to: list[float]) -> list[float]:
+        """Where the pointer must go for the held thing, seen at `now`, to get
+        to `to`. It may move more or less than the pointer does (a zoomed page,
+        a snapping grid, a slider with its own scale): go by how far it went."""
+        h = self.held
+        p1, seen, gain = h["at"], h.get("seen"), [None, None]
+        if seen:  # the first stretch does not count: a thing may jump when picked up
+            for i in (0, 1):
+                dp, dq = p1[i] - seen[0][i], now[i] - seen[1][i]
+                if abs(dp) > 12 and 0.25 < dq / dp < 5:
+                    gain[i] = dq / dp
+        gain = [g or next((o for o in gain if o), None) or k for g, k in zip(gain, self.gain)]
+        h["seen"], self.gain = (list(p1), list(now)), gain
+        aim = [p1[i] + (to[i] - now[i]) / gain[i] for i in (0, 1)]
+        self.log(f"realtime: carry gain {gain[0]:.2f},{gain[1]:.2f}")
+        f = self._win_rect()
+        return [min(max(v, f[i] + 2), f[i] + f[i + 2] - 2) for i, v in enumerate(aim)] if f else aim
+
+    async def _followed(self, start: list[float], end: list[float], look: tuple[bytes, int, bytes | None] | None) -> bool:
+        """Is what was picked up at `start` under the pointer at `end`, give or
+        take a few points? If not, something is worth a look before letting go."""
+        if not look or max(abs(end[0] - start[0]), abs(end[1] - start[1])) < 24:
+            return True
+        await asyncio.sleep(0.05)
+        was, size, blank = look
+        n, slack = size // 2, 6  # cells of 2 points; how far off still counts
+        m = n + 2 * slack
+        there = await self._spot(end, size + 4 * slack)
+        if not there or not blank or not len(was) == len(blank) == n * n or len(there) != m * m:
+            self.log("realtime: drag check: cannot tell")
+            return True  # at the edge of the screen
+
+        def differs(a: bytes, dx: int, dy: int) -> float:
+            return sum(1 for r in range(n) for x, y in zip(a[r * n:(r + 1) * n], there[(r + dy) * m + dx:(r + dy) * m + dx + n])
+                       if abs(x - y) > 16) / (n * n)
+        off = min(differs(was, dx, dy) for dy in range(2 * slack + 1) for dx in range(2 * slack + 1))
+        came = differs(blank, slack, slack)
+        self.log(f"realtime: drag check: {off:.0%} unlike what was picked up, {came:.0%} unlike before")
+        # Rows and tiles look alike but for their labels: it must look like the
+        # thing and clearly unlike what was there. Wrong only costs one more look.
+        return off < 0.35 and came > off + 0.2
+
+    async def _spot(self, at: list[float], size: int) -> bytes | None:
+        # Whole points: a sliver less would come back a row short.
+        return await self._grid(size // 2, [round(at[0]) - size // 2, round(at[1]) - size // 2, size, size])
+
+    async def _look_of(self, at: list[float]) -> tuple[bytes, int] | None:
+        """What is at a point, taking in enough around it to be recognizable."""
+        got = None
+        for size in (24, 48, 80):
+            g = await self._spot(at, size)
+            if g:
+                got = (g, size)
+                if max(g) - min(g) > 40:
+                    break
+        return got
 
     async def _perform(self, op: dict, irreversible: bool = False) -> tuple[bool, str, bool]:
         """Run one action the common way: pause before what cannot be undone,
@@ -476,7 +546,21 @@ class RealtimeFront:
             self.log(f"realtime: first action {(self.t_first_action - self.t_stop) * 1000:.0f} ms after speech end")
         rect = self._win_rect()
         before = await self._grid(240, rect) if op["op"] not in ("open", "type", "mark", "capture_window") else None
+        grabbing = op["op"] == "drag" and op.get("hold") and not self.held
+        look = await self._look_of(op["path"][0]) if grabbing else None
+        if look:
+            look = (*look, await self._spot(op["path"][-1], look[1]))
         r = await self.hands.act({k: v for k, v in op.items() if k != "name_hint"})
+        if grabbing and r.get("held"):
+            start, end = op["path"][0], op["path"][-1]
+            if await self._followed(start, end, look):
+                await self.hands.act({"op": "release"})
+            else:
+                self.held = {"at": list(end)}
+        elif self.held and r.get("held"):
+            self.held["at"] = list(op["path"][-1])
+        else:
+            self.held = None  # let go, by us or because the user took the mouse
         self.t_last_act = time.perf_counter()
         self.last_point = self._landing(op)
         ok = bool(r.get("ok"))
@@ -495,6 +579,10 @@ class RealtimeFront:
         elif op["op"] not in ("type", "mark", "capture_window") and op.get("combo") not in ("esc", "escape"):
             await self._settle(0.8)
         note, dead = await self._effect(op, r, before, rect)
+        if self.held:
+            note, dead = ("还按着没松手：拖着的东西没有跟到指针（红十字）这里。看清它现在在哪，用 "
+                          '{"type": "carry", "now": [它现在的中心 x, y], "to": [要它到的中心 x, y]} 继续带着走，可以多次；'
+                          '已经到位就 {"type": "release"} 松手'), False
         self.notes.append(f"{label}：{note}")
         return True, note, dead
 
@@ -546,7 +634,7 @@ class RealtimeFront:
             flat = lambda t: re.sub(r"\s+", "", t)
             if flat(want)[:60] in flat(now) or flat(now)[:60] and flat(now)[:60] in flat(want):
                 return f"已输入，输入框现在是「{now[:60]}」", False
-            return (f"没有输入进去：输入框现在是「{now[:60]}」。它可能不接受直接输入（要先点开再选，或用 keystrokes=true）", True)
+            return (f"没有输入进去：输入框现在是「{now[:60]}」", True)
         if before is None:
             return "成功", False
         n = self._moved(before, await self._grid(240, rect))
@@ -821,8 +909,8 @@ class RealtimeFront:
         self.interrupt()
         self._trim()
         self.steps, self.t_first_action = [], 0.0
-        self.notes, self.did_risky, self.resumes = [], False, 0
-        self.work_pid, self.last_point = 0, None
+        self.notes, self.did_risky, self.resumes, self.gain = [], False, 0, [1.0, 1.0]
+        self.work_pid, self.last_point, self.held = 0, None, None
         await self._follow_front()  # the user asked while looking at this app
         self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
         self.t_stop = t
@@ -938,8 +1026,8 @@ class RealtimeFront:
             self.t_task = time.perf_counter()
             self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
             self.steps = [x for x in self.steps if x.endswith("（边听边做）")] if self.early_opened else []
-            self.notes, self.did_risky, self.resumes = [], False, 0
-            self.work_pid, self.last_point = int(self.obs.get("pid") or 0), None
+            self.notes, self.did_risky, self.resumes, self.gain = [], False, 0, [1.0, 1.0]
+            self.work_pid, self.last_point, self.held = int(self.obs.get("pid") or 0), None, None
             self.t_first_action = 0.0
             self.respond_task = asyncio.create_task(self._respond(self.obs_task))
         elif kind == "response.created":
