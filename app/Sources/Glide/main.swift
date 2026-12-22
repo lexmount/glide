@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         installEditMenu()
+        primeApps()
         Input.onTravel = { [weak self] path, dur, ink in
             Task { @MainActor in self?.trail.travel(path, duration: dur, ink: ink) }
         }
@@ -484,6 +485,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: menu
+
+    /// Every app's accessibility tree, requested ahead of time: now for the
+    /// running ones, and for each app the moment it launches.
+    func primeApps() {
+        let ax = self.ax
+        let pids = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.map(\.processIdentifier)
+        axQueue.async { pids.forEach { ax.primeAhead($0) } }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: nil
+        ) { [weak self] note in
+            guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.activationPolicy == .regular else { return }
+            let pid = app.processIdentifier
+            // Give the app a moment to create its windows, then ask.
+            self.axQueue.asyncAfter(deadline: .now() + 0.8) { ax.primeAhead(pid) }
+        }
+    }
 
     /// A menu-bar app has no visible menu bar, but text fields still need the
     /// Edit menu's key equivalents (cmd+V in the task box, the bar's field).
