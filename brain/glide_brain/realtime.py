@@ -168,7 +168,8 @@ class RealtimeFront:
         self.own_pid = 0
         self.last_point: list[float] | None = None  # where the last pointer action landed (screen points)
         self.gain = [1.0, 1.0]  # how far dragged things go for each point the pointer goes
-        self.ahead_sig: tuple = ()  # the screen that look was at
+        self.ahead_sig: tuple = ()  # the screen that look was at: its controls,
+        self.ahead_look: asyncio.Task | None = None  # and how it looked
         self.held: dict | None = None  # a drag not let go yet: the pointer, and where the thing was seen
         self.past: list[dict] = []  # recent tasks, for "改一下刚才那个"
         self.notes: list[str] = []  # this task's actions and what came of each
@@ -357,7 +358,8 @@ class RealtimeFront:
             self.ahead.cancel()
         self.ahead = None
         if self.rt.get("head_start", True) and len(self.request) >= 4:
-            self.ahead_sig = self._sig(self.obs)
+            self.ahead_sig = self._sig(self.obs)[:3]
+            self.ahead_look = asyncio.create_task(self._grid(240, self._win_rect()))
             self.ahead = asyncio.create_task(self._think(self.request, self.obs))
             self.ahead.add_done_callback(lambda t: t.cancelled() or t.exception())  # an unused failure is no news
 
@@ -365,8 +367,11 @@ class RealtimeFront:
         """The early plan, less what the first reply already did, if the screen
         is still the one it was made for."""
         try:
-            now = await self._observe_safely()
-            if self.did_risky or self._sig(now) != self.ahead_sig:
+            # Not the size of the screenshot: Glide's own cross on it changes that.
+            now, was = await self._observe_safely(), await self.ahead_look if self.ahead_look else None
+            here = await self._grid(240, self._win_rect())
+            moved = self._moved(was, here, 24)
+            if self.did_risky or self._sig(now)[:3] != self.ahead_sig or not was or not 0 <= moved <= len(was) * 0.01:
                 ahead.cancel()  # the screen has moved on
                 return None
             acts = list(await ahead)
