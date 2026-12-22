@@ -296,8 +296,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let mark: CGPoint? = m.count == 2 ? CGPoint(x: m[0], y: m[1]) : nil
             let wantShot = b["screenshot"] as? Bool == true
             let budget = (b["ax_ms"] as? Double ?? 2500) / 1000
+            let frontOnly = b["front_only"] as? Bool == true
+            let width = b["max_width"] as? Int ?? 1280
+            let quality = CGFloat(b["quality"] as? Double ?? 0.7)
             async let shot: [String: Any]? = wantShot
-                ? (try? await withTimeout(3) { try await Shot.display(mark: mark) }) : nil
+                ? (try? await withTimeout(3) {
+                    frontOnly ? try await Shot.front(maxWidth: width, quality: quality, mark: mark) : try await Shot.display(maxWidth: width, mark: mark)
+                }) : nil
             var out = await onAX { self.ax.observe(budget: budget) }
             out["apps"] = NSWorkspace.shared.runningApplications
                 .filter { $0.activationPolicy == .regular }.compactMap(\.localizedName)
@@ -305,8 +310,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let s = await shot { out["screenshot"] = s } else { out["screenshot_error"] = "capture failed or timed out" }
             }
             return out
-        case "/frame_sig":
-            do { return ["sig": try await withTimeout(2) { try await Shot.signature() }] } catch { return ["error": "\(error)"] }
+        case "/grid":
+            let f = b["rect"] as? [Double] ?? []
+            let rect: CGRect? = f.count == 4 ? CGRect(x: f[0], y: f[1], width: f[2], height: f[3]) : nil
+            let cols = b["cols"] as? Int ?? 96
+            do { return try await withTimeout(2) { try await Shot.grid(cols: cols, rect: rect) } } catch { return ["error": "\(error)"] }
         case "/front":
             let f = NSWorkspace.shared.frontmostApplication
             return ["pid": Int(f?.processIdentifier ?? 0), "app": f?.localizedName ?? ""]
@@ -365,6 +373,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if id != nil, ["press", "click", "double", "right", "type", "scroll"].contains(op),
            let f = front, ax.lastPid != 0, f.processIdentifier != ax.lastPid, f.processIdentifier != getpid() {
             return ["ok": false, "error": "stale: \(f.localizedName ?? "another app") is in front now, element numbers are from the previous screen; wait for the new screen"]
+        }
+        // The element must still be the one the model saw (it may have moved).
+        if let id, ["press", "double", "right", "click", "type", "scroll", "hover", "select"].contains(op),
+           let why = await onAX({ self.ax.recheck(id) }) {
+            return ["ok": false, "error": why]
         }
         // Keys and typing go to the app the task is working in, never to one that
         // came forward by itself (a stray switch, a window that popped up).
@@ -468,14 +481,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if b["replace"] as? Bool == true { _ = Input.key("cmd+a") }
             if b["keys"] as? Bool == true { Input.typeKeys(b["text"] as? String ?? "") } else { Input.paste(b["text"] as? String ?? "") }
             usleep(150_000)
-            if b["enter"] as? Bool == true { usleep(150_000); err = Input.key("return") }
+            // What the field holds now: some fields ignore typing (read-only date
+            // boxes) or change it, and the model should know rather than guess.
+            let now = await onAX { self.ax.text(id) }
+            if b["enter"] as? Bool == true { usleep(100_000); err = Input.key("return") }
+            if err == nil { return ["ok": true, "value": now.map { String($0.prefix(400)) } as Any? ?? NSNull()] }
         case "key":
-            err = Input.key(b["combo"] as? String ?? "")
+            for i in 0..<max(1, min(100, b["times"] as? Int ?? 1)) where err == nil && !Input.abort {
+                if i > 0 { usleep(25_000) }
+                err = Input.key(b["combo"] as? String ?? "")
+            }
         case "scroll":
             var p = pt()
             if p == nil, let id { p = await onAX { self.ax.center(id) } }
-            if p == nil { p = CGEvent(source: nil)?.location }
+            if p == nil { p = await onAX { self.ax.windowCenter() } ?? CGEvent(source: nil)?.location }
             Input.scroll(p ?? .zero, dy: b["dy"] as? Int ?? -5)
+        case "select":
+            // Select the text of an element by dragging over it, end to end.
+            let last = b["to_id"] as? Int ?? id
+            guard let id, let last, let f = await onAX({ self.ax.frame(id) }), let g = await onAX({ self.ax.frame(last) })
+            else { return ["ok": false, "error": "no element"] }
+            if last == id, await onAX({ self.ax.isInput(id) }) {  // all of a field, seen or not
+                Input.click(CGPoint(x: f.midX, y: f.midY))
+                usleep(80_000)
+                err = Input.key("cmd+a")
+                break
+            }
+            let line = min(f.height, 24) / 2
+            Input.drag([CGPoint(x: f.minX + 1, y: f.minY + line), CGPoint(x: (f.midX + g.midX) / 2, y: (f.midY + g.midY) / 2),
+                        CGPoint(x: g.maxX - 1, y: g.maxY - line)])
+        case "hover":
+            var p = pt()
+            if p == nil, let id { p = await onAX { self.ax.center(id) } }
+            guard let p else { return ["ok": false, "error": "no target"] }
+            Input.glide(to: p)
+            Input.nudge(p)
         case "capture_window":
             do { err = try await Shot.windowToClipboard(app: b["app"] as? String ?? "") } catch { err = "\(error)" }
         default:

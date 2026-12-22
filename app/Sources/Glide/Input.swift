@@ -44,6 +44,14 @@ enum Input {
         }
     }
 
+    /// Tiny moves on the spot, so what is under the pointer notices it (hover).
+    static func nudge(_ p: CGPoint) {
+        for d in [1.0, 0.0] as [CGFloat] {
+            CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: p.x + d, y: p.y), mouseButton: .left)?.glidePost()
+            usleep(30_000)
+        }
+    }
+
     static func click(_ p: CGPoint, right: Bool = false, count: Int = 1) {
         glide(to: p)
         onRipple?(p, right)
@@ -122,11 +130,14 @@ enum Input {
         for raw in combo.lowercased().split(separator: "+") {
             let p = raw.trimmingCharacters(in: .whitespaces)
             switch p {
-            case "cmd", "command", "meta": flags.insert(.maskCommand)
+            case "cmd", "command", "meta", "super", "win": flags.insert(.maskCommand)
             case "shift": flags.insert(.maskShift)
             case "ctrl", "control": flags.insert(.maskControl)
             case "alt", "option", "opt": flags.insert(.maskAlternate)
-            default: code = keyCodes[p]
+            default:
+                // An unknown word must not turn "foo+a" into typing "a".
+                guard code == nil, let k = keyCodes[p] else { return "unknown key \(p) in \(combo)" }
+                code = k
             }
         }
         guard let c = code else { return "unknown key in \(combo)" }

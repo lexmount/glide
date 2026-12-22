@@ -10,6 +10,8 @@ struct Elem {
     let frame: CGRect
     let canPress: Bool
     var web = false  // inside a web page (AXWebArea), not the app's own controls
+    var off = false  // scrolled out of sight; acting on it scrolls it into view first
+    var state = ""  // 已选中 / 未选中 / 已禁用, for controls that have one
 
     func json(_ id: Int) -> [String: Any] {
         var d: [String: Any] = [
@@ -19,6 +21,8 @@ struct Elem {
         if !name.isEmpty { d["name"] = name }
         if !value.isEmpty { d["value"] = value }
         if web { d["web"] = true }
+        if !state.isEmpty { d["state"] = state }
+        if off { d["off"] = true }
         return d
     }
 }
@@ -70,6 +74,9 @@ final class AXReader {
         return a
     }
 
+    /// Text a field holds: line breaks kept, the model may have to copy it exactly.
+    static func clipText(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
+
     static func clip(_ s: String, _ n: Int) -> String {
         let t = s.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
         return t.count > n ? String(t.prefix(n)) + "…" : t
@@ -116,20 +123,31 @@ final class AXReader {
         }
         var out: [Elem] = []
         var visited = 0
-        var t0 = Date()
+        let t0 = Date()
 
-        var webAreas = 0, webKept = 0
+        var hidden: [Elem] = []  // out of sight (below the fold, scrolled away)
         func walk(_ e: AXUIElement, depth: Int, parentName: String, inWeb: Bool = false) {
             if out.count >= maxElems || visited > 4000 || depth > 60 { return }
             if Date().timeIntervalSince(t0) > budget { return }
             visited += 1
             let role = str(e, kAXRoleAttribute)
             let web = inWeb || role == "AXWebArea"
-            if role == "AXWebArea" { webAreas += 1 }
             let subrole = str(e, kAXSubroleAttribute)
             var passName = parentName
             if let f = frame(e), f.width > 1, f.height > 1 {
                 let visible = winFrame.map { $0.intersects(f) } ?? true
+                if !visible, hidden.count < 120, Self.keepRoles.contains(role) || Self.inputRoles.contains(role) {
+                    var name = str(e, kAXTitleAttribute)
+                    if name.isEmpty { name = str(e, kAXDescriptionAttribute) }
+                    if name.isEmpty { name = role == "AXStaticText" ? str(e, kAXValueAttribute) : str(e, kAXPlaceholderValueAttribute) }
+                    let blank = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if !(blank && !Self.inputRoles.contains(role)), !(role == "AXStaticText" && name == parentName),
+                       !["AXRow", "AXCell"].contains(role) {
+                        hidden.append(Elem(ref: e, role: role, name: Self.clip(name, 60), value: "", frame: f,
+                                           canPress: actions(e).contains("AXPress"), web: web, off: true))
+                        passName = Self.clip(name, 160)
+                    }
+                }
                 if visible {
                     let input = Self.inputRoles.contains(role) || subrole == "AXSearchField"
                     let title = str(e, kAXTitleAttribute)
@@ -144,20 +162,28 @@ final class AXReader {
                     let press = acts.contains("AXPress") || acts.contains("AXConfirm") || acts.contains("AXPick")
                     var keep = Self.keepRoles.contains(role) || input
                     if !keep && press && !name.isEmpty { keep = true }  // clickable groups with a label
-                    if role == "AXStaticText" && (name.isEmpty || name == parentName) { keep = false }
+                    if role == "AXStaticText" && (name == parentName || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) { keep = false }
                     if role == "AXImage" && name.isEmpty { keep = false }
                     if (role == "AXRow" || role == "AXCell") && name.isEmpty && !press { keep = false }
                     if keep {
                         let shownRole = subrole == "AXSearchField" ? "AXSearchField" : role
-                        let v = input ? Self.clip(value, 120) : ""
+                        let valued = input || role == "AXSlider" || role == "AXPopUpButton" || role == "AXIncrementor"
+                        let v = valued ? Self.clipText(value.isEmpty ? number(e, kAXValueAttribute) : value, 800) : ""
                         out.append(Elem(ref: e, role: shownRole, name: Self.clip(name, role == "AXStaticText" ? 160 : 60),
-                                        value: v, frame: f, canPress: press, web: web))
-                        if web { webKept += 1 }
+                                        value: v, frame: f, canPress: press, web: web, state: state(e, role)))
                         if !name.isEmpty { passName = Self.clip(name, 160) }
                     }
                 }
             }
+            let before = out.count
             for c in children(e) { walk(c, depth: depth + 1, parentName: passName, inWeb: web) }
+            // Something small that can be pressed but has no name and nothing
+            // listed inside it: an icon. List it, with whatever the app calls it.
+            if out.count == before, out.count < maxElems, !Self.keepRoles.contains(role), let f = frame(e),
+               f.width >= 6, f.height >= 6, f.width <= 160, f.height <= 120, winFrame.map({ $0.intersects(f) }) ?? true,
+               actions(e).contains("AXPress") {
+                out.append(Elem(ref: e, role: "AXIcon", name: hint(e), value: "", frame: f, canPress: true, web: web))
+            }
         }
         walk(root, depth: 0, parentName: "")
         // Sheets, popovers and menus can live outside the focused window.
@@ -169,6 +195,13 @@ final class AXReader {
                 }
             }
         }
+        // Nearest to the visible part first: that is what comes next when scrolling.
+        if let w = winFrame {
+            hidden.sort { abs($0.frame.midY - w.midY) + abs($0.frame.midX - w.midX) < abs($1.frame.midY - w.midY) + abs($1.frame.midX - w.midX) }
+        }
+        let controls = hidden.filter { $0.role != "AXStaticText" && $0.role != "AXImage" && $0.role != "AXHeading" }
+        let texts = hidden.filter { $0.role == "AXStaticText" || $0.role == "AXHeading" }
+        out += (controls.prefix(50) + texts.prefix(25)).sorted { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
         last = out
         let ms = Int(Date().timeIntervalSince(t0) * 1000)
         return [
@@ -179,14 +212,133 @@ final class AXReader {
         ]
     }
 
+    /// What the app itself calls an unnamed control (DOM id/class, identifier).
+    func hint(_ e: AXUIElement) -> String {
+        var parts: [String] = []
+        let ident = str(e, "AXDOMIdentifier").isEmpty ? str(e, kAXIdentifierAttribute) : str(e, "AXDOMIdentifier")
+        if !ident.isEmpty { parts.append(ident) }
+        if let c = attr(e, "AXDOMClassList") as? [String] { parts += c.prefix(3) }
+        return parts.isEmpty ? "" : "‹" + Self.clip(parts.joined(separator: " "), 40) + "›"
+    }
+
+    func number(_ e: AXUIElement, _ a: String) -> String {
+        guard let n = attr(e, a) as? NSNumber else { return "" }
+        return n.stringValue
+    }
+
+    func state(_ e: AXUIElement, _ role: String) -> String {
+        var out: [String] = []
+        if role == "AXCheckBox" || role == "AXRadioButton" {
+            if let n = attr(e, kAXValueAttribute) as? NSNumber { out.append(n.intValue == 0 ? "未选中" : "已选中") }
+        } else if let sel = attr(e, kAXSelectedAttribute) as? Bool, sel { out.append("已选中") }
+        if role != "AXStaticText", role != "AXImage", let en = attr(e, kAXEnabledAttribute) as? Bool, !en { out.append("已禁用") }
+        return out.joined(separator: "、")
+    }
+
+    /// Is element `id` still what it was when the list was read? Follows it if
+    /// it moved. nil when fine, else why not. This, not "did anything on the
+    /// screen change", decides whether a planned action still makes sense.
+    func recheck(_ id: Int) -> String? {
+        guard var e = elem(id) else { return "no element \(id)" }
+        if e.off || !reachable(e, at: CGPoint(x: e.frame.midX, y: e.frame.midY)) {
+            // Out of sight: have the app scroll it into view.
+            if AXUIElementPerformAction(e.ref, "AXScrollToVisible" as CFString) == .success {
+                usleep(180_000)
+                if let f = frame(e.ref) {
+                    e = Elem(ref: e.ref, role: e.role, name: e.name, value: e.value, frame: f, canPress: e.canPress, web: e.web, off: false, state: e.state)
+                    last[id - 1] = e
+                }
+            }
+        }
+        guard let f = frame(e.ref), f.width > 1, f.height > 1 else {
+            // Apps that redraw a control on every change (calendars, lists)
+            // replace the object: the same kind with the same name in the same
+            // place is the same control to the user.
+            if let again = twin(e) { last[id - 1] = again; return nil }
+            return "stale: element \(id) is gone from the screen"
+        }
+        let input = Self.inputRoles.contains(e.role)
+        if !input, !e.name.isEmpty, !e.name.hasPrefix("‹") {
+            let now = [str(e.ref, kAXTitleAttribute), str(e.ref, kAXDescriptionAttribute), str(e.ref, kAXValueAttribute),
+                       str(e.ref, kAXHelpAttribute)].filter { !$0.isEmpty }
+            if !now.isEmpty, !now.contains(where: { Self.clip($0, 160).hasPrefix(e.name.replacingOccurrences(of: "…", with: "").prefix(40)) }) {
+                return "stale: element \(id) now shows something else"
+            }
+        }
+        if f != e.frame {
+            last[id - 1] = Elem(ref: e.ref, role: e.role, name: e.name, value: e.value, frame: f, canPress: e.canPress,
+                                web: e.web, off: e.off, state: e.state)
+        }
+        return nil
+    }
+
+    func isInput(_ id: Int) -> Bool { elem(id).map { Self.inputRoles.contains($0.role) } ?? false }
+
+    func twin(_ e: Elem) -> Elem? {
+        var hit: AXUIElement?
+        let c = CGPoint(x: e.frame.midX, y: e.frame.midY)
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(lastPid), Float(c.x), Float(c.y), &hit) == .success,
+              var h = hit else { return nil }
+        for _ in 0..<5 {
+            if let f = frame(h), abs(f.midX - c.x) < 30, abs(f.midY - c.y) < 30, str(h, kAXRoleAttribute) == e.role {
+                let names = [str(h, kAXTitleAttribute), str(h, kAXDescriptionAttribute), str(h, kAXValueAttribute), hint(h)]
+                if e.name.isEmpty || names.contains(where: { Self.clip($0, 160) == e.name || Self.clip($0, 60) == e.name }) {
+                    return Elem(ref: h, role: e.role, name: e.name, value: e.value, frame: f, canPress: e.canPress, web: e.web, state: e.state)
+                }
+            }
+            guard let up = attr(h, kAXParentAttribute) else { return nil }
+            h = up as! AXUIElement
+        }
+        return nil
+    }
+
+    /// The text now in element `id`, or in whatever has the keyboard.
+    func text(_ id: Int?) -> String? {
+        if let id, let e = elem(id) { return attr(e.ref, kAXValueAttribute).map { ($0 as? String) ?? "" } }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let f = attr(app, kAXFocusedUIElementAttribute) else { return nil }
+        let e = f as! AXUIElement
+        guard Self.inputRoles.contains(str(e, kAXRoleAttribute)) else { return nil }
+        return attr(e, kAXValueAttribute) as? String
+    }
+
+    /// Does a click at `p` reach element `e` (not something drawn over it)?
+    func reachable(_ e: Elem, at p: CGPoint) -> Bool {
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(lastPid), Float(p.x), Float(p.y), &hit) == .success,
+              var h = hit else { return false }
+        for _ in 0..<8 {
+            if CFEqual(h, e.ref) { return true }
+            guard let up = attr(h, kAXParentAttribute) else { break }
+            h = up as! AXUIElement
+        }
+        // The hit may be the container of a leaf the app does not hit-test.
+        if let hit, let f = frame(hit) { return e.frame.contains(CGPoint(x: f.midX, y: f.midY)) }
+        return false
+    }
+
     func elem(_ id: Int) -> Elem? { id >= 1 && id <= last.count ? last[id - 1] : nil }
 
-    /// AXPress when the element has it, else a real click on its center.
+    /// A real click when one reaches the element (menus, web pages and drag
+    /// sources react to the mouse, not to AXPress), AXPress when it is covered
+    /// or scrolled away.
     func press(_ id: Int) -> String? {
         guard let e = elem(id) else { return "no element \(id)" }
+        let c = CGPoint(x: e.frame.midX, y: e.frame.midY)
+        if reachable(e, at: c) { Input.click(c); return nil }
         if e.canPress, AXUIElementPerformAction(e.ref, kAXPressAction as CFString) == .success { return nil }
         Input.click(CGPoint(x: e.frame.midX, y: e.frame.midY))
         return nil
+    }
+
+    /// Middle of the front window: where to scroll when nothing is named.
+    func windowCenter() -> CGPoint? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        guard let w = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute), let f = frame(w as! AXUIElement) else { return nil }
+        return CGPoint(x: f.midX, y: f.midY)
     }
 
     func center(_ id: Int) -> CGPoint? { elem(id).map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) } }
