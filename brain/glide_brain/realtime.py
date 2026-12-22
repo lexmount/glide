@@ -880,6 +880,10 @@ class RealtimeFront:
 
         async def check() -> None:
             await asyncio.sleep(1.2)
+            for _ in range(60):  # the session is still listening to this sentence: it will take the turn
+                if self.ws is None or self.t_speech_start <= self.t_stop or self.t_commit > t:
+                    break
+                await asyncio.sleep(0.1)
             if self.ws is None or self.t_commit > t - 4 or self.t_connected > t - 3:
                 return  # taken as a turn, or still in the audio sent on connecting
             self.log(f"realtime: no turn for {text!r}, sending it as text")
@@ -1091,6 +1095,8 @@ class RealtimeFront:
                     for c in o.get("content") or []:
                         said.append(c.get("text") or c.get("transcript") or "")
             text = "".join(said).strip() or self.text.strip()
+            if self.exec_task and not self.exec_task.done():
+                self.exec_task.cancel()  # one pair of hands
             self.exec_task = asyncio.create_task(self._execute(calls, text))
         elif kind == "error":
             err = e.get("error") or {}
@@ -1453,6 +1459,8 @@ class RealtimeFront:
                 # decides better at the same speed, does the rest.
                 await self._take_over(goal)
                 return
+            if finished is None:
+                return  # the user has moved on to something else
             await self._finish(finished)
         except asyncio.CancelledError:
             for c in calls:
