@@ -7,6 +7,8 @@ extension CGEvent {
     /// Post as Glide: tagged, so a watcher can tell Glide's input from the user's.
     func glidePost() {
         setIntegerValueField(.eventSourceUserData, value: Input.tag)
+        // A pointer event takes on whatever modifiers the system thinks are down.
+        if ![.keyDown, .keyUp, .flagsChanged].contains(type) { flags.remove([.maskCommand, .maskShift, .maskControl, .maskAlternate]) }
         post(tap: .cghidEventTap)
     }
 }
@@ -162,14 +164,27 @@ enum Input {
         if flags.contains(.maskCommand) && (c == kVK_ANSI_Q) { return "refused: cmd+q" }
         // The app switcher lands wherever the user last was: use open_app.
         if flags.contains(.maskCommand) && c == kVK_Tab { return "refused: cmd+tab, use open_app to switch apps" }
-        let d = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(c), keyDown: true)
-        d?.flags = flags
-        d?.glidePost()
-        let u = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(c), keyDown: false)
-        u?.flags = flags
-        u?.glidePost()
+        chord(c, flags)
         usleep(30_000)
         return nil
+    }
+
+    /// One key with its modifiers, pressed and let go the way fingers do. A key
+    /// event that only carries modifier flags leaves the system believing they
+    /// are still held, and the next click becomes a cmd-click.
+    static func chord(_ code: Int, _ flags: CGEventFlags) {
+        let mods = [(kVK_Command, CGEventFlags.maskCommand), (kVK_Shift, .maskShift), (kVK_Control, .maskControl), (kVK_Option, .maskAlternate)]
+            .filter { flags.contains($0.1) }
+        func post(_ k: Int, _ down: Bool, _ f: CGEventFlags) {
+            let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(k), keyDown: down)
+            e?.flags = f
+            e?.glidePost()
+        }
+        var held = CGEventFlags()
+        for (k, f) in mods { held.insert(f); post(k, true, held) }
+        post(code, true, flags)
+        post(code, false, flags)
+        for (k, f) in mods.reversed() { held.remove(f); post(k, false, held) }
     }
 
     /// US-layout key for an ASCII character: (key code, needs shift).
@@ -206,11 +221,7 @@ enum Input {
     static func typeKeys(_ text: String) {
         for ch in text where !abort {
             guard let (code, shift) = charKeys[ch] else { paste(String(ch)); usleep(120_000); continue }
-            for down in [true, false] {
-                let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(code), keyDown: down)
-                e?.flags = shift ? .maskShift : []
-                e?.glidePost()
-            }
+            chord(code, shift ? .maskShift : [])
             usleep(25_000)
         }
     }
