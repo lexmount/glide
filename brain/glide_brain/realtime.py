@@ -179,6 +179,8 @@ class RealtimeFront:
         self.user_quiet_at = 0.0  # carry on once the user has left mouse and keyboard alone until then
         self.yielding = False
         self.task_open = False  # a request is being worked on (resumed after a reconnect)
+        self.before = ""  # what was in front when the request came
+        self.set_aside: dict | None = None  # the task speech cut into, until we know what was said
         self.items: list[tuple[str, int]] = []  # (conversation item id, turn), oldest first
         self.in_tokens = 0  # input tokens of the last response
         self.t_active = 0.0  # last request; the screen stream runs for a while after it
@@ -732,6 +734,23 @@ class RealtimeFront:
         asyncio.create_task(self.hands.status("listening", "你在操作，我先让开 · 停手后接着做", self.steps))
         asyncio.create_task(self._resume_after_user(self.turn, now))
 
+    TASK = ("request", "steps", "notes", "did_risky", "resumes", "gain", "before", "by_voice", "work_pid",
+            "t_first_action", "t_stop", "t_task")
+
+    async def _pick_up(self) -> bool:
+        """What was said was not for Glide, or only a nod ("嗯", "好的"): go on
+        with the task it cut into. False when there was none."""
+        kept, self.set_aside = self.set_aside, None
+        if not kept:
+            return False
+        for k, v in kept.items():
+            setattr(self, k, v)
+        self.task_open = True
+        self.log(f"realtime: carrying on with {self.request[:60]!r}")
+        self.notes.append("（用户说了句别的，停了一下；没执行完的动作已丢弃，看最新屏幕接着做）")
+        await self._take_over(self.request)
+        return True
+
     async def _resume_after_user(self, turn: int, since: float) -> None:
         try:
             while time.perf_counter() < self.user_quiet_at:
@@ -770,7 +789,7 @@ class RealtimeFront:
         self.log("realtime: reset requested, starting a fresh session")
         self.turn += 1
         self.interrupt()
-        self.task_open = False
+        self.task_open, self.set_aside = False, None
         self.steps, self.notes, self.request = [], [], ""
         self.items, self.obs_kept, self.obs_item = [], [], None
         self.yielding, self.t_first_action, self.past = False, 0.0, []
@@ -811,6 +830,7 @@ class RealtimeFront:
     async def _instant_url(self, url: str, t: float) -> None:
         self.turn += 1
         self.interrupt()
+        self.set_aside = None
         r = await self.hands.act({"op": "url", "url": url})
         ok = bool(r.get("ok"))
         self.t_last_act = time.perf_counter()
@@ -825,6 +845,7 @@ class RealtimeFront:
     async def _instant_open(self, app: str, t: float, already: bool = False) -> None:
         self.turn += 1
         self.interrupt()
+        self.set_aside = None
         ok = True
         if not already:
             r = await self.hands.act({"op": "open", "app": app})
@@ -911,6 +932,7 @@ class RealtimeFront:
             await asyncio.sleep(0.1)
         self.turn += 1
         self.interrupt()
+        self.set_aside = None
         self._trim()
         self.steps, self.t_first_action = [], 0.0
         self.notes, self.did_risky, self.resumes, self.gain = [], False, 0, [1.0, 1.0]
@@ -1013,6 +1035,8 @@ class RealtimeFront:
             self.log("realtime: speech started")
             self.t_speech_start = time.perf_counter()
             busy = (self.exec_task and not self.exec_task.done()) or self.response_active
+            if busy and self.task_open and self.request and not self.set_aside:
+                self.set_aside = {k: getattr(self, k) for k in self.TASK}
             self.turn += 1
             self.interrupt()
             self._trim()
@@ -1228,6 +1252,9 @@ class RealtimeFront:
         bare = re.sub(r"[\s。，,.!！?？、~～…]+", "", self.caption())
         if mine and bare and FILLER.match(bare):
             self.log(f"realtime: {self.caption()!r} is backchannel, ignored")
+            if self.set_aside:
+                self.exec_task = asyncio.create_task(self._pick_up())
+                return
             await self.hands.status("idle", "")
             return
         app = self.pure_open(self.caption()) if mine else None
@@ -1405,10 +1432,13 @@ class RealtimeFront:
                     self.log(f"realtime: said {text[:120]!r}")
                     await self.hands.status("done", text, self.steps)
                     asyncio.create_task(self.speak(text))
+                    self.set_aside = None
                 else:
                     self.log("realtime: not a command, ignored")
-                    await self.hands.status("idle", "常听中")
+                    if not await self._pick_up():
+                        await self.hands.status("idle", "常听中")
                 return
+            self.set_aside = None  # a new request, or a stop
             finished = None
             goal = self.request
             for c in calls:
