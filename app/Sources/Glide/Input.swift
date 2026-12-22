@@ -19,6 +19,8 @@ enum Input {
     nonisolated(unsafe) static var abort = false
     /// When Glide last acted: pointer events right after are the window server's, not the user's.
     nonisolated(unsafe) static var lastActAt = Date.distantPast
+    /// True while an action runs: its own keys and pointer events are never the user's.
+    nonisolated(unsafe) static var acting = false
 
     /// Hooks for the on-screen trail (set by the app; called off the main thread).
     nonisolated(unsafe) static var onTravel: (([CGPoint], Double, Bool) -> Void)?

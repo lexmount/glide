@@ -538,6 +538,7 @@ class RealtimeFront:
         try:
             while time.perf_counter() < self.user_quiet_at:
                 if self.turn != turn:  # a new request or a stop: nothing to resume
+                    self.log("realtime: not resuming, a new turn started meanwhile")
                     return
                 if time.perf_counter() - since > 20:
                     self.task_open = False
@@ -549,6 +550,7 @@ class RealtimeFront:
                     return
                 await asyncio.sleep(0.2)
             if self.turn != turn or not self.task_open:
+                self.log(f"realtime: not resuming (turn changed: {self.turn != turn}, task open: {self.task_open})")
                 return
             self.log("realtime: user is done, carrying on")
             await self.hands.status("thinking", "接着做…", self.steps)
@@ -557,6 +559,11 @@ class RealtimeFront:
                     "（用户刚才动了鼠标或键盘，Glide 让开了一下，没执行完的动作已丢弃。看最新屏幕，接着把任务做完。）"}]}))
             await self._observe(after_action=True)
             await self._ask_when_free()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never leave a task hanging silently
+            self.log(f"realtime: resume failed: {type(exc).__name__}: {exc}")
+            await self.hands.status("error", "恢复失败，请再说一次", self.steps)
         finally:
             self.yielding = False
 
@@ -568,6 +575,7 @@ class RealtimeFront:
         self.task_open = False
         self.steps, self.request, self.rounds = [], "", 0
         self.items, self.obs_kept, self.obs_item = [], [], None
+        self.yielding, self.t_first_action = False, 0.0
         if self.ws is not None:
             await self.ws.close()
 

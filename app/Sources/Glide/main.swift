@@ -192,7 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if type == .keyDown && e.getIntegerValueField(.keyboardEventKeycode) == 53 { return }  // Esc has its own meaning
         // The window server sends pointer events of its own when windows change
         // under the pointer (an app Glide just opened): not the user.
-        if Date().timeIntervalSince(Input.lastActAt) < 0.6 { lastMouse = e.location; return }
+        if Input.acting || Date().timeIntervalSince(Input.lastActAt) < 0.6 { lastMouse = e.location; return }
         if type == .mouseMoved {
             let dx = e.getDoubleValueField(.mouseEventDeltaX), dy = e.getDoubleValueField(.mouseEventDeltaY)
             lastMouse = e.location
@@ -355,7 +355,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var err: String? = nil
         Input.abort = false
         Input.lastActAt = Date()
-        defer { Input.lastActAt = Date() }
+        Input.acting = true
+        defer { Input.acting = false; Input.lastActAt = Date() }
         let front = NSWorkspace.shared.frontmostApplication
         // Element numbers come from the last screen read; if another app has come
         // to the front since, number 53 is something else entirely (focusing it
