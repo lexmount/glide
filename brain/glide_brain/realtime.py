@@ -168,8 +168,7 @@ class RealtimeFront:
         self.own_pid = 0
         self.last_point: list[float] | None = None  # where the last pointer action landed (screen points)
         self.gain = [1.0, 1.0]  # how far dragged things go for each point the pointer goes
-        self.ahead_sig: tuple = ()  # the screen that look was at: its controls,
-        self.ahead_look: asyncio.Task | None = None  # and how it looked
+        self.ahead_obs: dict = {}  # the screen that look was at
         self.held: dict | None = None  # a drag not let go yet: the pointer, and where the thing was seen
         self.past: list[dict] = []  # recent tasks, for "改一下刚才那个"
         self.notes: list[str] = []  # this task's actions and what came of each
@@ -358,22 +357,19 @@ class RealtimeFront:
             self.ahead.cancel()
         self.ahead = None
         if self.rt.get("head_start", True) and len(self.request) >= 4:
-            self.ahead_sig = self._sig(self.obs)[:3]
-            self.ahead_look = asyncio.create_task(self._grid(240, self._win_rect()))
+            self.ahead_obs = self.obs
             self.ahead = asyncio.create_task(self._think(self.request, self.obs))
             self.ahead.add_done_callback(lambda t: t.cancelled() or t.exception())  # an unused failure is no news
 
     async def _still_good(self, ahead: asyncio.Task) -> list[dict] | None:
-        """The early plan, less what the first reply already did, if the screen
-        is still the one it was made for."""
+        """The rest of the early plan, when the first reply did just what the
+        plan begins with. What that changed on screen, the plan expected; every
+        control it still wants must be the one it saw."""
+        then = self.ahead_obs
+        if self.did_risky or any("失败" in x for x in self.steps):
+            ahead.cancel()
+            return None
         try:
-            # Not the size of the screenshot: Glide's own cross on it changes that.
-            now, was = await self._observe_safely(), await self.ahead_look if self.ahead_look else None
-            here = await self._grid(240, self._win_rect())
-            moved = self._moved(was, here, 24)
-            if self.did_risky or self._sig(now)[:3] != self.ahead_sig or not was or not 0 <= moved <= len(was) * 0.01:
-                ahead.cancel()  # the screen has moved on
-                return None
             acts = list(await ahead)
         except RuntimeError as exc:
             self.log(f"realtime: head start failed: {exc}")
@@ -381,13 +377,30 @@ class RealtimeFront:
         for step in self.steps:
             x = acts[0] if acts else {}
             op = {**x, "op": {"click": "press"}.get(str(x.get("type")), x.get("type"))}
-            if not x or describe(op, self.obs) != step:
+            if not x or describe(op, then) != step:
                 return None  # it had something else in mind
             acts.pop(0)
-        if not acts or acts[0].get("type") in ("done", "fail"):
-            return None  # that is for a new look to say
-        self.log(f"realtime: the early plan still holds, {len(acts)} action(s) left")
-        return acts
+        now = await self._observe_safely()
+        old, new = ({e.get("id"): e for e in o.get("elements") or []} for o in (then, now))
+
+        def same(i) -> bool:
+            a, b = old.get(i), new.get(i)
+            return bool(a and b) and all(a.get(k) == b.get(k) for k in ("role", "name")) \
+                and abs(a.get("x", 0) - b.get("x", 0)) + abs(a.get("y", 0) - b.get("y", 0)) < 12
+
+        keep: list[dict] = []
+        if (then.get("app"), then.get("window")) == (now.get("app"), now.get("window")):
+            for x in acts:
+                ids = [x[k] for k in ("id", "to_id") if x.get(k) is not None]
+                if x.get("type") not in ("click", "type", "select", "hover", "scroll", "wait", "key") or not all(map(same, ids)) \
+                        or not ids and x.get("type") not in ("wait", "key"):
+                    break  # a place on the picture, or the end of the task: look first
+                keep.append(x)
+        if not any(x.get("type") != "wait" for x in keep):
+            return None
+        self.obs = now
+        self.log(f"realtime: the early plan still holds, {len(keep)} action(s) left")
+        return keep
 
     async def _drive(self, goal: str, turn0: int, max_steps: int = 30) -> tuple[str, bool]:
         """The strong vision model does the rest of a task: look, act (several
