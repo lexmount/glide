@@ -335,7 +335,7 @@ class RealtimeFront:
             obs["screenshot"] = shot
         past = "".join(f"- {p['request']} → {'；'.join(p['steps'][-6:])} → {p['result']}\n" for p in self.past[-3:])
         text = ((f"之前做过的事（供理解“刚才那个”之类的说法）：\n{past}" if past else "")
-                + f"用户的要求：{self.request}\n" + (f"（用户是说的，听到的意思是：{goal}）\n" if goal != self.request else "")
+                + f"用户的要求{self._heard_as()}：{self.request}\n" + (f"（听到的意思是：{goal}）\n" if goal != self.request else "")
                 + "已经做了：\n" + ("\n".join(self.notes[-24:]) or "还没有")
                 + (f"\n当前屏幕（截图 {shot['width']}x{shot['height']} 像素）：\n" if shot else "\n当前屏幕（没有截图）：\n")
                 + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 5000))))
@@ -344,6 +344,11 @@ class RealtimeFront:
         acts = [x for x in r.get("actions") or [] if isinstance(x, dict)][:14]
         self.log(f"realtime: drive ({self.precise.last_ms:.0f} ms) {json.dumps(acts, ensure_ascii=False)[:300]}")
         return acts
+
+    def _heard_as(self) -> str:
+        """What a spoken request must be labelled with: it is a transcript, and
+        whoever reads it without the sound cannot tell which words are off."""
+        return "（语音识别的文字，名字和词可能写错；屏幕上有念出来和它一样的，指的就是那个，写法以屏幕为准；念法不同的是别的人或东西，不能代替）" if self.by_voice else ""
 
     def _head_start(self) -> None:
         """Let the strong model look at the screen while the realtime model
@@ -1084,7 +1089,7 @@ class RealtimeFront:
             self.log("realtime: speech stopped")
         elif kind == "input_audio_buffer.committed":
             self.t_commit = time.perf_counter()
-            self.request = self.caption()
+            self.request, self.by_voice = self.caption(), True
             self.task_open = True
             self.t_task = time.perf_counter()
             self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
@@ -1311,7 +1316,7 @@ class RealtimeFront:
             self.outbox.put_nowait(_ev("conversation.item.create", item={
                 "type": "message", "role": "user", "content": [{"type": "input_text", "text":
                     f"（这句话的语音识别字幕：「{self.caption().strip()}」。字幕对人名、App 名、专有名词和要输入的原话更准，"
-                    "和你听到的不一致时以字幕为准；字幕明显不通顺时以你听到的为准。要输入的内容照字幕原话写，不要自己加字改字。）"}]}))
+                    "和你听到的不一致时以字幕为准；字幕明显不通顺时以你听到的为准；屏幕上有念法一样的写法时以屏幕为准。要输入的内容照字幕原话写，不要自己加字改字。）"}]}))
         asyncio.create_task(self.hands.status("thinking", self.caption() or "…", []))
         await self._ask_when_free()
 
@@ -1624,7 +1629,7 @@ class RealtimeFront:
             shot = obs.get("screenshot")
             if not shot or turn != self.turn:
                 return
-            prompt = (f"用户的要求：{request}\n动作前最前面的 App：{getattr(self, 'before', '-')}\n"
+            prompt = (f"用户的要求{self._heard_as()}：{request}\n动作前最前面的 App：{getattr(self, 'before', '-')}\n"
                       f"助手做了：{'；'.join(steps)}\n助手告诉用户：{claim}\n"
                       f"现在最前面的 App：{obs.get('app')}，窗口：{obs.get('window') or '-'}（截图是整个屏幕，后面可能露出别的 App；屏幕上常驻的悬浮工具条、输入条与任务无关，忽略）。\n"
                       "判断助手的结论是否被截图明确推翻：只看用户要求的核心结果（做成了/没做成、答案数值），忽略空格、标点、措辞；"
