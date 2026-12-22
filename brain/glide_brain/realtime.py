@@ -1344,6 +1344,8 @@ class RealtimeFront:
             while waited < limit and self.ask_n == n and self.turn == turn and self.done_n < n:
                 await asyncio.sleep(0.25)
                 waited += 0.25
+                if self.done_n >= n or self.turn != turn:
+                    return  # it came while we slept
                 if waited >= 5 and not self.by_voice and self.ahead and self.ahead.done() and not self.ahead.cancelled() \
                         and not self.ahead.exception() and self.ahead.result():
                     # The realtime model is late and the strong one already knows
