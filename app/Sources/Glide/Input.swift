@@ -253,9 +253,31 @@ enum Input {
         })
     }
 
+    /// Whose window a click at `p` would land on, when it is one of the system's
+    /// own permission prompts. Allowing or refusing is the user's to decide.
+    static func permissionPrompt(at p: CGPoint?) -> Bool {
+        let system = ["com.apple.UserNotificationCenter", "com.apple.SecurityAgent", "com.apple.accessibility.universalAccessAuthWarn",
+                      "com.apple.LocalAuthentication.UIAgent", "com.apple.coreservices.uiagent"]
+        func isSystem(_ pid: pid_t) -> Bool {
+            guard let b = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return false }
+            return system.contains { b.caseInsensitiveCompare($0) == .orderedSame }
+        }
+        guard let p else { return NSWorkspace.shared.frontmostApplication.map { isSystem($0.processIdentifier) } ?? false }
+        for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [] {
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(), (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let r = (w[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }), r.contains(p) else { continue }
+            if isSystem(pid) { return true }
+            if (w[kCGWindowLayer as String] as? Int ?? 0) < 20 { return false }  // skip the Dock's and Notification Center's full-screen layers
+        }
+        return false
+    }
+
     /// Activates a running app by name, else launches it by name.
     static func open(_ name: String) -> String? {
         let n = name.lowercased()
+        // Already there: opening it again could bring up another copy of it, or
+        // another of its windows, over the one being worked in.
+        if let f = NSWorkspace.shared.frontmostApplication, (f.localizedName ?? "").lowercased() == n, hasWindow(f.processIdentifier) { return nil }
         let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
         if let a = running.first(where: { ($0.localizedName ?? "").lowercased() == n })
             ?? running.first(where: { ($0.localizedName ?? "").lowercased().contains(n) }) {

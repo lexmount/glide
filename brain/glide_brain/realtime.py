@@ -365,6 +365,11 @@ class RealtimeFront:
             if look == 0 and ahead and not self.steps:
                 try:  # it has been looking at this very screen since the request was made
                     acts = await ahead
+                    if self.by_voice and acts and acts[0].get("type") == "fail":
+                        # It only had the caption to go by, which may be misheard;
+                        # `goal` is what the realtime model understood.
+                        self.log("realtime: the head start gave up on the caption, looking again")
+                        acts = None
                 except RuntimeError as exc:
                     self.log(f"realtime: head start failed: {exc}")
             elif look == 0 and ahead:
@@ -633,6 +638,9 @@ class RealtimeFront:
                 return "已输入（读不到这里的内容，看画面确认）", False
             if not want or op.get("enter"):
                 return "已输入", False
+            if now and not re.sub(r"[•●∙*]", "", now) and re.sub(r"[•●∙*]", "", want):
+                # A password box shows dots: only their number can be checked.
+                return f"已输入，这里只显示圆点，现在有 {len(now)} 个字符（输入了 {len(want)} 个）", False
             flat = lambda t: re.sub(r"\s+", "", t)
             if flat(want)[:60] in flat(now) or flat(now)[:60] and flat(now)[:60] in flat(want):
                 return f"已输入，输入框现在是「{now[:60]}」", False

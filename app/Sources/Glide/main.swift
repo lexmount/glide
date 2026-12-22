@@ -382,6 +382,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            let why = await onAX({ self.ax.recheck(id) }) {
             return ["ok": false, "error": why]
         }
+        // Permission prompts are answered by the user, never by Glide.
+        if ["press", "click", "double", "right", "drag", "type", "key"].contains(op) {
+            var at = pt()
+            if at == nil, let id { at = await onAX { self.ax.center(id) } }
+            if at == nil, let q = (b["path"] as? [[Double]])?.first, q.count == 2 { at = CGPoint(x: q[0], y: q[1]) }
+            if Input.permissionPrompt(at: at) {
+                return ["ok": false, "error": "refused: this is a macOS permission prompt, only the user may answer it; tell them, or work around it if it is not in the way"]
+            }
+        }
         // Keys and typing go to the app the task is working in, never to one that
         // came forward by itself (a stray switch, a window that popped up).
         if ["type", "key"].contains(op), let want = b["expect_pid"] as? Int, want != 0, let f = front,
