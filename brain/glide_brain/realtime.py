@@ -168,6 +168,7 @@ class RealtimeFront:
         self.own_pid = 0
         self.last_point: list[float] | None = None  # where the last pointer action landed (screen points)
         self.gain = [1.0, 1.0]  # how far dragged things go for each point the pointer goes
+        self.ahead_sig: tuple = ()  # the screen that look was at
         self.held: dict | None = None  # a drag not let go yet: the pointer, and where the thing was seen
         self.past: list[dict] = []  # recent tasks, for "改一下刚才那个"
         self.notes: list[str] = []  # this task's actions and what came of each
@@ -351,8 +352,32 @@ class RealtimeFront:
             self.ahead.cancel()
         self.ahead = None
         if self.rt.get("head_start", True) and len(self.request) >= 4:
+            self.ahead_sig = self._sig(self.obs)
             self.ahead = asyncio.create_task(self._think(self.request, self.obs))
             self.ahead.add_done_callback(lambda t: t.cancelled() or t.exception())  # an unused failure is no news
+
+    async def _still_good(self, ahead: asyncio.Task) -> list[dict] | None:
+        """The early plan, less what the first reply already did, if the screen
+        is still the one it was made for."""
+        try:
+            now = await self._observe_safely()
+            if self.did_risky or self._sig(now) != self.ahead_sig:
+                ahead.cancel()  # the screen has moved on
+                return None
+            acts = list(await ahead)
+        except RuntimeError as exc:
+            self.log(f"realtime: head start failed: {exc}")
+            return None
+        for step in self.steps:
+            x = acts[0] if acts else {}
+            op = {**x, "op": {"click": "press"}.get(str(x.get("type")), x.get("type"))}
+            if not x or describe(op, self.obs) != step:
+                return None  # it had something else in mind
+            acts.pop(0)
+        if not acts or acts[0].get("type") in ("done", "fail"):
+            return None  # that is for a new look to say
+        self.log(f"realtime: the early plan still holds, {len(acts)} action(s) left")
+        return acts
 
     async def _drive(self, goal: str, turn0: int, max_steps: int = 30) -> tuple[str, bool]:
         """The strong vision model does the rest of a task: look, act (several
@@ -373,7 +398,7 @@ class RealtimeFront:
                 except RuntimeError as exc:
                     self.log(f"realtime: head start failed: {exc}")
             elif look == 0 and ahead:
-                ahead.cancel()  # the screen has moved on
+                acts = await self._still_good(ahead)
             if acts is None:
                 acts = await self._think(goal)
             if not acts:
@@ -384,6 +409,7 @@ class RealtimeFront:
                 for n, x in enumerate(acts[1:], 1):
                     if x.get("id") is None and x.get("x") is not None and x.get("type") in ("click", "type", "hover"):
                         patches[n] = await self._patch(self._point({"x": x["x"], "y": x["y"]}))
+            meant = [json.dumps(x, sort_keys=True, ensure_ascii=False) for x in acts]
             for n, act in enumerate(acts):
                 kind = act.get("type")
                 if kind in ("done", "fail"):
@@ -394,8 +420,9 @@ class RealtimeFront:
                 if patches.get(n) and self._moved(patches[n], await self._patch(self._point({"x": act["x"], "y": act["y"]})), 24) > 60:
                     self.notes.append(f"{kind}：没执行，前面的动作让这个位置变了")
                     break
-                sig = json.dumps(act, sort_keys=True, ensure_ascii=False)
-                if dead.count(sig) >= 2:
+                sig = meant[n]
+                again = meant.count(sig) > 1  # planned several times over: pressing it repeatedly is the point
+                if dead.count(sig) >= 2 and not again:
                     self.notes.append(f"{sig[:80]}：没执行，做过两次都没有效果，换一种做法")
                     break
                 label, note, bad = await self._drive_act(act)
@@ -403,7 +430,7 @@ class RealtimeFront:
                     if self.notes[-1:] != [f"{label}：{note}"]:
                         self.notes.append(f"{label}：{note}")
                 self.log(f"realtime: drive {label} -> {note[:80]}")
-                if bad:
+                if bad and not (again and note.startswith("已执行")):
                     dead.append(sig)
                     break  # what follows assumed this worked
                 if self.held and not (n + 1 < len(acts) and acts[n + 1].get("type") == "release"):
@@ -1187,7 +1214,7 @@ class RealtimeFront:
     @staticmethod
     def _sig(obs: dict) -> tuple:
         shot = obs.get("screenshot") or {}
-        names = tuple((e.get("name") or "", e.get("value") or "") for e in (obs.get("elements") or [])[:120])
+        names = tuple((e.get("name") or "", e.get("value") or "", str(e.get("state") or "")) for e in (obs.get("elements") or [])[:120])
         return (obs.get("app"), obs.get("window"), names, len(shot.get("image") or "") // 3000)
 
     async def _stream(self) -> None:
@@ -1255,6 +1282,10 @@ class RealtimeFront:
     async def _respond(self, obs_task: asyncio.Task | None) -> None:
         if obs_task:
             await obs_task
+        # That was the screen when they began to speak; it may have changed since.
+        obs = await self._observe_safely()
+        if obs.get("elements") is not None and self._sig(obs) != self.obs_sig:
+            self._put_obs(obs)
         # Only a caption of this utterance counts, never the previous one.
         mine = self.caption_at > self.t_speech_start
         bare = re.sub(r"[\s。，,.!！?？、~～…]+", "", self.caption())
@@ -1484,7 +1515,8 @@ class RealtimeFront:
                          f"[{describe(op, self.obs)}] -> {note[:80]}")
                 self._output(c["call_id"], note)
                 answered.add(c["call_id"])
-                if not ok or dead:
+                same = [x for x in calls if x.get("name") == name and x.get("arguments") == c.get("arguments")]
+                if not ok or dead and len(same) == 1:  # the same call several times over is meant to repeat
                     break  # what follows assumed this worked
             for c in calls:
                 if c["call_id"] not in answered:
