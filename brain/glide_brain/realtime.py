@@ -51,7 +51,7 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的通用助手。任
 画画和拖动：
 9. 画画、手写、签名：在画布上真的画（用 draw，或交给 precise），不要用文字或字符画代替。
 10. 拖文件、拖滑块、移动东西：用 drag。
-11. 需要看着画面精确定位的连续操作（画画、手写、按图形对齐），以及你连续两次没做成的步骤：调用 precise，把这一段交给更强的看图模型。
+11. 需要看着画面精确定位的连续操作（画画、手写、按图形对齐），以及同一步你连续两次没做成：调用 precise 交给更强的看图模型。普通的界面操作（点按钮、菜单、输入、快捷键、整理列表）自己做，它更慢。
 
 网页：
 12. 新开标签页 cmd+t，地址栏 cmd+l，关掉当前标签页 cmd+w（只在用户要求时）。查资料不要猜具体页面的网址：用户点名了网站就去它的首页用站内搜索，否则在地址栏直接输入关键词搜索，读结果页，摘要里有答案就直接回答。
@@ -118,8 +118,9 @@ TOOLS = [
     _tool("drag", "按住鼠标从一处拖到另一处（拖文件、拖滑块、拖动窗口里的东西）。起点/终点用元素编号 from_id/to_id，"
           "或截图像素坐标 from_x,from_y / to_x,to_y",
           {"from_id": _INT, "to_id": _INT, "from_x": _INT, "from_y": _INT, "to_x": _INT, "to_y": _INT}, []),
-    _tool("precise", "交给更强的看图模型去做一段精细操作：画画、手写、按图形位置对齐、拖到准确位置、在没有元素清单的复杂界面里连续操作，"
-          "或者你连续没做成的时候。它会自己一步步看屏幕、操作，做完把结果告诉你。goal 写清楚这一段要达成什么（包括画什么、什么样子）",
+    _tool("precise", "交给更强（也更慢）的看图模型去做一段需要看着画面精确定位的操作：画画、手写、按图形位置对齐、拖到准确位置，"
+          "或者同一步你已经连续两次没做成。普通的点按钮、打开菜单、输入、快捷键你自己做，不要交给它。"
+          "它会自己一步步看屏幕、操作，做完把结果告诉你。goal 写清楚这一段要达成什么",
           {"goal": _STR}, ["goal"]),
     _tool("look", "最新屏幕只有元素清单、你需要看截图才能判断时调用，下一张屏幕会附截图", {}, []),
     _tool("look_closely", "截图细节看不清时，让更强的看图模型看当前屏幕并回答问题", {"question": _STR}, ["question"]),
@@ -317,6 +318,7 @@ class RealtimeFront:
     async def _slow(self, goal: str, turn0: int, max_steps: int = 16) -> str:
         """The strong vision model drives for a while: one action per look."""
         history: list[str] = []
+        seen: list[str] = []  # actions so far, to catch going back and forth
         model = self.precise.spec["model"]
         await self.hands.status("thinking", f"交给 {model} 仔细做…", self.steps)
         for _ in range(max_steps):
@@ -347,8 +349,9 @@ class RealtimeFront:
                     {"type": "text", "text": text},
                     {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}}]}], max_tokens=1500), 40)
             except Exception as exc:  # noqa: BLE001
-                self.log(f"realtime: slow step failed: {exc}")
-                return f"强模型出错：{str(exc)[:80]}"
+                why = "40 秒没有响应" if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) else str(exc)[:80]
+                self.log(f"realtime: slow step failed: {why}")
+                return f"强模型出错：{why}"
             if self.turn != turn0:
                 return "被用户打断了"
             act = r.get("action") or {}
@@ -356,6 +359,14 @@ class RealtimeFront:
             self.log(f"realtime: slow ({self.precise.last_ms:.0f} ms) {str(r.get('thought'))[:80]!r} -> {json.dumps(act, ensure_ascii=False)[:160]}")
             if kind in ("done", "fail"):
                 return ("做完了：" if kind == "done" else "没做成：") + str(act.get("say") or "")
+            sig = json.dumps(act, sort_keys=True, ensure_ascii=False)
+            if seen[-4:].count(sig) >= 2:
+                self.log("realtime: slow step repeats itself, refused")
+                history.append(f"没执行：这个动作（{kind} {act.get('combo') or ''}）最近已经做过两次，"
+                               "说明在来回切换或没生效；先根据截图确认现在的状态，换一种做法，做不到就 fail")
+                seen.append(sig)
+                continue
+            seen.append(sig)
             result = await self._slow_act(act)
             history.append(result)
             await self.hands.status("acting", result, self.steps)
@@ -406,7 +417,7 @@ class RealtimeFront:
         self.steps.append(label + ("" if r.get("ok") else f"（失败：{r.get('error')}）"))
         if r.get("ok") and op["op"] in ("click", "double", "right"):
             await self._follow_front()
-        await asyncio.sleep(0.25)
+        await self._settle(1.5)  # a window going full screen takes most of a second to finish
         return label + ("" if r.get("ok") else f"失败：{r.get('error')}")
 
     async def _frame_sig(self) -> int | None:
@@ -548,6 +559,17 @@ class RealtimeFront:
             await self._ask_when_free()
         finally:
             self.yielding = False
+
+    async def reset(self) -> None:
+        """Start over: stop whatever runs, forget the conversation, new session."""
+        self.log("realtime: reset requested, starting a fresh session")
+        self.turn += 1
+        self.interrupt()
+        self.task_open = False
+        self.steps, self.request, self.rounds = [], "", 0
+        self.items, self.obs_kept, self.obs_item = [], [], None
+        if self.ws is not None:
+            await self.ws.close()
 
     async def drop(self) -> None:
         """Debug: close the connection as if the network dropped."""
@@ -1283,6 +1305,7 @@ class RealtimeFront:
                     answered.add(c["call_id"])
                     continue
                 if name == "precise":
+                    self.log(f"realtime: precise {str(a.get('goal'))[:100]!r}")
                     result = await self._slow(str(a.get("goal") or self.request), turn0)
                     self._output(c["call_id"], result)
                     answered.add(c["call_id"])
