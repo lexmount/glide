@@ -169,6 +169,7 @@ class RealtimeFront:
         self.last_point: list[float] | None = None  # where the last pointer action landed (screen points)
         self.gain = [1.0, 1.0]  # how far dragged things go for each point the pointer goes
         self.ahead_obs: dict = {}  # the screen that look was at
+        self.no_use = ""  # the last action, if nothing came of it
         self.held: dict | None = None  # a drag not let go yet: the pointer, and where the thing was seen
         self.past: list[dict] = []  # recent tasks, for "改一下刚才那个"
         self.notes: list[str] = []  # this task's actions and what came of each
@@ -380,6 +381,10 @@ class RealtimeFront:
             if not x or describe(op, then) != step:
                 return None  # it had something else in mind
             acts.pop(0)
+        if self.no_use:  # only pressing the same thing again was still to be expected
+            x = next((x for x in acts if x.get("type") != "wait"), {})
+            if x.get("type") != "click" or describe({**x, "op": "press"}, then) != self.no_use:
+                return None
         now = await self._observe_safely()
         old, new = ({e.get("id"): e for e in o.get("elements") or []} for o in (then, now))
 
@@ -456,8 +461,8 @@ class RealtimeFront:
                 if bad and not (again and note.startswith("已执行")):
                     dead.append(sig)
                     break  # what follows assumed this worked
-                if self.held and not (n + 1 < len(acts) and acts[n + 1].get("type") == "release"):
-                    break  # look at where the thing is before going on
+                if self.held:
+                    break  # look at where the thing is before letting go
                 if kind in ("drag", "draw") and any(x.get("type") not in ("drag", "draw", "done") for x in acts[n + 1:]):
                     self.notes.append("（后面的动作还没执行，先看这一步的结果）")
                     break
@@ -641,6 +646,7 @@ class RealtimeFront:
                           '{"type": "carry", "now": [它现在的中心 x, y], "to": [要它到的中心 x, y]} 继续带着走，可以多次；'
                           '已经到位就 {"type": "release"} 松手'), False
         self.notes.append(f"{label}：{note}")
+        self.no_use = label if dead else ""
         return True, note, dead
 
     async def _grid(self, cols: int = 96, rect: list[float] | None = None) -> bytes | None:
