@@ -59,8 +59,13 @@ def fmt_obs(obs: dict, shot: dict | None = None, limit_chars: int = 9000) -> str
     lines.append("正在运行：" + "、".join(obs.get("apps", [])[:30]))
     lines.append("元素清单（编号 角色 名称 [当前值] @中心坐标）：")
     used = 0
+    # In a browser or web-based app, say which controls are the app's own
+    # (back, address bar, tabs) and which are on the page.
+    web_page = any(e.get("web") for e in obs.get("elements", []))
+    if web_page:
+        lines[-1] += "  标“App界面”的是浏览器/App 自己的按钮（后退、地址栏、标签页等），其余在网页内容里"
     for e in obs.get("elements", []):
-        s = f"[{e['id']}] {e['role']} {json.dumps(e.get('name', ''), ensure_ascii=False)}"
+        s = f"[{e['id']}] {'App界面 ' if web_page and not e.get('web') else ''}{e['role']} {json.dumps(e.get('name', ''), ensure_ascii=False)}"
         if e.get("value"):
             s += f" 值={json.dumps(e['value'], ensure_ascii=False)}"
         s += f" @{round((e['x'] - ox) / k)},{round((e['y'] - oy) / k)}"

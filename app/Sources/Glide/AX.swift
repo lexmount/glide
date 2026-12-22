@@ -9,6 +9,7 @@ struct Elem {
     let value: String
     let frame: CGRect
     let canPress: Bool
+    var web = false  // inside a web page (AXWebArea), not the app's own controls
 
     func json(_ id: Int) -> [String: Any] {
         var d: [String: Any] = [
@@ -17,6 +18,7 @@ struct Elem {
         ]
         if !name.isEmpty { d["name"] = name }
         if !value.isEmpty { d["value"] = value }
+        if web { d["web"] = true }
         return d
     }
 }
@@ -27,6 +29,7 @@ final class AXReader {
     /// The app the element list was read from: numbers mean nothing in another app.
     private(set) var lastPid: pid_t = 0
     private var primed = Set<pid_t>()
+    private var primedAt: [pid_t: Date] = [:]
 
     static let inputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
     static let keepRoles: Set<String> = [
@@ -74,9 +77,23 @@ final class AXReader {
 
     /// Chromium and Electron apps (Feishu, Chrome, VS Code…) build their
     /// accessibility tree only when asked.
+    /// Ask an app to expose its full accessibility tree as soon as it runs:
+    /// Chromium and Electron build theirs (web pages included) over a few
+    /// seconds, so asking only when Glide first looks finds an empty page.
+    func primeAhead(_ pid: pid_t) {
+        guard !primed.contains(pid) else { return }
+        primed.insert(pid)
+        primedAt[pid] = Date()
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    }
+
     func prime(_ app: AXUIElement, pid: pid_t) {
         guard !primed.contains(pid) else { return }
         primed.insert(pid)
+        primedAt[pid] = Date()
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         usleep(250_000)
@@ -99,13 +116,16 @@ final class AXReader {
         }
         var out: [Elem] = []
         var visited = 0
-        let t0 = Date()
+        var t0 = Date()
 
-        func walk(_ e: AXUIElement, depth: Int, parentName: String) {
+        var webAreas = 0, webKept = 0
+        func walk(_ e: AXUIElement, depth: Int, parentName: String, inWeb: Bool = false) {
             if out.count >= maxElems || visited > 4000 || depth > 60 { return }
             if Date().timeIntervalSince(t0) > budget { return }
             visited += 1
             let role = str(e, kAXRoleAttribute)
+            let web = inWeb || role == "AXWebArea"
+            if role == "AXWebArea" { webAreas += 1 }
             let subrole = str(e, kAXSubroleAttribute)
             var passName = parentName
             if let f = frame(e), f.width > 1, f.height > 1 {
@@ -131,12 +151,13 @@ final class AXReader {
                         let shownRole = subrole == "AXSearchField" ? "AXSearchField" : role
                         let v = input ? Self.clip(value, 120) : ""
                         out.append(Elem(ref: e, role: shownRole, name: Self.clip(name, role == "AXStaticText" ? 160 : 60),
-                                        value: v, frame: f, canPress: press))
+                                        value: v, frame: f, canPress: press, web: web))
+                        if web { webKept += 1 }
                         if !name.isEmpty { passName = Self.clip(name, 160) }
                     }
                 }
             }
-            for c in children(e) { walk(c, depth: depth + 1, parentName: passName) }
+            for c in children(e) { walk(c, depth: depth + 1, parentName: passName, inWeb: web) }
         }
         walk(root, depth: 0, parentName: "")
         // Sheets, popovers and menus can live outside the focused window.
