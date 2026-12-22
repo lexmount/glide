@@ -221,6 +221,8 @@ async def serve() -> None:
                 start_task(msg.get("text", ""))
         elif kind == "user_input" and front:
             front.user_input(msg.get("kind", ""))
+        elif kind == "reset" and front:
+            asyncio.create_task(front.reset())
         elif kind == "debug_drop" and front:
             asyncio.create_task(front.drop())
         elif kind == "stop":

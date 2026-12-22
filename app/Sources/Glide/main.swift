@@ -333,6 +333,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "/task":
             toBrain(["type": "task", "text": b["text"] as? String ?? ""])
             return ["ok": true]
+        case "/stop":  // like Esc twice
+            toBrain(["type": "stop"])
+            return ["ok": true]
+        case "/reset":  // forget the conversation: a fresh session for the next task (benchmarks)
+            toBrain(["type": "reset"])
+            return ["ok": true]
         default:
             return ["error": "no route \(path)"]
         }
