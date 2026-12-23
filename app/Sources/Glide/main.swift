@@ -205,6 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Input.abort = true  // a drag in progress lets go now, not after the brain hears about it
         Input.release()
+        _ = Input.hold([])
         guard Date().timeIntervalSince(lastUserInput) > 0.5 else { return }
         lastUserInput = Date()
         let kind = type == .keyDown ? "key" : type == .scrollWheel ? "scroll" : type == .mouseMoved ? "move" : "click"
@@ -345,6 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return ["ok": true]
         case "/stop":  // like Esc twice
             Input.release()
+            _ = Input.hold([])
             toBrain(["type": "stop"])
             return ["ok": true]
         case "/reset":  // forget the conversation: a fresh session for the next task (benchmarks)
@@ -393,7 +395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Keys and typing go to the app the task is working in, never to one that
         // came forward by itself (a stray switch, a window that popped up).
-        if ["type", "key"].contains(op), let want = b["expect_pid"] as? Int, want != 0, let f = front,
+        if ["type", "key"].contains(op) || op == "hold" && !((b["keys"] as? [String])?.isEmpty ?? true), let want = b["expect_pid"] as? Int, want != 0, let f = front,
            Int(f.processIdentifier) != want, f.processIdentifier != getpid() {
             let wanted = NSRunningApplication(processIdentifier: pid_t(want))?.localizedName ?? "the app you were working in"
             return ["ok": false, "error": "refused: \(f.localizedName ?? "another app") is in front, not \(wanted); open_app the app you mean to type in first"]
@@ -423,7 +425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // The Glide bar must not swallow a click meant for the app beneath it.
                 let covered = await MainActor.run { overlay.covers(p) }
                 if covered { await MainActor.run { overlay.setVisible(false) } }
-                Input.click(p, right: op == "right", count: op == "double" ? 2 : 1)
+                Input.click(p, right: op == "right", count: op == "double" ? 2 : 1, quick: b["quick"] as? Bool == true)
                 if covered {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                     await MainActor.run { overlay.setVisible(true) }
@@ -445,6 +447,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return ["ok": true]
         case "release":
             Input.release()
+        case "hold":
+            err = Input.hold(b["keys"] as? [String] ?? [])
         case "drag":
             // [[x, y], …] in screen points; the bar and marks step aside meanwhile.
             let raw = b["path"] as? [[Double]] ?? []
@@ -544,6 +548,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var p = pt()
             if p == nil, let id { p = await onAX { self.ax.center(id) } }
             guard let p else { return ["ok": false, "error": "no target"] }
+            if b["quick"] as? Bool == true {
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.glidePost()
+                break
+            }
             Input.glide(to: p)
             Input.nudge(p)
         case "capture_window":

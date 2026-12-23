@@ -54,13 +54,14 @@ enum Input {
         }
     }
 
-    static func click(_ p: CGPoint, right: Bool = false, count: Int = 1) {
-        glide(to: p)
+    /// `quick` jumps there: for targets that are gone in a second.
+    static func click(_ p: CGPoint, right: Bool = false, count: Int = 1, quick: Bool = false) {
+        if !quick { glide(to: p) }
         onRipple?(p, right)
         let (down, up, btn): (CGEventType, CGEventType, CGMouseButton) =
             right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn)?.glidePost()
-        usleep(30_000)
+        usleep(quick ? 8_000 : 30_000)
         for i in 1...max(1, count) {
             let d = CGEvent(mouseEventSource: src, mouseType: down, mouseCursorPosition: p, mouseButton: btn)
             d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
@@ -68,7 +69,7 @@ enum Input {
             let u = CGEvent(mouseEventSource: src, mouseType: up, mouseCursorPosition: p, mouseButton: btn)
             u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
             u?.glidePost()
-            usleep(40_000)
+            usleep(quick ? 8_000 : 40_000)
         }
     }
 
@@ -166,6 +167,38 @@ enum Input {
         if flags.contains(.maskCommand) && c == kVK_Tab { return "refused: cmd+tab, use open_app to switch apps" }
         chord(c, flags)
         usleep(30_000)
+        return nil
+    }
+
+    /// Keys kept down between actions (steering in a game). Each call says which
+    /// keys are to be down now; they come up by themselves when nobody has
+    /// asked again for two seconds, so none is ever left stuck.
+    nonisolated(unsafe) private static var keysDown: [Int] = []
+    nonisolated(unsafe) private static var keysTurn = 0
+    private static let keysLock = NSLock()
+
+    static func hold(_ names: [String]) -> String? {
+        var want: [Int] = []
+        for n in names.prefix(3) {
+            guard let k = keyCodes[n.lowercased()] else { return "unknown key \(n)" }
+            guard ![kVK_Return, kVK_Delete, kVK_Escape, kVK_Tab].contains(k) else { return "refused: \(n) is not a key to hold" }
+            want.append(k)
+        }
+        keysLock.lock(); defer { keysLock.unlock() }
+        func post(_ k: Int, _ down: Bool) { CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(k), keyDown: down)?.glidePost() }
+        for k in keysDown where !want.contains(k) { post(k, false) }
+        for k in want where !keysDown.contains(k) { post(k, true) }
+        keysDown = want
+        keysTurn += 1
+        let turn = keysTurn
+        if !want.isEmpty {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                keysLock.lock()
+                let stale = keysTurn == turn
+                keysLock.unlock()
+                if stale { _ = hold([]) }
+            }
+        }
         return nil
     }
 
