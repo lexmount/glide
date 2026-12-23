@@ -496,7 +496,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // text when asked to replace it, then paste.
             if let id {
                 guard let p = await onAX({ self.ax.center(id) }) else { return ["error": "no element \(id)"] }
-                Input.click(p)
+                if await onAX({ self.ax.frame(id).map { self.ax.uncovered($0) == nil } ?? false }) {
+                    guard await onAX({ self.ax.focus(id) }) else {
+                        return ["ok": false, "error": "another app's floating window covers this field; move or close it, or use a shortcut"]
+                    }
+                } else {
+                    let covered = await MainActor.run { overlay.covers(p) }  // nor may Glide's own bar take the click
+                    if covered { await MainActor.run { overlay.setVisible(false) } }
+                    Input.click(p)
+                    if covered { await MainActor.run { overlay.setVisible(true) } }
+                }
                 usleep(120_000)
             }
             if b["replace"] as? Bool == true { _ = Input.key("cmd+a") }

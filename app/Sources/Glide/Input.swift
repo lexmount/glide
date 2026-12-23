@@ -216,9 +216,22 @@ enum Input {
         return m
     }()
 
+    private static func onMain<T>(_ f: () -> T) -> T { Thread.isMainThread ? f() : DispatchQueue.main.sync(execute: f) }
+
     /// Types ASCII text as real key presses, for apps that ignore paste
     /// (Calculator, games, terminals in some modes). Other characters are pasted.
     static func typeKeys(_ text: String) {
+        // With a Chinese or Japanese input method on, letters would go into its
+        // candidate window: type on the plain keyboard, then put theirs back.
+        let theirs = onMain { () -> TISInputSource? in
+            let now = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
+            let kind = now.flatMap { TISGetInputSourceProperty($0, kTISPropertyInputSourceType) }.map { Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String }
+            guard kind != (kTISTypeKeyboardLayout as String), let plain = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
+            TISSelectInputSource(plain)
+            return now
+        }
+        if theirs != nil { usleep(150_000) }
+        defer { if let theirs { usleep(150_000); onMain { _ = TISSelectInputSource(theirs) } } }
         for ch in text where !abort {
             guard let (code, shift) = charKeys[ch] else { paste(String(ch)); usleep(120_000); continue }
             chord(code, shift ? .maskShift : [])

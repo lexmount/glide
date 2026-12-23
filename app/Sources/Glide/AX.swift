@@ -326,8 +326,7 @@ final class AXReader {
     /// or scrolled away.
     func press(_ id: Int) -> String? {
         guard let e = elem(id) else { return "no element \(id)" }
-        let c = CGPoint(x: e.frame.midX, y: e.frame.midY)
-        if reachable(e, at: c) { Input.click(c); return nil }
+        if let c = uncovered(e.frame), reachable(e, at: c) { Input.click(c); return nil }
         if e.canPress, AXUIElementPerformAction(e.ref, kAXPressAction as CFString) == .success { return nil }
         Input.click(CGPoint(x: e.frame.midX, y: e.frame.midY))
         return nil
@@ -341,6 +340,37 @@ final class AXReader {
         return CGPoint(x: f.midX, y: f.midY)
     }
 
-    func center(_ id: Int) -> CGPoint? { elem(id).map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) } }
+    func center(_ id: Int) -> CGPoint? { elem(id).map { uncovered($0.frame) ?? CGPoint(x: $0.frame.midX, y: $0.frame.midY) } }
+
+    /// A spot on `f`, the middle if possible, that no other app's window lies
+    /// over: assistants, recorders and call bars float above everything, and a
+    /// click on what is beneath them goes to them. nil when all of it is covered.
+    func uncovered(_ f: CGRect) -> CGPoint? {
+        let screens = NSScreen.screens.map(\.frame.size)
+        var above: [CGRect] = []
+        for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [] {
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, let layer = w[kCGWindowLayer as String] as? Int,
+                  let r = (w[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }) else { continue }
+            if pid == lastPid && layer == 0 { break }  // the app's own window: the rest is behind it
+            // Screen-sized layers (the Dock's, drawing overlays) let clicks through.
+            if pid == lastPid || pid == getpid() || (w[kCGWindowAlpha as String] as? Double ?? 1) < 0.05
+                || screens.contains(where: { r.width >= $0.width * 0.95 && r.height >= $0.height * 0.9 }) { continue }
+            above.append(r)
+        }
+        for y in [0.5, 0.25, 0.8] {
+            for x in [0.5, 0.25, 0.75, 0.1, 0.9] {
+                let p = CGPoint(x: f.minX + f.width * x, y: f.minY + f.height * y)
+                if !above.contains(where: { $0.contains(p) }) { return p }
+            }
+        }
+        return nil
+    }
+
+    /// Put the keyboard in a field that cannot be clicked. True when it is there.
+    func focus(_ id: Int) -> Bool {
+        guard let e = elem(id) else { return false }
+        AXUIElementSetAttributeValue(e.ref, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        return (attr(e.ref, kAXFocusedAttribute) as? Bool) ?? false
+    }
     func frame(_ id: Int) -> CGRect? { elem(id)?.frame }
 }

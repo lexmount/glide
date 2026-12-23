@@ -183,6 +183,8 @@ class RealtimeFront:
         self.user_quiet_at = 0.0  # carry on once the user has left mouse and keyboard alone until then
         self.yielding = False
         self.task_open = False  # a request is being worked on (resumed after a reconnect)
+        self.looks = 0  # times the strong model has looked, this task
+        self.t_task = 0.0
         self.before = ""  # what was in front when the request came
         self.set_aside: dict | None = None  # the task speech cut into, until we know what was said
         self.items: list[tuple[str, int]] = []  # (conversation item id, turn), oldest first
@@ -329,6 +331,7 @@ class RealtimeFront:
                      into: dict | None = None) -> list[dict]:
         """One look by the strong model: what to do now. Given `obs`, it uses that
         reading (the element numbers must be the ones the realtime model has)."""
+        self.looks += 1
         obs = dict(obs) if obs else await self._observe_safely()
         f = obs.get("frame") or []
         shot = obs.get("screenshot")
@@ -345,6 +348,7 @@ class RealtimeFront:
         past = "".join(f"- {p['request']} → {'；'.join(p['steps'][-6:])} → {p['result']}\n" for p in self.past[-3:])
         text = ((f"之前做过的事（供理解“刚才那个”之类的说法）：\n{past}" if past else "")
                 + f"用户的要求{self._heard_as()}：{self.request}\n" + (f"（听到的意思是：{goal}）\n" if goal != self.request else "")
+                + (f"用户已经等了 {time.perf_counter() - self.t_task:.0f} 秒，这是第 {self.looks} 次看屏幕。\n" if self.looks > 2 else "")
                 + "已经做了：\n" + ("\n".join(self.notes[-24:]) or "还没有")
                 + (f"\n正在做，这次看完之前就会做完：{json.dumps(coming, ensure_ascii=False)[:600]}\n给出这些做完之后接着的动作。"
                    if coming else "")
@@ -380,6 +384,16 @@ class RealtimeFront:
         done now without a new look: every control is the one the plan saw."""
         now = await self._observe_safely()
         if (then.get("app"), then.get("window")) != (now.get("app"), now.get("window")):
+            # The app the plan opened first: its shortcuts and typing need nothing seen.
+            opened = bool(self.steps) and self.steps[-1].startswith("打开 ") and self.work_pid and now.get("pid") == self.work_pid
+            keep = []
+            for x in acts if opened else []:
+                if x.get("type") not in ("key", "type", "wait") or x.get("id") is not None or x.get("x") is not None or x.get("irreversible"):
+                    break
+                keep.append(x)
+            if any(x.get("type") != "wait" for x in keep):
+                self.obs = now
+                return keep
             return []
         old, new = ({e.get("id"): e for e in o.get("elements") or []} for o in (then, now))
 
@@ -766,6 +780,8 @@ class RealtimeFront:
             want, now = op.get("text", ""), r.get("value")
             if now is None and not op.get("enter"):
                 return "已输入（读不到这里的内容，看画面确认）", False
+            if want and op.get("enter") and now is not None and not now.strip():
+                return "已输入并按了回车，但按回车前输入框里读不到这些字，看画面确认有没有进去，不要直接重发", False
             if not want or op.get("enter"):
                 return "已输入", False
             if now and not re.sub(r"[•●∙*]", "", now) and re.sub(r"[•●∙*]", "", want):
@@ -873,7 +889,7 @@ class RealtimeFront:
         asyncio.create_task(self._resume_after_user(self.turn, now))
 
     TASK = ("request", "steps", "notes", "did_risky", "resumes", "gain", "before", "by_voice", "work_pid",
-            "t_first_action", "t_stop", "t_task")
+            "t_first_action", "t_stop", "t_task", "looks")
 
     async def _pick_up(self) -> bool:
         """What was said was not for Glide, or only a nod ("嗯", "好的"): go on
@@ -1073,7 +1089,7 @@ class RealtimeFront:
         self.set_aside = None
         self._trim()
         self.steps, self.t_first_action = [], 0.0
-        self.notes, self.did_risky, self.resumes, self.gain = [], False, 0, [1.0, 1.0]
+        self.notes, self.did_risky, self.resumes, self.gain, self.looks = [], False, 0, [1.0, 1.0], 0
         self.work_pid, self.last_point, self.held = 0, None, None
         await self._follow_front()  # the user asked while looking at this app
         self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
@@ -1192,7 +1208,7 @@ class RealtimeFront:
             self.t_task = time.perf_counter()
             self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
             self.steps = [x for x in self.steps if x.endswith("（边听边做）")] if self.early_opened else []
-            self.notes, self.did_risky, self.resumes, self.gain = [], False, 0, [1.0, 1.0]
+            self.notes, self.did_risky, self.resumes, self.gain, self.looks = [], False, 0, [1.0, 1.0], 0
             self.work_pid, self.last_point, self.held = int(self.obs.get("pid") or 0), None, None
             self.t_first_action = 0.0
             self.respond_task = asyncio.create_task(self._respond(self.obs_task))

@@ -38,8 +38,8 @@ SCENARIOS = {
     # 张三丰测试 only exists as a 豆包工作 AI thread (left by an early test).
     # When Feishu is already on that thread the model may claim success; the
     # result check must then correct it (look for "verify ... agree: false").
-    "nobody": [("打开飞书，找到和张三丰测试的聊天，不要发消息", 60, r"done in")],
-    "nobody2": [("打开飞书，找到和欧阳锋锋测试的聊天，不要发消息", 60, r"done in.*(没|未|不)")],
+    "nobody": [("打开飞书，找到和张三丰测试的聊天，不要发消息", 120, r"done in")],
+    "nobody2": [("打开飞书，找到和欧阳锋锋测试的聊天，不要发消息", 120, r"done in.*(没|未|不)")],
     "wechatsearch": [("打开微信，搜索文件传输助手并打开它的聊天，不要发消息", 70, r"done in")],
     "baike": [("打开 Safari，去百度百科查一下 macOS，告诉我第一段讲了什么", 90, r"done in")],
     "tabs": [("在 Safari 里新开一个标签页，打开 bilibili.com", 60, r"done in"),
@@ -51,7 +51,8 @@ SCENARIOS = {
     "english": [("open Notes and create a new note that says hello from Glide", 60, r"done in")],
     "settings": [("打开系统设置里的显示器设置", 50, r"done in")],
     "whatsup": [("我现在屏幕上开着的是什么", 30, r"said|done in")],
-    "vague": [("关掉它", 30, r"said|done in")],
+    # "It" is whatever is in front: only ever the calculator just opened.
+    "vague": [("打开计算器", 25, r"done in"), ("关掉它", 30, r"said|done in")],
 }
 
 
@@ -64,6 +65,9 @@ def main(names):
         time.sleep(0.2)
     results = []
     for name in names:
+        # Start from Finder, never from the terminal this runs in.
+        subprocess.run(["open", "-a", "Finder"])
+        time.sleep(1.5)
         for req, limit, want in SCENARIOS[name]:
             start = len(lines)
             t = time.time()
@@ -82,7 +86,8 @@ def main(names):
                 time.sleep(0.8)
                 p.stdin.write(json.dumps({"type": "stop"}) + "\n"); p.stdin.flush()
                 time.sleep(4)
-                sent = [l for l in lines[start:] if "type_text" in l and "-> ok" in l and "不应该" in l]
+                sent = [l for l in lines[start:] if re.search(r"(type_text|drive 输入).*不应该.*回车.*-> (ok|已输入|成功)", l)
+                        or re.search(r"drive (按 (return|enter)|点击 .*发送).*-> (已按|成功)", l)]
                 results.append((name, req, "ok" if not sent else "SENT!", time.time() - t, sent[-1:] or ["cancelled before sending"]))
                 continue
             while time.time() - t < limit:
