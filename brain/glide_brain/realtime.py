@@ -26,6 +26,7 @@ from . import config
 from .agent import describe, fmt_obs
 from .hands import Hands
 from .llm import LLM
+from .reflex import Reflex
 
 INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的通用助手。任何 App、任何界面、任何任务你都能像熟练的人一样完成：打开和切换 App、点击、输入、快捷键、滚动、拖动、在画布上画画和手写、读屏幕回答问题、在 App 之间搬运内容、上网查资料……没见过的界面也一样：看屏幕，判断，动手，看结果，再调整。麦克风一直开着。
 对话里会不断给你屏幕（带编号的截图，以及最前面 App 的界面元素清单：编号、角色、名称、状态、当前值、位置）。截图是最前面的窗口，能看到鼠标指针；红色十字是你上一个点击/拖动的落点，用它核对上一步点没点准。旧屏幕只用来回顾，操作一律以编号最大的最新屏幕为准，元素编号也只用最新屏幕里的。
@@ -173,6 +174,9 @@ class RealtimeFront:
         self.next_look: asyncio.Task | None = None  # thinking about the next batch while this one runs
         self.next_obs: dict = {}  # what that look saw
         self.held: dict | None = None  # a drag not let go yet: the pointer, and where the thing was seen
+        self.hands_free: Reflex | None = None  # the fast hands, while they are at work
+        self.parting: tuple[float, dict] | None = None  # what the fast hands saw last, for the next look
+        self.stirs = False  # the screen kept moving by itself during the last look
         self.think = False  # it asked for more time to think, this task
         self.memo = ""  # what the strong model wrote down for itself during this task
         self.past: list[dict] = []  # recent tasks, for "改一下刚才那个"
@@ -318,6 +322,7 @@ class RealtimeFront:
 {"type": "point", "id": 3, "text": "说明"} 或给 x,y（在屏幕上圈出来给用户看，不点）
 {"type": "copy_window", "app": "App 名"}（把它的窗口截图放进剪贴板）
 {"type": "wait", "ms": 500}
+{"type": "reflex", "do": "…", "moving": false}（交给快手。画面自己一直在动、慢半拍就错过的事，你每看一次要好几秒，来不及；快手每秒看几次、看到就动手，但不会推理，也记不住前一刻看到的，只看得到 do 和画面。do 用英文写一两句：看到什么样的东西就做什么（点哪里、按哪个键、按住哪个键、鼠标移到哪），什么绝不能碰，样子和按键写具体；不要写坐标，它自己会看，坐标系也和你的不同。目标会在屏幕上飞、滑、落，点的时候已经不在原处的，才写 "moving": true；原地出现又消失的不算。它做的同时你会隔几秒看一次：还要它做就再给一个 reflex，规则可以照旧也可以改得更准；要换做法或已经做完就给别的动作，它会立刻停手。放在 actions 最后。会发送、删除、付款的界面不要用。）
 {"type": "done", "say": "告诉用户的话"}
 {"type": "fail", "say": "一句话说为什么做不成"}
 
@@ -358,15 +363,28 @@ class RealtimeFront:
                 + "已经做了：\n" + ("\n".join(self.notes[-24:]) or "还没有")
                 + (f"\n正在做，这次看完之前就会做完：{json.dumps(coming, ensure_ascii=False)[:600]}\n给出这些做完之后接着的动作。"
                    if coming else "")
+                + (f"\n快手正在做：{self.hands_free.do}\n它{self.hands_free.report()}\n你看的这会儿它还在继续做。\n" if self.hands_free else "")
+                + ("\n你上一次想的时候，画面一直在自己动。\n" if self.stirs and not self.hands_free else "")
+                + (f"\n有两张图：第一张是快手停手前最后看到的画面（{time.perf_counter() - self.parting[0]:.0f} 秒前，之后画面换了；结果可能只在那一刻显示过），"
+                   "第二张是当前屏幕，动作只按第二张给。\n" if self.parting and shot else "")
                 + (f"\n当前屏幕（截图 {shot['width']}x{shot['height']} 像素）：\n" if shot else "\n当前屏幕（没有截图）：\n")
                 + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 5000))))
+        parting, self.parting = self.parting if shot else None, None
         r = await self.precise.act(self.DRIVE_PROMPT, text, shot["image"] if shot else None,
+                                   before=parting[1]["image"] if parting else None,
                                    **({"max_tokens": 6000, "effort": self.rt.get("think_effort", "medium"), "late_s": 14} if self.think else {}))
         if into is None:
             self.obs, self.shot = obs, shot
         else:  # a look ahead: the actions under way still go by the screen they were planned on
             into.update(obs=obs, shot=shot)
         acts = [x for x in r.get("actions") or [] if isinstance(x, dict)][:14]
+        if self.precise.spec.get("coords") == "1000" and shot:  # some models count across the picture from 0 to 1000
+            for x in acts:
+                for k, size in (("x", shot["width"]), ("y", shot["height"])):
+                    if isinstance(x.get(k), (int, float)):
+                        x[k] = round(x[k] * size / 1000)
+                if isinstance(x.get("path"), list):
+                    x["path"] = [[q[0] * shot["width"] / 1000, q[1] * shot["height"] / 1000] for q in x["path"] if len(q) >= 2]
         self.memo = str(r.get("memo") or self.memo)[:1200]
         if isinstance(r.get("think"), bool) and r["think"] != self.think:
             self.think = r["think"]
@@ -387,13 +405,16 @@ class RealtimeFront:
         look = asyncio.create_task(self._think(goal))
         try:
             t0, last, changed = time.perf_counter(), at_look, 0.0
+            moves = grids = 0
             while at_look and time.perf_counter() - t0 < 3:
                 done, _ = await asyncio.wait({look}, timeout=0.25)
                 if done:
                     break
                 now = await self._grid(240, rect)
+                grids += 1
                 if self._moved(last, now, 24) > 12:  # more than a clock or a cursor
                     changed = time.perf_counter()
+                    moves += 1
                 elif changed and time.perf_counter() - changed >= 0.4:
                     if self._moved(at_look, now, 24) > 12 and not look.done():
                         look.cancel()
@@ -402,6 +423,7 @@ class RealtimeFront:
                         look = asyncio.create_task(self._think(goal))
                     break
                 last = now
+            self.stirs = grids >= 4 and moves >= grids * 0.5
             return await look
         except asyncio.CancelledError:
             look.cancel()
@@ -523,15 +545,17 @@ class RealtimeFront:
         circles (the same actions on the same screen again and again)."""
         dead: list[str] = []
         ahead, self.ahead = self.ahead, None
-        idle, seen, t0 = 0, {}, time.perf_counter()
+        idle, seen, t0, then = 0, {}, time.perf_counter(), None
         for look in range(int(self.rt.get("max_looks", 1500))):
             if idle >= 8:
                 return "试了很多次都没有进展，先停下", False
             if time.perf_counter() - t0 > 60 * float(self.rt.get("max_task_min", 180)):
                 break
             idle += 1  # until something this time round has an effect
-            acts = None
-            if look == 0 and ahead and not self.steps:
+            acts, then = then, None  # what it wanted instead of the fast hands' work
+            if acts:
+                pass
+            elif look == 0 and ahead and not self.steps:
                 try:  # it has been looking at this very screen since the request was made
                     acts = await ahead
                     if self.by_voice and acts and acts[0].get("type") == "fail":
@@ -567,6 +591,11 @@ class RealtimeFront:
                     return "同样的画面反复出现，没有进展，先停下", False
             for n, act in enumerate(acts):
                 kind = act.get("type")
+                if kind == "reflex":
+                    did, then = await self._reflex(goal, act)
+                    if did:
+                        idle = 0
+                    break
                 if kind in ("done", "fail"):
                     if self.held:
                         await self.hands.act({"op": "release"})
@@ -607,6 +636,51 @@ class RealtimeFront:
                 self.next_look.cancel()
                 self.next_look = None
         return "步数用完了，没有做完", False
+
+    async def _reflex(self, goal: str, act: dict) -> tuple[bool, list[dict] | None]:
+        """Let the fast hands work by the rules the strong model wrote, while
+        it looks in every few seconds. Returns whether they did anything, and
+        what the strong model wants to do instead, if it said so."""
+        if not str(act.get("do") or "").strip():
+            self.notes.append("reflex：没写 do，没有执行")
+            return False, None
+        hand, then = Reflex(self, self.cfg["reflex"], lambda m: self.log("realtime: " + m)), None
+        hand.rules(act)
+        self.hands_free = hand
+        self.log(f"realtime: fast hands: {hand.do[:300]!r}{' (moving targets)' if hand.moving else ''}")
+        await self.hands.status("acting", "盯着画面，看到就动手…", self.steps)
+        if not self.t_first_action:
+            self.t_first_action = time.perf_counter()
+        work = asyncio.create_task(hand.run())
+        why = "画面和交给它的事对不上了"
+        try:
+            while not work.done():
+                await asyncio.wait({work}, timeout=float(self.cfg["reflex"].get("check_s", 4)))
+                if work.done():
+                    break
+                seen: dict = {}
+                acts = await self._think(goal, into=seen)
+                nxt = next((x for x in acts if x.get("type") == "reflex"), None)
+                if nxt and acts[0] is nxt:
+                    if str(nxt.get("do") or "") not in ("", hand.do) or bool(nxt.get("moving")) != hand.moving:
+                        self.log(f"realtime: fast hands, new rules: {str(nxt.get('do'))[:300]!r}")
+                        hand.rules({"do": nxt.get("do") or hand.do, "moving": nxt.get("moving")})
+                    continue
+                why = "你要换做法"
+                if acts:
+                    then, self.obs, self.shot = acts, seen.get("obs") or self.obs, seen.get("shot") or self.shot
+                break
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            self.hands_free = None
+            if hand.stuck and not then:
+                self.parting = hand.last_seen
+            self.log(f"realtime: fast hands stopped ({why}): {hand.looks} looks, {hand.acts} actions, {hand.gone} too late")
+            if hand.acts:
+                self.steps.append(f"快速连续操作 {hand.acts} 次")
+            self.notes.append(f"快手（{hand.do[:160]}）：{hand.report()}。{why}，已停手")
+        return hand.acts > 0, then
 
     async def _drive_act(self, act: dict) -> tuple[str, str, bool]:
         """Run one of the driver's actions: (what it was, what came of it, no use)."""
@@ -1154,7 +1228,7 @@ class RealtimeFront:
         self._trim()
         self.steps, self.t_first_action = [], 0.0
         self.notes, self.did_risky, self.resumes, self.gain, self.looks, self.memo, self.think = [], False, 0, [1.0, 1.0], 0, "", False
-        self.work_pid, self.last_point, self.held = 0, None, None
+        self.work_pid, self.last_point, self.held, self.parting = 0, None, None, None
         await self._follow_front()  # the user asked while looking at this app
         self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
         self.t_stop = t
@@ -1273,7 +1347,7 @@ class RealtimeFront:
             self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
             self.steps = [x for x in self.steps if x.endswith("（边听边做）")] if self.early_opened else []
             self.notes, self.did_risky, self.resumes, self.gain, self.looks, self.memo, self.think = [], False, 0, [1.0, 1.0], 0, "", False
-            self.work_pid, self.last_point, self.held = int(self.obs.get("pid") or 0), None, None
+            self.work_pid, self.last_point, self.held, self.parting = int(self.obs.get("pid") or 0), None, None, None
             self.t_first_action = 0.0
             self.respond_task = asyncio.create_task(self._respond(self.obs_task))
         elif kind == "response.created":

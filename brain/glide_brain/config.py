@@ -36,6 +36,18 @@ DEFAULTS = {
         "model": "gpt-6.1-terra",
         "extra": {"reasoning_effort": "low"},
     },
+    # The fast hands (reflex.py): a small vision model that does not think, for
+    # what is gone within a second. It must answer in coordinates 0-1000.
+    "reflex": {
+        "base_url": "https://token-nj.local.lexmount.net/v1",
+        "key": "OPENAI_API_KEY",
+        "model": "qwen3.7-flash",
+        "extra": {"reasoning_effort": "none"},
+        "every_s": 0.3,  # a look this often
+        "at_once": 3,  # looks under way at the same time
+        "shot_px": 960,
+        "check_s": 4,  # the strong model looks in this long after its last answer
+    },
     # Doubao streaming ASR (SeedASR 2.0) with a second, non-streaming pass per
     # sentence: partial text while you talk, the more accurate text when a
     # sentence ends. end_window_ms is the pause that ends a sentence.

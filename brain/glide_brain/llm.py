@@ -50,18 +50,24 @@ class LLM:
 
 
     async def act(self, system: str, text: str, image: str | None, max_tokens: int = 1500,
-                  effort: str | None = None, late_s: float = 7) -> dict:
+                  effort: str | None = None, late_s: float = 7, before: str | None = None) -> dict:
         """One JSON object from the Responses API, streamed: it answers a
         screenshot about a second sooner than chat completions do. The service
         is now and then several times slower than usual: when nothing has come
-        after `late_s`, ask a second time and take whichever answers first."""
+        after `late_s`, ask a second time and take whichever answers first.
+        `before` is an earlier picture, shown ahead of the current one."""
+        images = [x for x in (before, image) if x]
         t0 = time.perf_counter()
         content: list[dict] = [{"type": "input_text", "text": text}]
-        if image:
-            content.append({"type": "input_image", "image_url": "data:image/jpeg;base64," + image})
+        content += [{"type": "input_image", "image_url": "data:image/jpeg;base64," + x} for x in images]
         effort = effort or (self.spec.get("extra") or {}).get("reasoning_effort", "low")
         body = {"model": self.spec["model"], "stream": True, "max_output_tokens": max_tokens, "reasoning": {"effort": effort},
                 "instructions": system, "input": [{"role": "user", "content": content}]}
+        if self.spec.get("api") == "chat":
+            body = {"model": self.spec["model"], "stream": True, "max_tokens": max_tokens, "stream_options": {"include_usage": True},
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": [
+                        {"type": "text", "text": text}, *[{"type": "image_url", "image_url": {
+                            "url": "data:image/jpeg;base64," + x}} for x in images]]}], **self.spec.get("extra", {})}
         errs: list[str] = []
         self.last_note = ""
         started = asyncio.Event()  # the first words of an answer: no need for a second try
@@ -102,7 +108,8 @@ class LLM:
         """One try: (the object, token usage, what went wrong, no use trying again)."""
         out, err, usage = "", "", {}
         try:
-            async with self.http.stream("POST", self.spec["base_url"].rstrip("/") + "/responses", json=body, timeout=25,
+            async with self.http.stream("POST", self.spec["base_url"].rstrip("/")
+                                        + ("/chat/completions" if "messages" in body else "/responses"), json=body, timeout=25,
                                         headers={"Authorization": f"Bearer {self.key}"}) as r:
                 if r.status_code != 200:
                     return None, {}, f"HTTP {r.status_code}: {(await r.aread())[:200]!r}", r.status_code in (400, 401, 403, 404)
@@ -111,6 +118,13 @@ class LLM:
                         continue
                     e = json.loads(line[6:])
                     kind = e.get("type")
+                    if "messages" in body:
+                        usage = e.get("usage") or usage
+                        piece = ((e.get("choices") or [{}])[0].get("delta") or {}).get("content")
+                        if piece:
+                            out += piece
+                            started.set()
+                        continue
                     if kind == "response.output_text.delta":
                         out += e.get("delta") or ""
                         started.set()
