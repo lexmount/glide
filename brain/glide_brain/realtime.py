@@ -270,7 +270,9 @@ class RealtimeFront:
                     self.log(f"realtime: connected ({self.rt['model']})")
                     if not self.installed:
                         asyncio.create_task(self._load_apps())
-                    if self.task_open and time.perf_counter() - self.t_active < 120:
+                    # (Not while the strong model is at work: it needs no session.)
+                    if self.task_open and time.perf_counter() - self.t_active < 120 \
+                            and not (self.exec_task and not self.exec_task.done()):
                         asyncio.create_task(self._resume_task())
                     sender = asyncio.create_task(self._send_loop(ws))
                     try:
@@ -549,13 +551,20 @@ class RealtimeFront:
         f = self._win_rect()
         return [min(max(v, f[i] + 2), f[i] + f[i + 2] - 2) for i, v in enumerate(aim)] if f else aim
 
-    async def _followed(self, start: list[float], end: list[float], look: tuple[bytes, int, bytes | None] | None) -> bool:
+    async def _followed(self, start: list[float], end: list[float], look: tuple[bytes, int, bytes | None, bytes | None] | None) -> bool:
         """Is what was picked up at `start` under the pointer at `end`, give or
         take a few points? If not, something is worth a look before letting go."""
         if not look or max(abs(end[0] - start[0]), abs(end[1] - start[1])) < 24:
             return True
         await asyncio.sleep(0.05)
-        was, size, blank = look
+        was, size, blank, start_look = look
+        if start_look and max(start_look) - min(start_look) <= 12:
+            # Nothing to see where it began: either a plain-coloured thing, which
+            # then left its place, or a line drawn (text selected) from there.
+            here = await self._spot(start, 24)
+            if here and self._moved(start_look, here, 16) < len(here) * 0.35:
+                self.log("realtime: drag check: nothing was picked up")
+                return True
         n, slack = size // 2, 6  # cells of 2 points; how far off still counts
         m = n + 2 * slack
         there = await self._spot(end, size + 4 * slack)
@@ -611,7 +620,7 @@ class RealtimeFront:
         grabbing = op["op"] == "drag" and op.get("hold") and not self.held
         look = await self._look_of(op["path"][0]) if grabbing else None
         if look:
-            look = (*look, await self._spot(op["path"][-1], look[1]))
+            look = (*look, await self._spot(op["path"][-1], look[1]), await self._spot(op["path"][0], 24))
         r = await self.hands.act({k: v for k, v in op.items() if k != "name_hint"})
         if grabbing and r.get("held"):
             start, end = op["path"][0], op["path"][-1]
@@ -638,6 +647,8 @@ class RealtimeFront:
         # when a page loads); plain typing only needs a beat.
         if op["op"] == "open" or op.get("enter") or op.get("combo") in ("return", "enter"):
             await self._settle(1.5)
+        elif op["op"] == "scroll":
+            await self._settle(2.5, close=True)  # it glides to a stop, maybe in a small box
         elif op["op"] not in ("type", "mark", "capture_window") and op.get("combo") not in ("esc", "escape"):
             await self._settle(0.8)
         note, dead = await self._effect(op, r, before, rect)
@@ -664,16 +675,18 @@ class RealtimeFront:
             return -1 if not a or not b else len(b)
         return sum(1 for x, y in zip(a, b) if abs(x - y) > level)
 
-    async def _settle(self, max_s: float) -> None:
+    async def _settle(self, max_s: float, close: bool = False) -> None:
         """Wait until the screen stops changing, at most max_s. A clock or a
         blinking cursor somewhere does not count as changing."""
+        look = (lambda: self._grid(240, self._win_rect())) if close else self._grid
+        still = 2 if close else 6
         t0 = time.perf_counter()
         await asyncio.sleep(0.06)
-        prev = await self._grid()
+        prev = await look()
         while time.perf_counter() - t0 < max_s:
             await asyncio.sleep(0.05)
-            cur = await self._grid()
-            if cur is None or 0 <= self._moved(prev, cur) <= 6:
+            cur = await look()
+            if cur is None or 0 <= self._moved(prev, cur) <= still:
                 return
             prev = cur
 
