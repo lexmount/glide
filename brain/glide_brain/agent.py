@@ -64,11 +64,18 @@ def fmt_obs(obs: dict, shot: dict | None = None, limit_chars: int = 9000) -> str
     web_page = any(e.get("web") for e in obs.get("elements", []))
     if web_page:
         lines[-1] += "  标“App界面”的是浏览器/App 自己的按钮（后退、地址栏、标签页等），其余在网页内容里"
+    below = False
     for e in obs.get("elements", []):
+        if e.get("off") and not below:
+            below = True
+            lines.append("—— 下面这些在可视区域外（要滚动才看得到），可以直接按编号操作，会自动滚过去 ——")
         s = f"[{e['id']}] {'App界面 ' if web_page and not e.get('web') else ''}{e['role']} {json.dumps(e.get('name', ''), ensure_ascii=False)}"
+        if e.get("state"):
+            s += f" ({e['state']})"
         if e.get("value"):
             s += f" 值={json.dumps(e['value'], ensure_ascii=False)}"
-        s += f" @{round((e['x'] - ox) / k)},{round((e['y'] - oy) / k)}"
+        if not e.get("off"):
+            s += f" @{round((e['x'] - ox) / k)},{round((e['y'] - oy) / k)}"
         used += len(s)
         if used > limit_chars:
             lines.append(f"…（还有 {len(obs['elements']) - e['id'] + 1} 个元素未列出）")
@@ -84,17 +91,24 @@ def describe(a: dict, obs: dict) -> str:
     op = a.get("op")
     if op == "open":
         return f"打开 {a.get('app')}"
-    if op in ("press", "right"):
-        return f"{'右键' if op == 'right' else '点击'} {names.get(a.get('id'), a.get('id'))}"
+    if op in ("press", "right", "click", "double"):
+        verb = {"right": "右键", "double": "双击"}.get(op, "点击")
+        return f"{verb} {a.get('name_hint') or names.get(a.get('id')) or a.get('id') or '屏幕上的位置'}"
     if op == "type":
         t = a.get("text", "")
         return f"输入「{t[:24]}{'…' if len(t) > 24 else ''}」" + ("并回车" if a.get("enter") else "")
     if op == "key":
-        return f"按 {a.get('combo')}"
+        return f"按 {a.get('combo')}" + (f" ×{a['times']}" if a.get("times", 1) > 1 else "")
+    if op == "select":
+        return f"选中 {names.get(a.get('id')) or '文字'}"
     if op == "mark":
         return f"圈出 {names.get(a.get('id'), a.get('text') or '位置')}"
+    if op == "hover":
+        return f"指向 {names.get(a.get('id')) or a.get('name_hint') or ''}"
     if op == "drag":
         return "拖动"
+    if op == "release":
+        return "松手"
     if op == "capture_window":
         return f"截取 {a.get('app')} 窗口"
     return op or "?"

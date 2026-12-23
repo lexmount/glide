@@ -37,7 +37,7 @@ enum Shot {
 
     /// Just a screen rectangle (global points), sharper than the display shot:
     /// what the locator sees when it must find something in the front window.
-    static func region(_ r: CGRect, maxWidth: Int = 1280, mark: CGPoint? = nil) async throws -> [String: Any] {
+    static func region(_ r: CGRect, maxWidth: Int = 1280, mark: CGPoint? = nil, quality: CGFloat = 0.8) async throws -> [String: Any] {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let center = CGPoint(x: r.midX, y: r.midY)
         let disp = content.displays.first { $0.frame.contains(center) } ?? content.displays.first!
@@ -59,25 +59,43 @@ enum Shot {
         if let mark, let marked = crosshair(img, at: CGPoint(x: (mark.x - rect.minX) / k, y: (mark.y - rect.minY) / k)) {
             img = marked
         }
-        guard let data = jpeg(img, quality: 0.8) else { throw NSError(domain: "glide", code: 1) }
+        guard let data = jpeg(img, quality: quality) else { throw NSError(domain: "glide", code: 1) }
         return [
             "image": data.base64EncodedString(), "width": img.width, "height": img.height,
             "origin_x": rect.minX, "origin_y": rect.minY, "pt_per_px": k,
         ]
     }
 
-    /// A coarse fingerprint of the display under the front window: tiny, grey,
-    /// quantized, no cursor. Equal fingerprints mean nothing visible changed.
-    static func signature() async throws -> Int {
+    /// What the front app shows: its windows, menus and popovers together. A
+    /// small picture of just this answers the model a second sooner than the
+    /// whole display does.
+    static func front(maxWidth: Int, quality: CGFloat, mark: CGPoint?) async throws -> [String: Any] {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let wins = content.windows.filter { $0.owningApplication?.processID == pid && $0.isOnScreen && $0.frame.width > 40 && $0.frame.height > 30 }
+        guard let main = wins.first(where: { $0.windowLayer == 0 && $0.frame.width > 200 }) ?? wins.first,
+              let disp = content.displays.first(where: { $0.frame.contains(CGPoint(x: main.frame.midX, y: main.frame.midY)) })
+        else { return try await display(mark: mark) }
+        let box = wins.filter { $0.frame.intersects(disp.frame) && ($0.windowLayer > 0 || $0.frame.intersects(main.frame)) }
+            .reduce(main.frame) { $0.union($1.frame) }.insetBy(dx: -4, dy: -4).intersection(disp.frame)
+        return try await region(box, maxWidth: maxWidth, mark: mark ?? CGPoint(x: -1, y: -1), quality: quality)
+    }
+
+    /// The display (or a rectangle of it) as a coarse grey grid, one byte per
+    /// cell: cheap to compare, so "did anything change, and how much".
+    static func grid(cols: Int, rect: CGRect?) async throws -> [String: Any] {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let frontWin = content.windows.first { $0.owningApplication?.processID == frontPid && $0.isOnScreen && $0.frame.width > 100 }
-        let center = frontWin.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
-        let disp = content.displays.first { d in center.map { d.frame.contains($0) } ?? false } ?? content.displays.first!
+        let at = rect.map { CGPoint(x: $0.midX, y: $0.midY) } ?? frontWin.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
+        guard let disp = content.displays.first(where: { d in at.map { d.frame.contains($0) } ?? false }) ?? content.displays.first
+        else { throw NSError(domain: "glide", code: 3) }
+        let area = (rect ?? disp.frame).intersection(disp.frame)
         let mine = content.windows.filter { $0.owningApplication?.processID == getpid() }
         let cfg = SCStreamConfiguration()
-        cfg.width = 96
-        cfg.height = Int(96 * disp.frame.height / disp.frame.width)
+        cfg.sourceRect = CGRect(x: area.minX - disp.frame.minX, y: area.minY - disp.frame.minY, width: area.width, height: area.height)
+        cfg.width = cols
+        cfg.height = max(4, Int(Double(cols) * area.height / area.width))
         cfg.showsCursor = false
         let img = try await SCScreenshotManager.captureImage(
             contentFilter: SCContentFilter(display: disp, excludingWindows: mine), configuration: cfg)
@@ -85,11 +103,9 @@ enum Shot {
         var buf = [UInt8](repeating: 0, count: w * h)
         guard let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
                                   space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
-        else { return 0 }
+        else { throw NSError(domain: "glide", code: 4) }
         ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
-        var hasher = Hasher()
-        for v in buf { hasher.combine(v >> 4) }
-        return hasher.finalize()
+        return ["grid": Data(buf).base64EncodedString(), "w": w, "h": h]
     }
 
     /// A small red cross where Glide last clicked or let go, so the model can

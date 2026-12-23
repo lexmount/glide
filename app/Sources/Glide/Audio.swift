@@ -97,7 +97,9 @@ final class Mic {
         var silent = true
         for i in 0..<n where ch[0][i] != 0 { silent = false; break }
         zeroChunks = silent ? zeroChunks + 1 : 0
-        if zeroChunks == 30 {  // ~2 s of exact zeros: the tap is stale, or the device gives nothing
+        // ~2 s of exact zeros: the tap is stale, or the device gives nothing. A
+        // virtual device (a loopback, a call recorder) is that quiet when idle.
+        if zeroChunks == 30 && !Self.virtualInput() {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.restarts += 1
@@ -115,6 +117,18 @@ final class Mic {
             onChunk(pending.prefix(3200))
             pending.removeFirst(3200)
         }
+    }
+
+    /// Is the default input a software device rather than a microphone?
+    static func virtualInput() -> Bool {
+        var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                                           mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var id = AudioDeviceID(0), size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &id) == noErr else { return false }
+        a.mSelector = kAudioDevicePropertyTransportType
+        var transport: UInt32 = 0
+        size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(id, &a, 0, nil, &size, &transport) == noErr && transport == kAudioDeviceTransportTypeVirtual
     }
 
     /// The Mac's own microphone, for when a headset's mic gives nothing.

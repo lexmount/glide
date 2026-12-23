@@ -7,6 +7,8 @@ extension CGEvent {
     /// Post as Glide: tagged, so a watcher can tell Glide's input from the user's.
     func glidePost() {
         setIntegerValueField(.eventSourceUserData, value: Input.tag)
+        // A pointer event takes on whatever modifiers the system thinks are down.
+        if ![.keyDown, .keyUp, .flagsChanged].contains(type) { flags.remove([.maskCommand, .maskShift, .maskControl, .maskAlternate]) }
         post(tap: .cghidEventTap)
     }
 }
@@ -44,6 +46,14 @@ enum Input {
         }
     }
 
+    /// Tiny moves on the spot, so what is under the pointer notices it (hover).
+    static func nudge(_ p: CGPoint) {
+        for d in [1.0, 0.0] as [CGFloat] {
+            CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: p.x + d, y: p.y), mouseButton: .left)?.glidePost()
+            usleep(30_000)
+        }
+    }
+
     static func click(_ p: CGPoint, right: Bool = false, count: Int = 1) {
         glide(to: p)
         onRipple?(p, right)
@@ -62,19 +72,36 @@ enum Input {
         }
     }
 
+    /// Where the button is being held down between two actions, if it is: a drag
+    /// whose thing did not follow the pointer is looked at before letting go.
+    nonisolated(unsafe) static var held: CGPoint? { didSet { heldCount += 1 } }
+    nonisolated(unsafe) static var heldCount = 0  // tells one hold from the next
+
+    static func release() {
+        guard let p = held else { return }
+        held = nil
+        CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left)?.glidePost()
+        usleep(30_000)
+    }
+
     /// Press at the first point, move through the rest with the button held,
     /// release at the last: drawing a stroke, dragging a file or a slider.
+    /// With `hold` the button stays down at the end; a drag that starts while
+    /// it is down carries on from there.
     /// Long segments are split into small steps so apps see a smooth path.
-    static func drag(_ path: [CGPoint], stepPt: CGFloat = 4, stepUs: useconds_t = 3_000) {
+    static func drag(_ given: [CGPoint], stepPt: CGFloat = 4, stepUs: useconds_t = 3_000, hold: Bool = false) {
+        let path = (held.map { [$0] } ?? []) + given
         guard let first = path.first else { return }
-        glide(to: first)
+        if held == nil { glide(to: first) }
         var length: CGFloat = 0
         for (a, b) in zip(path, path.dropFirst()) { length += hypot(b.x - a.x, b.y - a.y) }
         onTravel?(path, max(0.08, Double(length / stepPt) * (Double(stepUs) / 1_000_000 + 0.0004)) + 0.06, true)
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
-        usleep(40_000)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
-        usleep(60_000)  // a drag source needs a moment before the motion counts
+        if held == nil {
+            CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
+            usleep(40_000)
+            CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
+            usleep(60_000)  // a drag source needs a moment before the motion counts
+        }
         var last = first
         for p in path.dropFirst() where !abort {
             let d = hypot(p.x - last.x, p.y - last.y)
@@ -88,8 +115,8 @@ enum Input {
             last = p
         }
         usleep(40_000)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: last, mouseButton: .left)?.glidePost()
-        usleep(30_000)
+        held = last
+        if !hold || abort { release() }
     }
 
     static func scroll(_ p: CGPoint, dy: Int) {
@@ -122,11 +149,14 @@ enum Input {
         for raw in combo.lowercased().split(separator: "+") {
             let p = raw.trimmingCharacters(in: .whitespaces)
             switch p {
-            case "cmd", "command", "meta": flags.insert(.maskCommand)
+            case "cmd", "command", "meta", "super", "win": flags.insert(.maskCommand)
             case "shift": flags.insert(.maskShift)
             case "ctrl", "control": flags.insert(.maskControl)
             case "alt", "option", "opt": flags.insert(.maskAlternate)
-            default: code = keyCodes[p]
+            default:
+                // An unknown word must not turn "foo+a" into typing "a".
+                guard code == nil, let k = keyCodes[p] else { return "unknown key \(p) in \(combo)" }
+                code = k
             }
         }
         guard let c = code else { return "unknown key in \(combo)" }
@@ -134,14 +164,27 @@ enum Input {
         if flags.contains(.maskCommand) && (c == kVK_ANSI_Q) { return "refused: cmd+q" }
         // The app switcher lands wherever the user last was: use open_app.
         if flags.contains(.maskCommand) && c == kVK_Tab { return "refused: cmd+tab, use open_app to switch apps" }
-        let d = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(c), keyDown: true)
-        d?.flags = flags
-        d?.glidePost()
-        let u = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(c), keyDown: false)
-        u?.flags = flags
-        u?.glidePost()
+        chord(c, flags)
         usleep(30_000)
         return nil
+    }
+
+    /// One key with its modifiers, pressed and let go the way fingers do. A key
+    /// event that only carries modifier flags leaves the system believing they
+    /// are still held, and the next click becomes a cmd-click.
+    static func chord(_ code: Int, _ flags: CGEventFlags) {
+        let mods = [(kVK_Command, CGEventFlags.maskCommand), (kVK_Shift, .maskShift), (kVK_Control, .maskControl), (kVK_Option, .maskAlternate)]
+            .filter { flags.contains($0.1) }
+        func post(_ k: Int, _ down: Bool, _ f: CGEventFlags) {
+            let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(k), keyDown: down)
+            e?.flags = f
+            e?.glidePost()
+        }
+        var held = CGEventFlags()
+        for (k, f) in mods { held.insert(f); post(k, true, held) }
+        post(code, true, flags)
+        post(code, false, flags)
+        for (k, f) in mods.reversed() { held.remove(f); post(k, false, held) }
     }
 
     /// US-layout key for an ASCII character: (key code, needs shift).
@@ -173,16 +216,25 @@ enum Input {
         return m
     }()
 
+    private static func onMain<T>(_ f: () -> T) -> T { Thread.isMainThread ? f() : DispatchQueue.main.sync(execute: f) }
+
     /// Types ASCII text as real key presses, for apps that ignore paste
     /// (Calculator, games, terminals in some modes). Other characters are pasted.
     static func typeKeys(_ text: String) {
+        // With a Chinese or Japanese input method on, letters would go into its
+        // candidate window: type on the plain keyboard, then put theirs back.
+        let theirs = onMain { () -> TISInputSource? in
+            let now = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
+            let kind = now.flatMap { TISGetInputSourceProperty($0, kTISPropertyInputSourceType) }.map { Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String }
+            guard kind != (kTISTypeKeyboardLayout as String), let plain = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
+            TISSelectInputSource(plain)
+            return now
+        }
+        if theirs != nil { usleep(150_000) }
+        defer { if let theirs { usleep(150_000); onMain { _ = TISSelectInputSource(theirs) } } }
         for ch in text where !abort {
             guard let (code, shift) = charKeys[ch] else { paste(String(ch)); usleep(120_000); continue }
-            for down in [true, false] {
-                let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(code), keyDown: down)
-                e?.flags = shift ? .maskShift : []
-                e?.glidePost()
-            }
+            chord(code, shift ? .maskShift : [])
             usleep(25_000)
         }
     }
@@ -214,9 +266,31 @@ enum Input {
         })
     }
 
+    /// Whose window a click at `p` would land on, when it is one of the system's
+    /// own permission prompts. Allowing or refusing is the user's to decide.
+    static func permissionPrompt(at p: CGPoint?) -> Bool {
+        let system = ["com.apple.UserNotificationCenter", "com.apple.SecurityAgent", "com.apple.accessibility.universalAccessAuthWarn",
+                      "com.apple.LocalAuthentication.UIAgent", "com.apple.coreservices.uiagent"]
+        func isSystem(_ pid: pid_t) -> Bool {
+            guard let b = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return false }
+            return system.contains { b.caseInsensitiveCompare($0) == .orderedSame }
+        }
+        guard let p else { return NSWorkspace.shared.frontmostApplication.map { isSystem($0.processIdentifier) } ?? false }
+        for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [] {
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(), (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let r = (w[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }), r.contains(p) else { continue }
+            if isSystem(pid) { return true }
+            if (w[kCGWindowLayer as String] as? Int ?? 0) < 20 { return false }  // skip the Dock's and Notification Center's full-screen layers
+        }
+        return false
+    }
+
     /// Activates a running app by name, else launches it by name.
     static func open(_ name: String) -> String? {
         let n = name.lowercased()
+        // Already there: opening it again could bring up another copy of it, or
+        // another of its windows, over the one being worked in.
+        if let f = NSWorkspace.shared.frontmostApplication, (f.localizedName ?? "").lowercased() == n, hasWindow(f.processIdentifier) { return nil }
         let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
         if let a = running.first(where: { ($0.localizedName ?? "").lowercased() == n })
             ?? running.first(where: { ($0.localizedName ?? "").lowercased().contains(n) }) {

@@ -204,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             moved = 0
         }
         Input.abort = true  // a drag in progress lets go now, not after the brain hears about it
+        Input.release()
         guard Date().timeIntervalSince(lastUserInput) > 0.5 else { return }
         lastUserInput = Date()
         let kind = type == .keyDown ? "key" : type == .scrollWheel ? "scroll" : type == .mouseMoved ? "move" : "click"
@@ -296,8 +297,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let mark: CGPoint? = m.count == 2 ? CGPoint(x: m[0], y: m[1]) : nil
             let wantShot = b["screenshot"] as? Bool == true
             let budget = (b["ax_ms"] as? Double ?? 2500) / 1000
+            let frontOnly = b["front_only"] as? Bool == true
+            let width = b["max_width"] as? Int ?? 1280
+            let quality = CGFloat(b["quality"] as? Double ?? 0.7)
             async let shot: [String: Any]? = wantShot
-                ? (try? await withTimeout(3) { try await Shot.display(mark: mark) }) : nil
+                ? (try? await withTimeout(3) {
+                    frontOnly ? try await Shot.front(maxWidth: width, quality: quality, mark: mark) : try await Shot.display(maxWidth: width, mark: mark)
+                }) : nil
             var out = await onAX { self.ax.observe(budget: budget) }
             out["apps"] = NSWorkspace.shared.runningApplications
                 .filter { $0.activationPolicy == .regular }.compactMap(\.localizedName)
@@ -305,8 +311,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let s = await shot { out["screenshot"] = s } else { out["screenshot_error"] = "capture failed or timed out" }
             }
             return out
-        case "/frame_sig":
-            do { return ["sig": try await withTimeout(2) { try await Shot.signature() }] } catch { return ["error": "\(error)"] }
+        case "/grid":
+            let f = b["rect"] as? [Double] ?? []
+            let rect: CGRect? = f.count == 4 ? CGRect(x: f[0], y: f[1], width: f[2], height: f[3]) : nil
+            let cols = b["cols"] as? Int ?? 96
+            do { return try await withTimeout(2) { try await Shot.grid(cols: cols, rect: rect) } } catch { return ["error": "\(error)"] }
         case "/front":
             let f = NSWorkspace.shared.frontmostApplication
             return ["pid": Int(f?.processIdentifier ?? 0), "app": f?.localizedName ?? ""]
@@ -335,6 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             toBrain(["type": "task", "text": b["text"] as? String ?? ""])
             return ["ok": true]
         case "/stop":  // like Esc twice
+            Input.release()
             toBrain(["type": "stop"])
             return ["ok": true]
         case "/reset":  // forget the conversation: a fresh session for the next task (benchmarks)
@@ -358,6 +368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Input.lastActAt = Date()
         Input.acting = true
         defer { Input.acting = false; Input.lastActAt = Date() }
+        if op != "drag" { Input.release() }  // anything else is done with a free hand
         let front = NSWorkspace.shared.frontmostApplication
         // Element numbers come from the last screen read; if another app has come
         // to the front since, number 53 is something else entirely (focusing it
@@ -365,6 +376,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if id != nil, ["press", "click", "double", "right", "type", "scroll"].contains(op),
            let f = front, ax.lastPid != 0, f.processIdentifier != ax.lastPid, f.processIdentifier != getpid() {
             return ["ok": false, "error": "stale: \(f.localizedName ?? "another app") is in front now, element numbers are from the previous screen; wait for the new screen"]
+        }
+        // The element must still be the one the model saw (it may have moved).
+        if let id, ["press", "double", "right", "click", "type", "scroll", "hover", "select"].contains(op),
+           let why = await onAX({ self.ax.recheck(id) }) {
+            return ["ok": false, "error": why]
+        }
+        // Permission prompts are answered by the user, never by Glide.
+        if ["press", "click", "double", "right", "drag", "type", "key"].contains(op) {
+            var at = pt()
+            if at == nil, let id { at = await onAX { self.ax.center(id) } }
+            if at == nil, let q = (b["path"] as? [[Double]])?.first, q.count == 2 { at = CGPoint(x: q[0], y: q[1]) }
+            if Input.permissionPrompt(at: at) {
+                return ["ok": false, "error": "refused: this is a macOS permission prompt, only the user may answer it; tell them, or work around it if it is not in the way"]
+            }
         }
         // Keys and typing go to the app the task is working in, never to one that
         // came forward by itself (a stray switch, a window that popped up).
@@ -418,11 +443,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             try? await Task.sleep(nanoseconds: 300_000_000)
             return ["ok": true]
+        case "release":
+            Input.release()
         case "drag":
             // [[x, y], …] in screen points; the bar and marks step aside meanwhile.
             let raw = b["path"] as? [[Double]] ?? []
             let path = raw.filter { $0.count == 2 }.map { CGPoint(x: $0[0], y: $0[1]) }
-            guard path.count >= 2 else { return ["ok": false, "error": "drag needs at least 2 points"] }
+            guard path.count >= (Input.held == nil ? 2 : 1) else { return ["ok": false, "error": "drag needs at least 2 points"] }
             let covered = await MainActor.run { () -> Bool in
                 marks.clear()
                 let c = path.contains { overlay.covers($0) }
@@ -436,8 +463,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .insetBy(dx: -6, dy: -6)
             let check = b["check"] as? Bool == true
             let before = check ? (try? await withTimeout(2) { try await Shot.region(box, maxWidth: 600) })?["image"] as? String : nil
-            Input.drag(path, stepUs: useconds_t(b["step_us"] as? Int ?? 3_000))
+            let hold = b["hold"] as? Bool == true
+            Input.drag(path, stepUs: useconds_t(b["step_us"] as? Int ?? 3_000), hold: hold)
             if covered { await MainActor.run { overlay.setVisible(true) } }
+            if hold, Input.held != nil {
+                let mine = Input.heldCount
+                // Never leave the button down if nobody comes back for it.
+                Task { try? await Task.sleep(nanoseconds: 20_000_000_000); if Input.heldCount == mine { Input.release() } }
+                return ["ok": true, "held": true]
+            }
             if let before {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 let after = (try? await withTimeout(2) { try await Shot.region(box, maxWidth: 600) })?["image"] as? String
@@ -462,20 +496,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // text when asked to replace it, then paste.
             if let id {
                 guard let p = await onAX({ self.ax.center(id) }) else { return ["error": "no element \(id)"] }
-                Input.click(p)
+                if await onAX({ self.ax.frame(id).map { self.ax.uncovered($0) == nil } ?? false }) {
+                    guard await onAX({ self.ax.focus(id) }) else {
+                        return ["ok": false, "error": "another app's floating window covers this field; move or close it, or use a shortcut"]
+                    }
+                } else {
+                    let covered = await MainActor.run { overlay.covers(p) }  // nor may Glide's own bar take the click
+                    if covered { await MainActor.run { overlay.setVisible(false) } }
+                    Input.click(p)
+                    if covered { await MainActor.run { overlay.setVisible(true) } }
+                }
                 usleep(120_000)
             }
             if b["replace"] as? Bool == true { _ = Input.key("cmd+a") }
             if b["keys"] as? Bool == true { Input.typeKeys(b["text"] as? String ?? "") } else { Input.paste(b["text"] as? String ?? "") }
             usleep(150_000)
-            if b["enter"] as? Bool == true { usleep(150_000); err = Input.key("return") }
+            // What the field holds now: some fields ignore typing (read-only date
+            // boxes) or change it, and the model should know rather than guess.
+            let now = await onAX { self.ax.text(id) }
+            if b["enter"] as? Bool == true { usleep(100_000); err = Input.key("return") }
+            if err == nil { return ["ok": true, "value": now.map { String($0.prefix(400)) } as Any? ?? NSNull()] }
         case "key":
-            err = Input.key(b["combo"] as? String ?? "")
+            for i in 0..<max(1, min(100, b["times"] as? Int ?? 1)) where err == nil && !Input.abort {
+                if i > 0 { usleep(25_000) }
+                err = Input.key(b["combo"] as? String ?? "")
+            }
         case "scroll":
             var p = pt()
             if p == nil, let id { p = await onAX { self.ax.center(id) } }
-            if p == nil { p = CGEvent(source: nil)?.location }
+            if p == nil { p = await onAX { self.ax.windowCenter() } ?? CGEvent(source: nil)?.location }
             Input.scroll(p ?? .zero, dy: b["dy"] as? Int ?? -5)
+        case "select":
+            // Select the text of an element by dragging over it, end to end.
+            let last = b["to_id"] as? Int ?? id
+            guard let id, let last, let f = await onAX({ self.ax.frame(id) }), let g = await onAX({ self.ax.frame(last) })
+            else { return ["ok": false, "error": "no element"] }
+            if last == id, await onAX({ self.ax.isInput(id) }) {  // all of a field, seen or not
+                Input.click(CGPoint(x: f.midX, y: f.midY))
+                usleep(80_000)
+                err = Input.key("cmd+a")
+                break
+            }
+            let line = min(f.height, 24) / 2
+            Input.drag([CGPoint(x: f.minX + 1, y: f.minY + line), CGPoint(x: (f.midX + g.midX) / 2, y: (f.midY + g.midY) / 2),
+                        CGPoint(x: g.maxX - 1, y: g.maxY - line)])
+        case "hover":
+            var p = pt()
+            if p == nil, let id { p = await onAX { self.ax.center(id) } }
+            guard let p else { return ["ok": false, "error": "no target"] }
+            Input.glide(to: p)
+            Input.nudge(p)
         case "capture_window":
             do { err = try await Shot.windowToClipboard(app: b["app"] as? String ?? "") } catch { err = "\(error)" }
         default:

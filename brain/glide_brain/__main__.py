@@ -227,7 +227,7 @@ async def serve() -> None:
             asyncio.create_task(front.drop())
         elif kind == "stop":
             if front:
-                front.task_open = False
+                front.task_open, front.set_aside = False, None
                 front.interrupt()
                 asyncio.create_task(hands.status("stopped", "已停止", front.steps))
             if busy():
