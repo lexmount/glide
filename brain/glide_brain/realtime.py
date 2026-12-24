@@ -216,6 +216,7 @@ class RealtimeFront:
         self.obs_sig: tuple = ()
         self.t_last_act = 0.0
         self.caption_at = 0.0
+        self.t_halt = 0.0  # when the user last pressed stop
         self.t_speech_start = 0.0  # signatures of the last actions, to stop click loops
         self.early: list[bytes] = []  # audio heard while the session is still connecting
         self.t_commit = 0.0
@@ -1287,6 +1288,9 @@ class RealtimeFront:
                 await asyncio.sleep(0.1)
             if self.ws is None or self.t_commit > t - 4 or self.t_connected > t - 3:
                 return  # taken as a turn, or still in the audio sent on connecting
+            if self.t_halt > t - 3:  # (the text of a sentence comes a moment after it)
+                self.log(f"realtime: {text!r} was said before the stop, dropped")
+                return
             self.log(f"realtime: no turn for {text!r}, sending it as text")
             await self._submit_text(text, t)
 
@@ -1304,6 +1308,12 @@ class RealtimeFront:
             asyncio.create_task(self._instant_open(app, time.perf_counter()))
             return
         asyncio.create_task(self._submit_text(text, time.perf_counter()))
+
+    def halt(self) -> None:
+        """The user pressed stop: the task ends, and so does what they said before."""
+        self.t_halt = time.perf_counter()
+        self.task_open, self.set_aside, self.untold = False, None, None
+        self.interrupt()
 
     async def _submit_text(self, text: str, t: float) -> None:
         for _ in range(100):  # first request right after start: wait for the session
