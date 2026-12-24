@@ -1082,20 +1082,34 @@ class RealtimeFront:
     def _cut_into(request: str | None, said: str) -> str:
         return f"{str(request or '')[-1500:]}\n（做到一半，用户又说：「{said}」）"
 
+    def _told(self, more: str = "", instead: str = "") -> str:
+        """All that was said since the task was cut into: they may speak
+        again before the first sentence was acted on."""
+        if not self.set_aside:
+            return more
+        kept = self.set_aside.setdefault("told", [])
+        if more:
+            if instead and instead in kept:  # the same words, heard better
+                kept.remove(instead)
+            kept.append(more)
+        return " ".join(kept[-4:])
+
     async def _pick_up(self, said: str = "") -> bool:
         """What was said was not for Glide, or only a nod ("嗯", "好的"): go on
         with the task it cut into. False when there was none."""
         kept, self.set_aside = self.set_aside, None
         if not kept:
             return False
-        for k, v in kept.items():
-            setattr(self, k, v)
+        for k in self.TASK:
+            setattr(self, k, kept[k])
         self.task_open = True
         self.log(f"realtime: carrying on with {self.request[:60]!r}")
         if said:  # more than a nod: the strong model looks whether it changes anything
             self.request, self.recheck = self._cut_into(self.request, said), True
         self.notes.append("（用户说了句别的，停了一下；没执行完的动作已丢弃，看最新屏幕接着做）")
         going, self.going = self.going, None
+        if ENOUGH.search(said):
+            going = None  # they may have meant stop: nothing moves before the strong model has looked
         await self._take_over(self.request, [going] if going else None)
         return True
 
@@ -1247,11 +1261,13 @@ class RealtimeFront:
             self.log(f"realtime: {text!r} is Glide's own voice, ignored")
             return
         late, self.untold = self.untold, None
+        if late and self.set_aside and not FILLER.match(bare(text)):
+            self._told(text.strip(), instead=late[2])
         if late and late[0] == self.turn and self.task_open and bare(text) != bare(late[2]):
             # We began on half the sentence, or on the sound alone. Whoever goes on
             # with the task has to know all that was said.
             if not FILLER.match(bare(text)):
-                self.said = text.strip()
+                self.said = self._told() or text.strip()
                 self.request = self._cut_into(late[1], self.said) if late[1] else self.said
                 if len(bare(text)) >= len(bare(late[2])) + 4:  # more than a word corrected
                     self.log(f"realtime: the caption came late: {text!r}")
@@ -1617,8 +1633,8 @@ class RealtimeFront:
         bare = re.sub(r"[\s。，,.!！?？、~～…]+", "", self.caption())
         if mine and bare and FILLER.match(bare):
             self.log(f"realtime: {self.caption()!r} is backchannel, ignored")
-            if self.set_aside:
-                self.exec_task = asyncio.create_task(self._pick_up())
+            if self.set_aside:  # (with what they said before the nod, if that was not acted on yet)
+                self.exec_task = asyncio.create_task(self._pick_up(self._told()))
                 return
             await self.hands.status("idle", "")
             return
@@ -1630,12 +1646,13 @@ class RealtimeFront:
             self.log(f"realtime: caption hint {self.caption().strip()!r}")
             self.request = self.said = self.caption().strip()
             if self.set_aside:
+                self.said = self._told(self.said)
                 # The strong model must know both: what was going on, and what was
                 # said in the middle of it. It looks at once, while the realtime
                 # model's first reaction is carried out, and sets it right if needed.
                 self.request = self._cut_into(self.set_aside.get("request"), self.said)
                 self.recheck = True
-            self.untold = (self.turn, str((self.set_aside or {}).get("request") or ""), self.said)
+            self.untold = (self.turn, str((self.set_aside or {}).get("request") or ""), self.caption().strip())
             self.by_voice = True
             self._head_start()
             # The caption recognizer knows the user's contacts, apps and on-screen
@@ -1647,8 +1664,9 @@ class RealtimeFront:
                     "和你听到的不一致时以字幕为准；字幕明显不通顺时以你听到的为准；屏幕上有念法一样的写法时以屏幕为准。要输入的内容照字幕原话写，不要自己加字改字。）"}]}))
         elif not mine:
             # The caption is late, and the one we hold is of an earlier sentence.
-            old = str((self.set_aside or {}).get("request") or "")
-            self.untold, self.request, self.said = (self.turn, old, ""), old, ""
+            old, told = str((self.set_aside or {}).get("request") or ""), self._told()
+            self.untold, self.said = (self.turn, old, ""), told
+            self.request, self.recheck = (self._cut_into(old, told), True) if told else (old, False)
         asyncio.create_task(self.hands.status("thinking", (self.caption() if mine else "") or "…", []))
         await self._ask_when_free()
 
@@ -1840,7 +1858,7 @@ class RealtimeFront:
                     if not await self._pick_up():
                         await self.hands.status("idle", "常听中")
                 return
-            self.set_aside = None  # a new request, or a stop
+            cut, self.set_aside = bool(self.set_aside), None  # a new request, or a stop
             finished = again = None
             goal = self.request
             for c in calls:
@@ -1894,6 +1912,12 @@ class RealtimeFront:
                     if c.get("name") == "done":
                         finished = None
                     answered.add(c["call_id"])
+            if (finished is not None and cut and self.said and not self.steps
+                    and not ENOUGH.search(self.said) and all(c.get("name") == "done" for c in calls)):
+                # A remark in the middle of a task ends it only if they meant that:
+                # the strong model, which knows the task, decides.
+                self.log(f"realtime: {finished[:60]!r} without doing anything, checking the task is really over")
+                finished = None
             if finished is None and self.turn == turn0:
                 # One reply did not finish it: the strong model, which looks and
                 # decides better at the same speed, does the rest.
