@@ -294,14 +294,16 @@ final class AXReader {
 
     /// The text now in element `id`, or in whatever has the keyboard.
     func text(_ id: Int?) -> String? {
-        if let id, let e = elem(id) { return attr(e.ref, kAXValueAttribute).map { ($0 as? String) ?? "" } }
+        // A number box (<input type=number>, a stepper) holds a number, not text.
+        func said(_ v: CFTypeRef) -> String? { (v as? String) ?? (v as? NSNumber)?.stringValue }
+        if let id, let e = elem(id) { return attr(e.ref, kAXValueAttribute).map { said($0) ?? "" } }
         guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
         let app = AXUIElementCreateApplication(front.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.5)
         guard let f = attr(app, kAXFocusedUIElementAttribute) else { return nil }
         let e = f as! AXUIElement
         guard Self.inputRoles.contains(str(e, kAXRoleAttribute)) else { return nil }
-        return attr(e, kAXValueAttribute) as? String
+        return attr(e, kAXValueAttribute).flatMap(said)
     }
 
     /// Does a click at `p` reach element `e` (not something drawn over it)?
