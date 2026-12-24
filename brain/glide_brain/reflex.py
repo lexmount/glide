@@ -11,8 +11,9 @@ Looks overlap, so what matters is how old an answer is, not how many fit in a
 second. An answer is about the picture it was given; before acting on it:
 - answers that arrive after a newer one has been acted on are dropped;
 - the same thing is not done twice on pictures taken before the first time;
-- a click only happens if its spot still looks as it did in the picture
-  (unless the targets move, then there is nothing to compare).
+- what it points at is followed on the Mac itself, some twenty times a second,
+  from the picture to this moment (`Eyes`): the click goes where the thing is
+  now, or nowhere when it is gone. No model has to say whether things move.
 """
 
 from __future__ import annotations
@@ -31,16 +32,136 @@ from . import config
 
 PROMPT = """You are the fast hands of an agent that operates this computer. Look at the picture and act at once. Never explain.
 What to do: {do}
-{moving}Answer with one line per action, at most {most}, most urgent first:
+Point at things where they are in the picture; if they move, that is taken care of.
+Answer with one line per action, at most {most}, most urgent first:
 click X Y
 move X Y
 drag X Y X Y
 key NAME (a letter, a digit, space, enter, left, right, up, down)
 hold NAME (keep this key down until your next answer; an answer without hold lets go; two keys at once: hold NAME+NAME)
-X and Y go from 0 to 1000 across and down the picture. Only act on what is in this picture. If nothing is to be done right now, answer: none
+X and Y go from 0 to 1000 across and down the picture. Only act on what is in this picture. when X Y reaches X Y key NAME (something is on its way: this presses the key, or clicks with "click" instead of "key NAME", at the moment the thing now at the first place gets to the second; use this whenever the right moment matters, one line per thing on its way)
+If nothing is to be done right now, answer: none
 If the picture is about something else than what to do above, answer: stuck"""
-MOVING = "Things move: your action lands about {late:.1f} seconds after the last picture, so aim at where the target will be then.{two}\n"
-LINE = re.compile(r"^\W*(click|move|drag|key|hold|none|stuck)\b[\s:(]*(.*)$", re.I)
+LINE = re.compile(r"^\W*(click|move|drag|key|hold|when|none|stuck)\b[\s:(]*(.*)$", re.I)
+
+
+class Eyes:
+    """Watches the window as a small grey picture and follows what was pointed at."""
+
+    COLS = 360  # cells across
+
+    def __init__(self, front):
+        self.front, self.rect = front, None
+        self.seen: collections.deque = collections.deque(maxlen=90)  # (when, picture)
+
+    async def run(self) -> None:
+        while True:
+            t0 = time.perf_counter()
+            rect = self.front._win_rect()
+            if rect != self.rect:
+                self.rect = rect
+                self.seen.clear()
+            g = await self.front._grid(self.COLS, rect)
+            if g and (not self.seen or len(g) == len(self.seen[-1][1])):
+                self.seen.append(((t0 + time.perf_counter()) / 2, g))
+            await asyncio.sleep(max(0.01, 0.05 - (time.perf_counter() - t0)))
+
+    def follow(self, at: list[float], since: float, lead: float = 0.04) -> list[float] | None:
+        """Where the thing that was at `at` in the picture of `since` will be
+        in `lead` seconds. None when it is gone."""
+        got = self.track(at, since)
+        if not got:
+            return None
+        (x, y), (vx, vy), t = got
+        ahead = time.perf_counter() - t + lead if vx or vy else 0
+        return [x + vx * ahead, y + vy * ahead]
+
+    def arrives(self, at: list[float], since: float, to: list[float]) -> float | None:
+        """When (perf_counter) the thing now at `at` is nearest to `to`, if it
+        is heading there. None when it is gone, still, or going elsewhere."""
+        got = self.track(at, since)
+        if not got:
+            return None
+        (x, y), (vx, vy), t = got
+        speed = math.hypot(vx, vy)
+        if speed < 20:
+            return None
+        dx, dy = to[0] - x, to[1] - y
+        along = (dx * vx + dy * vy) / speed
+        aside = abs(dx * vy - dy * vx) / speed
+        return t + along / speed if aside < max(40, 0.35 * abs(along)) else None
+
+    def track(self, at: list[float], since: float) -> tuple[tuple, tuple, float] | None:
+        """(where it is, how fast it goes, when that was); None when it is gone."""
+        frames = [f for f in self.seen if f[0] >= since - 0.08]
+        here = ((at[0], at[1]), (0.0, 0.0), time.perf_counter())
+        if len(frames) < 2 or not self.rect:
+            return here
+        n = min(range(len(frames)), key=lambda k: abs(frames[k][0] - since))
+        cell, cols, rows = self.rect[2] / self.COLS, self.COLS, len(frames[0][1]) // self.COLS
+        x0, y0 = (at[0] - self.rect[0]) / cell, (at[1] - self.rect[1]) / cell
+        x, y, spots, was = int(x0), int(y0), [], None
+
+        def look(g: bytes, x: int, y: int) -> list[int] | None:
+            if not (size <= x < cols - size and size <= y < rows - size):
+                return None
+            return [g[(y + dy) * cols + x + dx] for dx, dy in spots]
+        for size in (5, 9, 13):
+            # Big enough to show an edge both ways: the middle of a plain thing
+            # looks the same a little to the side.
+            step = 1 if size == 5 else 2
+            spots = [(dx, dy) for dy in range(-size, size + 1, step) for dx in range(-size, size + 1, step)
+                     if dx * dx + dy * dy <= size * size + 1 and (step == 2 or (dx + dy) % 2 == 0)]
+            now = look(frames[n][1], x, y)
+            if now is None:
+                break
+            was, kept = now, (size, spots)
+            slips = [look(frames[n][1], x + dx, y + dy) for dx, dy in ((2, 0), (0, 2), (-2, 0), (0, -2))]
+            if all(o and sum(abs(a - b) for a, b in zip(was, o)) > 5 * len(was) for o in slips):
+                break
+        if was is None or max(was) - min(was) < 14:
+            return here  # at the edge, or nothing to tell it by
+        size, spots = kept  # (a bigger one may not have fitted)
+        def unlike(g: bytes, x: int, y: int, best: float) -> float:
+            now = look(g, x, y)
+            if now is None:
+                return 255.0
+            limit, total = best * len(was), 0
+            for a, b in zip(was, now):
+                total += abs(a - b)
+                if total > limit:
+                    return 255.0
+            return total / len(was)
+        path, lost, v = [(frames[n][0], x, y)], 0, (0.0, 0.0)
+        for t, g in frames[n + 1:]:
+            t1, x1, y1 = path[-1]
+            gx, gy = round(x1 + v[0] * (t - t1)), round(y1 + v[1] * (t - t1))
+            best, where = unlike(g, gx, gy, 255.0), (gx, gy)
+            if best > 9:  # not simply where it was heading: look around
+                reach = 5 if len(path) > 2 else 12
+                for dy in range(-reach, reach + 1):
+                    for dx in range(-reach, reach + 1):
+                        d = unlike(g, gx + dx, gy + dy, best)
+                        if d < best - 0.5:
+                            best, where = d, (gx + dx, gy + dy)
+            if best > 26:
+                lost += 1
+                if lost >= 2:
+                    return None
+                continue
+            lost = 0
+            path.append((t, *where))
+            back = next((q for q in reversed(path[:-1]) if t - q[0] >= 0.12), path[0])
+            v = ((where[0] - back[1]) / (t - back[0]), (where[1] - back[2]) / (t - back[0])) if t > back[0] else v
+        if lost:
+            return None
+        t, x, y = path[-1]
+        if (x, y) == (path[0][1], path[0][2]) and max(abs(v[0]), abs(v[1])) < 8:
+            return here
+        if len(path) > 4:  # the speed over the last third of a second, cells being coarse
+            back = next((q for q in reversed(path[:-1]) if t - q[0] >= 0.35), path[0])
+            v = ((x - back[1]) / (t - back[0]), (y - back[2]) / (t - back[0]))
+        return ((self.rect[0] + (x + x0 % 1) * cell, self.rect[1] + (y + y0 % 1) * cell), (v[0] * cell, v[1] * cell), t)
 
 
 class Reflex:
@@ -48,41 +169,45 @@ class Reflex:
         self.front, self.hands, self.spec, self.log = front, front.hands, spec, log
         self.http = httpx.AsyncClient(timeout=6, trust_env=False)
         self.key = config.secret(spec["key"])
-        self.do, self.moving = "", False
+        self.do = ""
+        self.eyes = Eyes(front)
         self.applied = 0  # the newest look acted on
         self.did: collections.deque = collections.deque(maxlen=60)  # (when, kind, where or which, label)
         self.held: list[str] = []
         self.ms: collections.deque = collections.deque(maxlen=20)  # picture to action
         self.looks = self.acts = self.gone = self.stuck = 0
         self.lock = asyncio.Lock()  # one pair of hands
+        self.armed: list[tuple] = []  # (when, what, task): waiting for something to arrive
         self.last_seen: tuple[float, dict] | None = None  # the last picture that was still about the task
         self.fails = 0
 
     def rules(self, act: dict) -> None:
-        self.do, self.moving = str(act.get("do") or "")[:900], bool(act.get("moving"))
+        self.do = str(act.get("do") or "")[:900]
         self.stuck = 0
 
     async def run(self) -> None:
         """Look and act until cancelled, or until the picture is something else."""
         every, flying = float(self.spec.get("every_s", 0.3)), set()
-        prev, prev_shot, asked, n = None, None, 0.0, 0
+        prev, asked, n = None, 0.0, 0
+        eyes = asyncio.create_task(self.eyes.run())
         try:
             while self.stuck < 3 and self.fails < 6:
                 t0 = time.perf_counter()
                 rect = self.front._win_rect()
                 body = {"max_width": int(self.spec.get("shot_px", 960)), "quality": 0.6, **({"rect": rect} if rect else {})}
-                shot, grid = await asyncio.gather(self.hands.call("/screenshot", body), self.front._grid(240, rect))
+                shot = await self.hands.call("/screenshot", body)
+                taken = (t0 + time.perf_counter()) / 2
+                grid = self.eyes.seen[-1][1] if self.eyes.seen else None
                 if shot.get("image") and len(flying) < int(self.spec.get("at_once", 3)):
                     # A still screen was already answered; look at it once more now and then.
                     if self.front._moved(prev, grid) != 0 or t0 - asked > 1.2:
-                        n, asked = n + 1, t0
-                        task = asyncio.create_task(self._look(n, t0, shot, prev_shot if self.moving else None, grid, rect))
+                        n, asked, prev = n + 1, t0, grid
+                        task = asyncio.create_task(self._look(n, taken, shot))
                         flying.add(task)
                         task.add_done_callback(flying.discard)
-                    prev, prev_shot = grid, shot
                 await asyncio.sleep(max(0.02, every - (time.perf_counter() - t0)))
         finally:
-            for t in list(flying):
+            for t in (eyes, *flying, *(x[2] for x in self.armed)):
                 t.cancel()
             await asyncio.shield(self._let_go())
 
@@ -91,12 +216,9 @@ class Reflex:
             self.held = []
             await self.hands.act({"op": "hold", "keys": []})
 
-    async def _look(self, n: int, t0: float, shot: dict, before: dict | None, grid: bytes | None, rect) -> None:
-        late = sum(self.ms) / len(self.ms) / 1000 if self.ms else 0.9
-        text = PROMPT.format(do=self.do, most=4, moving=MOVING.format(
-            late=late, two=" The first picture was taken 0.3 seconds before the last one." if before else "") if self.moving else "")
-        content = [{"type": "text", "text": text}] + [
-            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + s["image"]}} for s in (before, shot) if s]
+    async def _look(self, n: int, t0: float, shot: dict) -> None:
+        content = [{"type": "text", "text": PROMPT.format(do=self.do, most=4)},
+                   {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}}]
         body = {"model": self.spec["model"], "stream": True, "max_tokens": 90, "temperature": 0,
                 "messages": [{"role": "user", "content": content}], **self.spec.get("extra", {})}
         self.looks += 1
@@ -116,9 +238,9 @@ class Reflex:
                     while "\n" in buf:  # each action as soon as it is spelled out
                         one, buf = buf.split("\n", 1)
                         out.append(one)
-                        holds = await self._do(one, n, t0, shot, grid, rect) or holds
+                        holds = await self._do(one, n, t0, shot) or holds
             out.append(buf)
-            holds = await self._do(buf, n, t0, shot, grid, rect) or holds
+            holds = await self._do(buf, n, t0, shot) or holds
             self.fails = 0
         except (httpx.HTTPError, ValueError) as exc:
             self.fails += 1
@@ -133,7 +255,7 @@ class Reflex:
             if self.stuck <= 1:
                 self.last_seen = (t0, shot)
 
-    async def _do(self, line: str, n: int, t0: float, shot: dict, grid: bytes | None, rect) -> list[str] | None:
+    async def _do(self, line: str, n: int, t0: float, shot: dict) -> list[str] | None:
         """Carry out one line of an answer. Returns the keys to keep down, if it was about that."""
         m = LINE.match(line.strip())
         if not m or n < self.applied or m[1].lower() in ("none", "stuck"):
@@ -143,6 +265,9 @@ class Reflex:
             if n < self.applied:  # a newer look got there first
                 return None
             self.applied = n
+            if kind == "when":
+                self._arm(rest, t0, shot)
+                return None
             if kind == "hold":
                 keys = list(dict.fromkeys(re.findall(r"[a-z0-9]+", rest.lower())))[:3]
                 if {"left", "right"} <= set(keys) or {"up", "down"} <= set(keys):
@@ -167,10 +292,11 @@ class Reflex:
                 return None
             at = pts[0]
             if kind == "click":
-                if self._repeats("click", at, t0):
-                    return None
-                if not self.moving and not await self._still_there(at, grid, rect):
+                at = self.eyes.follow(at, t0)
+                if at is None:
                     self.gone += 1
+                    return None
+                if self._repeats("click", at, t0):
                     return None
                 name = self._named(at)
                 if name:
@@ -179,11 +305,48 @@ class Reflex:
                     return None
                 await self.hands.act({"op": "click", "x": at[0], "y": at[1], "quick": True})
             elif kind == "move":
+                at = self.eyes.follow(at, t0) or at
                 await self.hands.act({"op": "hover", "x": at[0], "y": at[1], "quick": True})
             else:
+                mid = [sum(q[0] for q in pts) / len(pts), sum(q[1] for q in pts) / len(pts)]
+                now = self.eyes.follow(mid, t0, 0.12)
+                if now is None:
+                    self.gone += 1
+                    return None
+                pts = [[q[0] + now[0] - mid[0], q[1] + now[1] - mid[1]] for q in pts]
                 await self.hands.act({"op": "drag", "path": pts, "step_us": 1500})
             self._note(kind, at, t0, {"click": "点击", "move": "移到", "drag": "划过"}[kind] + f" ({v[0]:.0f}, {v[1]:.0f})")
         return None
+
+    def _arm(self, rest: str, t0: float, shot: dict) -> None:
+        """Do something at the moment a thing gets somewhere."""
+        m = re.match(r"\D*([\d.]+)[ ,]+([\d.]+)\D+([\d.]+)[ ,]+([\d.]+)\W*(key\W+(\w+|[^\s\w])|click)", rest, re.I)
+        if not m:
+            return
+        w, h, k = shot["width"], shot["height"], shot["pt_per_px"]
+        a, b = ([shot["origin_x"] + float(m[i]) / 1000 * w * k, shot["origin_y"] + float(m[i + 1]) / 1000 * h * k] for i in (1, 3))
+        due = self.eyes.arrives(a, t0, b)
+        now = time.perf_counter()
+        if due is None or not now - 0.03 < due < now + 2.5:
+            self.gone += 1
+            return
+        what = (m[6] or "").lower() if m[5].lower().startswith("key") else "click"
+        # The same arrival, seen in several pictures: the newest estimate counts.
+        for old in [x for x in self.armed if x[1] == what and abs(x[0] - due) < 0.16]:
+            old[2].cancel()
+            self.armed.remove(old)
+        if any(k2 in ("key", "click") and (w2 == what or what == "click") and abs(when - due) < 0.16 for when, k2, w2, _ in self.did):
+            return  # just done
+
+        async def go() -> None:
+            await asyncio.sleep(max(0, due - 0.03 - time.perf_counter()))
+            self.armed[:] = [x for x in self.armed if x[2] is not asyncio.current_task()]
+            if what == "click":
+                await self.hands.act({"op": "click", "x": b[0], "y": b[1], "quick": True})
+            else:
+                await self.hands.act({"op": "key", "combo": what, **self._where()})
+            self._note("click" if what == "click" else "key", b if what == "click" else what, t0, f"等它到位再{'点' if what == 'click' else '按 ' + what}")
+        self.armed.append((due, what, asyncio.create_task(go())))
 
     def _where(self) -> dict:
         return {"expect_pid": self.front.work_pid} if self.front.work_pid else {}
@@ -206,15 +369,6 @@ class Reflex:
                 return True
         return False
 
-    async def _still_there(self, at: list[float], grid: bytes | None, rect) -> bool:
-        now = await self.front._grid(240, rect)
-        if not grid or not now or len(grid) != len(now) or not rect:
-            return True
-        size = rect[2] / 240
-        cx, cy, rows = int((at[0] - rect[0]) / size), int((at[1] - rect[1]) / size), len(now) // 240
-        cells = [r * 240 + c for r in range(max(0, cy - 3), min(rows, cy + 4)) for c in range(max(0, cx - 3), min(240, cx + 4))]
-        return sum(1 for i in cells if abs(grid[i] - now[i]) > 40) < len(cells) * 0.4
-
     def _named(self, at: list[float]) -> str | None:
         """The control here, if pressing it is not for the fast hands (sends, deletes, pays…)."""
         for e in self.front.obs.get("elements") or []:
@@ -223,6 +377,12 @@ class Reflex:
                 return e["name"]
         return None
 
+    def same(self, act: dict) -> bool:
+        return str(act.get("do") or "") in ("", self.do)
+
+    def relocate(self, obs: dict) -> None:
+        pass  # it finds things by looking
+
     def report(self) -> str:
         """What the fast hands have been doing, for the strong model."""
         now = time.perf_counter()
@@ -230,3 +390,94 @@ class Reflex:
         late = sum(self.ms) / len(self.ms) if self.ms else 0
         return (f"看了 {self.looks} 次，动手 {self.acts} 次（从看到到动手平均 {late / 1000:.1f} 秒），"
                 f"{self.gone} 次因为目标已经不在而没动。最近：" + ("；".join(last) or "还没动过手"))
+
+
+class Repeat:
+    """The same click or key at a steady pace, for as long as it is wanted.
+    Asking a model before each one leaves pauses of seconds between them."""
+
+    def __init__(self, front, spec: dict, log):
+        self.front, self.hands, self.log = front, front.hands, log
+        self.act: dict = {}
+        self.what, self.every, self.times = "", 0.8, 0
+        self.at: list[float] | None = None
+        self.who: tuple | None = None  # role and name of the control, to find it again
+        self.looks = self.acts = self.gone = self.stuck = 0
+        self.last_seen = None
+        self.why_not = ""
+
+    def rules(self, act: dict) -> None:
+        """Raises ValueError when this is nothing to repeat."""
+        do = act.get("do") if isinstance(act.get("do"), dict) else {}
+        kind, who = do.get("type"), act.get("who")
+        if kind == "click" and do.get("id") is not None:
+            # Taken up again later, the numbers are others: go by what it was.
+            e = next((e for e in self.front.obs.get("elements") or []
+                      if (e.get("id") == do["id"] if not who else [e.get("role"), e.get("name")] == who)), None)
+            if not e:
+                raise ValueError("没有这个编号")
+            self.at, self.who = [float(e["x"]), float(e["y"])], (e.get("role"), e.get("name"))
+            self.what = f"点击 {str(e.get('name') or '')[:24] or do['id']}"
+        elif kind == "click" and do.get("x") is not None and do.get("y") is not None:
+            p = self.front._point({"x": do["x"], "y": do["y"]})
+            self.at, self.who, self.what = [p["x"], p["y"]], None, f"点击 位置 ({do['x']}, {do['y']})"
+        elif kind == "key" and do.get("combo"):
+            self.at, self.who, self.what = None, None, f"按 {do['combo']}"
+        else:
+            raise ValueError("只能重复点击或按键")
+        op = {"op": "press", "id": do.get("id")} if kind == "click" else {"op": "key", "combo": do["combo"]}
+        if do.get("irreversible") or act.get("irreversible") or self.front._risky(op):
+            raise ValueError("会发送、删除或付款的不能连着重复")
+        self.act = {**act, **({"who": list(self.who)} if self.who else {})}
+        self.every = min(10.0, max(0.12, float(act.get("every_ms") or 800) / 1000))
+        self.times = max(0, int(act.get("times") or 0))
+
+    def same(self, act: dict) -> bool:
+        return act.get("do") == self.act.get("do") and (act.get("every_ms") or 800) == (self.act.get("every_ms") or 800)
+
+    def relocate(self, obs: dict) -> None:
+        """The page may have moved and its controls been numbered anew."""
+        if self.who:
+            e = next((e for e in obs.get("elements") or [] if (e.get("role"), e.get("name")) == self.who and not e.get("off")), None)
+            if e:
+                self.at = [float(e["x"]), float(e["y"])]
+                if isinstance(self.act.get("do"), dict):
+                    self.act = {**self.act, "do": {**self.act["do"], "id": e["id"]}}
+
+    async def run(self) -> None:
+        pid = {"expect_pid": self.front.work_pid} if self.front.work_pid else {}
+        looks_like, off, due = None, 0, time.perf_counter()
+        while not self.times or self.acts < self.times:
+            if self.at:
+                now = await self.front._patch({"x": self.at[0], "y": self.at[1]})
+                if looks_like and now and self.front._moved(looks_like, now, 40) > len(now) * 0.6:
+                    off += 1  # something else is there now
+                    if off >= 2:
+                        self.stuck = 3
+                        return
+                else:
+                    off = 0
+                    r = await self.hands.act({"op": "click", "x": self.at[0], "y": self.at[1], "quick": self.acts > 0})
+                    if self.acts == 1:
+                        looks_like = now  # as it looks once pressed and pointed at
+            else:
+                r = await self.hands.act({"op": "key", "combo": self.act["do"]["combo"], **pid})
+            if not off:
+                if not r.get("ok"):
+                    self.why_not = str(r.get("error"))
+                    self.stuck = 3
+                    return
+                self.acts += 1
+                self.front.t_last_act = time.perf_counter()
+                if self.acts <= 3 or self.acts % 10 == 0:
+                    self.log(f"repeat: {self.what}, {self.acts}")
+            due = max(due + self.every, time.perf_counter() + 0.05)
+            await asyncio.sleep(due - time.perf_counter())
+
+    def report(self) -> str:
+        return (f"每 {self.every * 1000:.0f} 毫秒一次，已经做了 {self.acts} 次"
+                + (f"，共要 {self.times} 次" if self.times else "") + (f"，停在：{self.why_not}" if self.why_not else ""))
+
+    @property
+    def do(self) -> str:
+        return "重复" + self.what
