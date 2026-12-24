@@ -2,6 +2,43 @@
 
 用说话操作 Mac 的助手，思路对标 OpenAI Skydive：说话直接进实时模型（gpt-realtime），它一边听一边看屏幕（最新截图 + 界面元素清单），听懂要求并做第一步；一次做不完的，由看图更准的 `gpt-6.1-terra` 看着画面接着做完。执行到一半你开口说「不对 / 停 / 改成……」，它会马上停住听你说。
 
+## 成绩
+
+- **听得懂打断**：做到一半被打断，Glide 在 Cekura 上做对 94.0%，高于 Skydive 的 88.1% 和 Freefall 的 67.9%。
+- **跟得上画面**：50 款限时网页游戏（Game Bench），Glide 在 8 款产品里排第二，仅次于 Skydive。
+
+| 测什么 | 评测 | 题数 | Glide | Skydive | Freefall |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 做到一半被打断 | Cekura | 84 | **94.0%** | 88.1% | 67.9% |
+| 　其中：该停时停下 | | 39 | **89.7%** | 76.9% | 56.4% |
+| 　其中：只是附和，接着做 | | 45 | **97.8%** | **97.8%** | 77.8% |
+| 做到一半被打断 | Full-Duplex-Bench | 498 | 正式测试中 | **95.4%** | 75.3% |
+| 网页任务，打字和语音 | MiniWoB++ | 260 | 80.8% | **86.9%** | 63.1% |
+| 限时网页游戏 | Game Bench | 50 | 37.2 分 | **73.4 分** | 11.2 分 |
+
+Game Bench 完整排名（满分 100）：
+
+| 产品 | 主要模型 | 得分 | 通关 |
+| --- | --- | ---: | ---: |
+| Skydive | 未公布 | 73.4 | 36/50 |
+| **Glide** | gpt-realtime-2.1 | **37.2** | **14/50** |
+| NanoSkydive | gpt-6.1-terra | 23.9 | 8/50 |
+| Opensky | gpt-6.1-terra | 20.1 | 8/50 |
+| Freefall | gpt-6-luna | 11.2 | 3/50 |
+| Open Skydive | gpt-6-luna | 7.8 | 3/50 |
+| DeskDive | deepseek-v4.1-flash | 3.3 | 0/50 |
+| MiniSkydive | deepseek-v4.1-flash | 0.4 | 0/50 |
+
+数据来源：[LiveStage](https://livestage.lexmount.io/)（前三项评测）和 [Game Bench](https://github.com/waple0820/skydive-game-bench)，截至 2026 年 12 月 24 日。看这些数字时请留意：
+
+- **各项成绩来自不同版本的 Glide**。Cekura 测的是当前发布版。MiniWoB++ 和 Game Bench 测的是更早的版本，发布版没有完整重跑过这两项。
+- **Game Bench 那场有 6 款以“放弃”结束**，其中 2 款查到是误点，其余原因不明。发布版已经拦住这类误点，并把快速反应部分换回了更早的版本，那一版在另一台 Mac 上得过 42.3 分、过 17 款。
+- **题目不是第一次见**。Glide 的旧版本完整跑过两遍 Cekura（84 题先后通过 44 和 49 题），开发时分析过失败的题；MiniWoB++ 用其他随机种子练习过；开发时也读过 Game Bench 的部分运行日志，其中一场很可能用的就是正式局面。
+- **反应比 Skydive 慢**。Cekura 里从用户开口到改做正确动作，Glide 的中位数是 5.3 秒，Skydive 是 2.8 秒。
+- LiveStage 和 Glide 都由 Lexmount 开发。各家的模型和测试机器不同，Game Bench 每家只算一场，其中几家分两段打完；差距不能只归因于产品本身。
+
+## 它怎么工作
+
 - `app/`：Swift App（常驻 Glide 浮条、读界面、键鼠、截图、录音、屏幕标注），只监听 127.0.0.1。
 - `brain/`：Python 大脑（realtime 会话、屏幕同步、工具执行、结果核查；豆包流式识别做字幕和热词）。
 
