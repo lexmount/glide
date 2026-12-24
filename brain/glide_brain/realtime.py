@@ -182,7 +182,10 @@ class RealtimeFront:
         self.parting: tuple[float, dict] | None = None  # what the fast hands saw last, for the next look
         self.stirs = False  # the screen kept moving by itself during the last look
         self.said = ""  # the last sentence heard
+        self.verdict: asyncio.Task | None = None  # the strong model's look at that
         self.recheck = False  # something was said in the middle of the task: look at once
+        self.untold: tuple[int, str, str] | None = None  # this turn, the task it cut into, the caption it began with
+        self.news = self.seen_news = 0  # words that came after we had begun, and what the last look knew of them
         self.think = False  # it asked for more time to think, this task
         self.memo = ""  # what the strong model wrote down for itself during this task
         self.past: list[dict] = []  # recent tasks, for "改一下刚才那个"
@@ -349,6 +352,7 @@ class RealtimeFront:
         """One look by the strong model: what to do now. Given `obs`, it uses that
         reading (the element numbers must be the ones the realtime model has)."""
         self.looks += 1
+        self.seen_news = self.news
         obs = dict(obs) if obs else await self._observe_safely()
         f = obs.get("frame") or []
         shot = obs.get("screenshot")
@@ -364,7 +368,7 @@ class RealtimeFront:
             obs["screenshot"] = shot
         past = "".join(f"- {p['request']} → {'；'.join(p['steps'][-6:])} → {p['result']}\n" for p in self.past[-3:])
         text = ((f"之前做过的事（供理解“刚才那个”之类的说法）：\n{past}" if past else "")
-                + f"用户的要求{self._heard_as()}：{self.request}\n" + (f"（听到的意思是：{goal}）\n" if goal != self.request else "")
+                + f"用户的要求{self._heard_as()}：{self.request or '（字幕还没到）'}\n" + (f"（听到的意思是：{goal}）\n" if goal not in self.request else "")
                 + (f"用户已经等了 {time.perf_counter() - self.t_task:.0f} 秒，这是第 {self.looks} 次看屏幕。\n" if self.looks > 2 else "")
                 + (f"你上次记下的（之后屏幕可能已经变了，对不上时以屏幕为准）：{self.memo}\n" if self.memo else "")
                 + "已经做了：\n" + ("\n".join(self.notes[-24:]) or "还没有")
@@ -554,7 +558,10 @@ class RealtimeFront:
         ahead, self.ahead = self.ahead, None
         idle, seen, t0, then = 0, {}, time.perf_counter(), first
         if first and ahead:
-            ahead.cancel()
+            if self.recheck:  # it is already looking at what the user said in the middle
+                self.verdict = ahead
+            else:
+                ahead.cancel()
             ahead = None
         for look in range(int(self.rt.get("max_looks", 1500))):
             if idle >= 8:
@@ -580,6 +587,8 @@ class RealtimeFront:
             elif self.next_look:
                 acts = await self._next_batch()
             if acts is None:
+                acts = await self._think_fresh(goal)
+            if self.news != self.seen_news:  # more was said while it looked
                 acts = await self._think_fresh(goal)
             if not acts:
                 self.notes.append("（没有给出动作）")
@@ -669,12 +678,26 @@ class RealtimeFront:
         why = "画面和交给它的事对不上了" if kind == "reflex" else "做完了，或者那里变了样"
         try:
             while not work.done():
-                soon, self.recheck = self.recheck, False
-                await asyncio.wait({work}, timeout=0.05 if soon else float(self.cfg["reflex"].get("check_s", 4)))
+                until = time.perf_counter() + float(self.cfg["reflex"].get("check_s", 4))
+                while not work.done() and not self.recheck and time.perf_counter() < until:
+                    await asyncio.wait({work}, timeout=0.1)
+                self.recheck = False
                 if work.done():
                     break
                 seen: dict = {}
-                acts = await self._think(goal, into=seen)
+                verdict, self.verdict, acts = self.verdict, None, []
+                if verdict:
+                    try:
+                        await asyncio.wait({verdict})  # (being interrupted here ends us, not only this)
+                    finally:
+                        verdict.cancel()
+                    if not verdict.cancelled() and not verdict.exception():
+                        acts = verdict.result()
+                        self.log("realtime: the strong model on what was said: " + json.dumps(acts, ensure_ascii=False)[:160])
+                if not acts:
+                    acts = await self._think(goal, into=seen)
+                if self.news != self.seen_news:
+                    continue  # more was said while it looked
                 hand.relocate(seen.get("obs") or {})
                 nxt = acts[0] if acts else {}
                 if nxt.get("type") == kind and (kind == "reflex" or hand.same(nxt)):
@@ -697,6 +720,9 @@ class RealtimeFront:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
             self.hands_free = None
+            if self.verdict:
+                self.verdict.cancel()
+                self.verdict = None
             if hand.stuck and not then:
                 self.parting = hand.last_seen
             self.log(f"realtime: fast hands stopped ({why}): {hand.looks} looks, {hand.acts} actions, {hand.gone} too late")
@@ -1220,6 +1246,19 @@ class RealtimeFront:
         if self.last_said and bare(text) and bare(text) in bare(self.last_said):
             self.log(f"realtime: {text!r} is Glide's own voice, ignored")
             return
+        late, self.untold = self.untold, None
+        if late and late[0] == self.turn and self.task_open and bare(text) != bare(late[2]):
+            # We began on half the sentence, or on the sound alone. Whoever goes on
+            # with the task has to know all that was said.
+            if not FILLER.match(bare(text)):
+                self.said = text.strip()
+                self.request = self._cut_into(late[1], self.said) if late[1] else self.said
+                if len(bare(text)) >= len(bare(late[2])) + 4:  # more than a word corrected
+                    self.log(f"realtime: the caption came late: {text!r}")
+                    self.news += 1
+                    self.recheck = bool(late[1])
+            if not late[2]:
+                return
 
         async def check() -> None:
             await asyncio.sleep(1.2)
@@ -1596,6 +1635,7 @@ class RealtimeFront:
                 # model's first reaction is carried out, and sets it right if needed.
                 self.request = self._cut_into(self.set_aside.get("request"), self.said)
                 self.recheck = True
+            self.untold = (self.turn, str((self.set_aside or {}).get("request") or ""), self.said)
             self.by_voice = True
             self._head_start()
             # The caption recognizer knows the user's contacts, apps and on-screen
@@ -1605,7 +1645,11 @@ class RealtimeFront:
                 "type": "message", "role": "user", "content": [{"type": "input_text", "text":
                     f"（这句话的语音识别字幕：「{self.caption().strip()}」。字幕对人名、App 名、专有名词和要输入的原话更准，"
                     "和你听到的不一致时以字幕为准；字幕明显不通顺时以你听到的为准；屏幕上有念法一样的写法时以屏幕为准。要输入的内容照字幕原话写，不要自己加字改字。）"}]}))
-        asyncio.create_task(self.hands.status("thinking", self.caption() or "…", []))
+        elif not mine:
+            # The caption is late, and the one we hold is of an earlier sentence.
+            old = str((self.set_aside or {}).get("request") or "")
+            self.untold, self.request, self.said = (self.turn, old, ""), old, ""
+        asyncio.create_task(self.hands.status("thinking", (self.caption() if mine else "") or "…", []))
         await self._ask_when_free()
 
     async def _ask_when_free(self) -> None:
