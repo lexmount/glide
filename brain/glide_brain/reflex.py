@@ -39,15 +39,16 @@ move X Y
 drag X Y X Y
 key NAME (a letter, a digit, space, enter, left, right, up, down)
 hold NAME (keep this key down until your next answer; an answer without hold lets go; two keys at once: hold NAME+NAME)
-X and Y go from 0 to 1000 across and down the picture. Only act on what is in this picture. If nothing is to be done right now, answer: none
+X and Y go from 0 to 1000 across and down the picture. Only act on what is in this picture. when X Y reaches X Y key NAME (something is on its way: this presses the key, or clicks with "click" instead of "key NAME", at the moment the thing now at the first place gets to the second; use this whenever the right moment matters, one line per thing on its way)
+If nothing is to be done right now, answer: none
 If the picture is about something else than what to do above, answer: stuck"""
-LINE = re.compile(r"^\W*(click|move|drag|key|hold|none|stuck)\b[\s:(]*(.*)$", re.I)
+LINE = re.compile(r"^\W*(click|move|drag|key|hold|when|none|stuck)\b[\s:(]*(.*)$", re.I)
 
 
 class Eyes:
     """Watches the window as a small grey picture and follows what was pointed at."""
 
-    COLS, R = 360, 5  # cells across; half the size of the patch that is followed
+    COLS = 360  # cells across
 
     def __init__(self, front):
         self.front, self.rect = front, None
@@ -68,24 +69,59 @@ class Eyes:
     def follow(self, at: list[float], since: float, lead: float = 0.04) -> list[float] | None:
         """Where the thing that was at `at` in the picture of `since` will be
         in `lead` seconds. None when it is gone."""
+        got = self.track(at, since)
+        if not got:
+            return None
+        (x, y), (vx, vy), t = got
+        ahead = time.perf_counter() - t + lead if vx or vy else 0
+        return [x + vx * ahead, y + vy * ahead]
+
+    def arrives(self, at: list[float], since: float, to: list[float]) -> float | None:
+        """When (perf_counter) the thing now at `at` is nearest to `to`, if it
+        is heading there. None when it is gone, still, or going elsewhere."""
+        got = self.track(at, since)
+        if not got:
+            return None
+        (x, y), (vx, vy), t = got
+        speed = math.hypot(vx, vy)
+        if speed < 20:
+            return None
+        dx, dy = to[0] - x, to[1] - y
+        along = (dx * vx + dy * vy) / speed
+        aside = abs(dx * vy - dy * vx) / speed
+        return t + along / speed if aside < max(40, 0.35 * abs(along)) else None
+
+    def track(self, at: list[float], since: float) -> tuple[tuple, tuple, float] | None:
+        """(where it is, how fast it goes, when that was); None when it is gone."""
         frames = [f for f in self.seen if f[0] >= since - 0.08]
+        here = ((at[0], at[1]), (0.0, 0.0), time.perf_counter())
         if len(frames) < 2 or not self.rect:
-            return at
+            return here
         n = min(range(len(frames)), key=lambda k: abs(frames[k][0] - since))
         cell, cols, rows = self.rect[2] / self.COLS, self.COLS, len(frames[0][1]) // self.COLS
         x0, y0 = (at[0] - self.rect[0]) / cell, (at[1] - self.rect[1]) / cell
-        spots = [(dx, dy) for dy in range(-self.R, self.R + 1) for dx in range(-self.R, self.R + 1)
-                 if (dx + dy) % 2 == 0 and dx * dx + dy * dy <= self.R * self.R + 1]
+        x, y, spots, was = int(x0), int(y0), [], None
 
         def look(g: bytes, x: int, y: int) -> list[int] | None:
-            if not (self.R <= x < cols - self.R and self.R <= y < rows - self.R):
+            if not (size <= x < cols - size and size <= y < rows - size):
                 return None
             return [g[(y + dy) * cols + x + dx] for dx, dy in spots]
-        x, y = int(x0), int(y0)
-        was = look(frames[n][1], x, y)
+        for size in (5, 9, 13):
+            # Big enough to show an edge both ways: the middle of a plain thing
+            # looks the same a little to the side.
+            step = 1 if size == 5 else 2
+            spots = [(dx, dy) for dy in range(-size, size + 1, step) for dx in range(-size, size + 1, step)
+                     if dx * dx + dy * dy <= size * size + 1 and (step == 2 or (dx + dy) % 2 == 0)]
+            now = look(frames[n][1], x, y)
+            if now is None:
+                break
+            was, kept = now, (size, spots)
+            slips = [look(frames[n][1], x + dx, y + dy) for dx, dy in ((2, 0), (0, 2), (-2, 0), (0, -2))]
+            if all(o and sum(abs(a - b) for a, b in zip(was, o)) > 5 * len(was) for o in slips):
+                break
         if was is None or max(was) - min(was) < 14:
-            return at  # at the edge, or nothing to tell it by
-
+            return here  # at the edge, or nothing to tell it by
+        size, spots = kept  # (a bigger one may not have fitted)
         def unlike(g: bytes, x: int, y: int, best: float) -> float:
             now = look(g, x, y)
             if now is None:
@@ -121,9 +157,11 @@ class Eyes:
             return None
         t, x, y = path[-1]
         if (x, y) == (path[0][1], path[0][2]) and max(abs(v[0]), abs(v[1])) < 8:
-            return at
-        ahead = time.perf_counter() - t + lead
-        return [self.rect[0] + (x + x0 % 1 + v[0] * ahead) * cell, self.rect[1] + (y + y0 % 1 + v[1] * ahead) * cell]
+            return here
+        if len(path) > 4:  # the speed over the last third of a second, cells being coarse
+            back = next((q for q in reversed(path[:-1]) if t - q[0] >= 0.35), path[0])
+            v = ((x - back[1]) / (t - back[0]), (y - back[2]) / (t - back[0]))
+        return ((self.rect[0] + (x + x0 % 1) * cell, self.rect[1] + (y + y0 % 1) * cell), (v[0] * cell, v[1] * cell), t)
 
 
 class Reflex:
@@ -139,6 +177,7 @@ class Reflex:
         self.ms: collections.deque = collections.deque(maxlen=20)  # picture to action
         self.looks = self.acts = self.gone = self.stuck = 0
         self.lock = asyncio.Lock()  # one pair of hands
+        self.armed: list[tuple] = []  # (when, what, task): waiting for something to arrive
         self.last_seen: tuple[float, dict] | None = None  # the last picture that was still about the task
         self.fails = 0
 
@@ -168,7 +207,7 @@ class Reflex:
                         task.add_done_callback(flying.discard)
                 await asyncio.sleep(max(0.02, every - (time.perf_counter() - t0)))
         finally:
-            for t in (eyes, *flying):
+            for t in (eyes, *flying, *(x[2] for x in self.armed)):
                 t.cancel()
             await asyncio.shield(self._let_go())
 
@@ -226,6 +265,9 @@ class Reflex:
             if n < self.applied:  # a newer look got there first
                 return None
             self.applied = n
+            if kind == "when":
+                self._arm(rest, t0, shot)
+                return None
             if kind == "hold":
                 keys = list(dict.fromkeys(re.findall(r"[a-z0-9]+", rest.lower())))[:3]
                 if {"left", "right"} <= set(keys) or {"up", "down"} <= set(keys):
@@ -275,6 +317,36 @@ class Reflex:
                 await self.hands.act({"op": "drag", "path": pts, "step_us": 1500})
             self._note(kind, at, t0, {"click": "点击", "move": "移到", "drag": "划过"}[kind] + f" ({v[0]:.0f}, {v[1]:.0f})")
         return None
+
+    def _arm(self, rest: str, t0: float, shot: dict) -> None:
+        """Do something at the moment a thing gets somewhere."""
+        m = re.match(r"\D*([\d.]+)[ ,]+([\d.]+)\D+([\d.]+)[ ,]+([\d.]+)\W*(key\W+(\w+|[^\s\w])|click)", rest, re.I)
+        if not m:
+            return
+        w, h, k = shot["width"], shot["height"], shot["pt_per_px"]
+        a, b = ([shot["origin_x"] + float(m[i]) / 1000 * w * k, shot["origin_y"] + float(m[i + 1]) / 1000 * h * k] for i in (1, 3))
+        due = self.eyes.arrives(a, t0, b)
+        now = time.perf_counter()
+        if due is None or not now - 0.03 < due < now + 2.5:
+            self.gone += 1
+            return
+        what = (m[6] or "").lower() if m[5].lower().startswith("key") else "click"
+        # The same arrival, seen in several pictures: the newest estimate counts.
+        for old in [x for x in self.armed if x[1] == what and abs(x[0] - due) < 0.16]:
+            old[2].cancel()
+            self.armed.remove(old)
+        if any(k2 in ("key", "click") and (w2 == what or what == "click") and abs(when - due) < 0.16 for when, k2, w2, _ in self.did):
+            return  # just done
+
+        async def go() -> None:
+            await asyncio.sleep(max(0, due - 0.03 - time.perf_counter()))
+            self.armed[:] = [x for x in self.armed if x[2] is not asyncio.current_task()]
+            if what == "click":
+                await self.hands.act({"op": "click", "x": b[0], "y": b[1], "quick": True})
+            else:
+                await self.hands.act({"op": "key", "combo": what, **self._where()})
+            self._note("click" if what == "click" else "key", b if what == "click" else what, t0, f"等它到位再{'点' if what == 'click' else '按 ' + what}")
+        self.armed.append((due, what, asyncio.create_task(go())))
 
     def _where(self) -> dict:
         return {"expect_pid": self.front.work_pid} if self.front.work_pid else {}
