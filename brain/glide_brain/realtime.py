@@ -332,7 +332,7 @@ class RealtimeFront:
 {"type": "copy_window", "app": "App 名"}（把它的窗口截图放进剪贴板）
 {"type": "wait", "ms": 500}
 {"type": "repeat", "do": {"type": "click", "id": 3}, "every_ms": 800, "times": 20}（匀速重复同一个点击或按键，由本机连着做，中间不用你看。times 是总次数；要一直做到用户另有吩咐或画面变了，就不给 times。它做的同时你会隔几秒看一次：还要继续就原样再给一个 repeat，该停或该换就给别的动作。放在 actions 最后。会发送、删除、付款的不能用。）
-{"type": "reflex", "do": "…"}（交给快手。画面自己一直在动、慢半拍就错过的事，你每看一次要好几秒，来不及；快手每秒看几次、看到就动手，但不会推理，也记不住前一刻看到的，只看得到 do 和画面。do 用英文写一两句：看到什么样的东西就做什么（点哪里、按哪个键、按住哪个键、鼠标移到哪），什么绝不能碰，样子和按键写具体；不要写坐标，它自己会看，坐标系也和你的不同。目标会动也不用你操心，本机会跟着它；要卡准时机的（某个东西到某处的一刻按键或点击），在 do 里写明是什么东西、到哪里、按什么，本机会算好时间。它做的同时你会隔几秒看一次：还要它做就再给一个 reflex，规则管用就原样照抄，只有看得出是规则的问题才改；要换做法或已经做完就给别的动作，它会立刻停手。放在 actions 最后。会发送、删除、付款的界面不要用。）
+{"type": "reflex", "do": "…", "use": ["hold", "key"], "press": []}（交给快手。use 是它可以用的动作，只列这件事真正用得到的：click 点、drag 按住划、move 移鼠标、key 按一下键、hold 按住键；没列的它做不了。press 是允许它点的按钮、链接等控件的编号，没列的控件它点不了，画面里画出来的东西不用列。画面自己一直在动、慢半拍就错过的事，你每看一次要好几秒，来不及；快手每秒看几次、看到就动手，但不会推理，也记不住前一刻看到的，只看得到 do 和画面。do 用英文写一两句：看到什么样的东西就做什么（点哪里、按哪个键、按住哪个键、鼠标移到哪），什么绝不能碰，样子和按键写具体；不要写坐标，它自己会看，坐标系也和你的不同。目标会动也不用你操心，本机会跟着它；要卡准时机的（某个东西到某处的一刻按键或点击），在 do 里写明是什么东西、到哪里、按什么，本机会算好时间。它做的同时你会隔几秒看一次：还要它做就再给一个 reflex，规则管用就原样照抄，只有看得出是规则的问题才改；要换做法或已经做完就给别的动作，它会立刻停手。放在 actions 最后。会发送、删除、付款的界面不要用。）
 {"type": "done", "say": "告诉用户的话"}
 {"type": "fail", "say": "一句话说为什么做不成"}
 
@@ -669,7 +669,7 @@ class RealtimeFront:
         except ValueError as exc:
             self.notes.append(f"{kind}：{exc}，没有执行")
             return False, None
-        self.hands_free, self.going = hand, hand.act if kind == "repeat" else act
+        self.hands_free, self.going = hand, hand.act
         self.log(f"realtime: fast hands: {hand.do[:300]!r}")
         await self.hands.status("acting", hand.do if kind == "repeat" else "盯着画面，看到就动手…", self.steps)
         if not self.t_first_action:
@@ -703,8 +703,11 @@ class RealtimeFront:
                 if nxt.get("type") == kind and (kind == "reflex" or hand.same(nxt)):
                     if not hand.same(nxt):
                         self.log(f"realtime: fast hands, new rules: {str(nxt.get('do'))[:300]!r}")
-                        hand.rules(nxt)
-                        self.going = nxt
+                        try:
+                            hand.rules(nxt)
+                        except ValueError as exc:
+                            self.notes.append(f"{kind}：{exc}，还按原来的做")
+                        self.going = hand.act
                     continue
                 if kind == "repeat" and all(x.get("type") == "wait" for x in acts):
                     continue  # waiting, or nothing to say: it goes on

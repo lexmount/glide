@@ -32,16 +32,38 @@ from . import config
 
 PROMPT = """You are the fast hands of an agent that operates this computer. Look at the picture and act at once. Never explain.
 What to do: {do}
-Point at things where they are in the picture; if they move, that is taken care of.
-Answer with one line per action, at most {most}, most urgent first:
-click X Y
-move X Y
-drag X Y X Y
-key NAME (a letter, a digit, space, enter, left, right, up, down)
-hold NAME (keep this key down until your next answer; an answer without hold lets go; two keys at once: hold NAME+NAME)
-X and Y go from 0 to 1000 across and down the picture. Only act on what is in this picture. when X Y reaches X Y key NAME (something is on its way: this presses the key, or clicks with "click" instead of "key NAME", at the moment the thing now at the first place gets to the second; use this whenever the right moment matters, one line per thing on its way)
+{point}Answer with one line per action, at most {most}, most urgent first. A line is only one of these, with nothing after it:
+{ways}
 If nothing is to be done right now, answer: none
 If the picture is about something else than what to do above, answer: stuck"""
+POINT = ("Point at things where they are in the picture; if they move, that is taken care of. "
+         "X and Y go from 0 to 1000 across and down the picture.\n")
+WAYS = {
+    "click": "click X Y",
+    "move": "move X Y",
+    "drag": "drag X Y X Y",
+    "key": "key NAME",
+    "hold": "hold NAME",
+}
+KEYS = "NAME is a letter, a digit, space, enter, left, right, up or down.\n"
+HOLD = "hold keeps the key down until your next answer; an answer without hold lets go. Two keys at once: hold NAME+NAME\n"
+WHEN = ("when X1 Y1 reaches X2 Y2 {then}\n(for something on its way: X1 Y1 is where it is now, X2 Y2 is where it has to be; the "
+        "action is done at the moment it gets there. Use it whenever the right moment matters, always with both places, "
+        "one line per thing on its way.)\n")
+# What a person would press on purpose. The fast hands leave these alone unless they were named to them.
+CONTROL = re.compile(r"Button|Link|MenuItem|Tab|CheckBox|Slider|ComboBox|Triangle|Icon|TextField|TextArea|SearchField|按钮|链接|输入框|下拉框")
+
+
+def prompt(do: str, use: list[str], most: int = 4) -> str:
+    """Only the ways it may act are in it: what is not offered is hardly ever tried."""
+    then = [w for k, w in (("key", "key NAME"), ("click", "click")) if k in use]
+    ways = "\n".join(WAYS[k] for k in WAYS if k in use) + "\n" + "".join(WHEN.format(then=w) for w in then[:1])
+    if len(then) > 1:
+        ways += "when X1 Y1 reaches X2 Y2 click\n"
+    ways += (KEYS if {"key", "hold"} & set(use) else "") + (HOLD if "hold" in use else "")
+    return PROMPT.format(do=do, most=most, ways=ways.strip(), point=POINT if set(use) - {"hold"} else "")
+
+
 LINE = re.compile(r"^\W*(click|move|drag|key|hold|when|none|stuck)\b[\s:(]*(.*)$", re.I)
 
 
@@ -170,6 +192,13 @@ class Reflex:
         self.http = httpx.AsyncClient(timeout=6, trust_env=False)
         self.key = config.secret(spec["key"])
         self.do = ""
+        self.act: dict = {}
+        self.use: list[str] = list(WAYS)  # the ways it may act
+        self.obs: dict = front.obs or {}
+        self.may: set[tuple] = set()  # (role, name) of the controls it may press
+        self.off_limits: dict[tuple, list[float]] = {}  # the others that are there, and where: x, y, w, h
+        self.met: dict[tuple, list[float]] = {}  # controls seen since, not yet known to be there to stay
+        self.kept_off: collections.Counter = collections.Counter()  # what it wanted to press and was not let
         self.eyes = Eyes(front)
         self.applied = 0  # the newest look acted on
         self.did: collections.deque = collections.deque(maxlen=60)  # (when, kind, where or which, label)
@@ -182,8 +211,29 @@ class Reflex:
         self.fails = 0
 
     def rules(self, act: dict) -> None:
-        self.do = str(act.get("do") or "")[:900]
+        self.do = str(act.get("do") or self.do)[:900]
+        use = act.get("use") if isinstance(act.get("use"), list) else None
+        if use is not None:
+            keys = {"key", "hold"} if {"key", "hold"} & set(map(str, use)) else set()  # one is as harmless as the other
+            self.use = [k for k in WAYS if k in use or k in keys]
+            if not self.use:
+                raise ValueError("use 里没有可用的动作")
+        if isinstance(act.get("press"), list):
+            named = {tuple(x) for x in act["press"] if isinstance(x, (list, tuple)) and len(x) == 2}  # (taken up again later)
+            self.may = named | {(e.get("role"), e.get("name")) for e in self.obs.get("elements") or [] if e.get("id") in act["press"]}
+        self.act = {**act, "do": self.do, "use": self.use, "press": [list(x) for x in self.may]}
+        self.off_limits = {k: v for k, v in {**self._controls(self.obs), **self.off_limits}.items() if k[:2] not in self.may}
         self.stuck = 0
+
+    @staticmethod
+    def _controls(obs: dict) -> dict[tuple, list[float]]:
+        """(role, name, which of those with that name): x, y, w, h."""
+        out: dict[tuple, list[float]] = {}
+        for e in obs.get("elements") or []:
+            if e.get("name") and not e.get("off") and CONTROL.search(str(e.get("role"))):
+                n = sum(1 for k in out if k[:2] == (e.get("role"), e["name"]))
+                out[(e.get("role"), e["name"], n)] = [float(e["x"]), float(e["y"]), float(e.get("w") or 60), float(e.get("h") or 28)]
+        return out
 
     async def run(self) -> None:
         """Look and act until cancelled, or until the picture is something else."""
@@ -217,7 +267,7 @@ class Reflex:
             await self.hands.act({"op": "hold", "keys": []})
 
     async def _look(self, n: int, t0: float, shot: dict) -> None:
-        content = [{"type": "text", "text": PROMPT.format(do=self.do, most=4)},
+        content = [{"type": "text", "text": prompt(self.do, self.use)},
                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}}]
         body = {"model": self.spec["model"], "stream": True, "max_tokens": 90, "temperature": 0,
                 "messages": [{"role": "user", "content": content}], **self.spec.get("extra", {})}
@@ -261,6 +311,9 @@ class Reflex:
         if not m or n < self.applied or m[1].lower() in ("none", "stuck"):
             return None
         kind, rest = m[1].lower(), m[2]
+        if kind != "when" and kind not in self.use:
+            self.kept_off[kind] += 1
+            return None
         async with self.lock:
             if n < self.applied:  # a newer look got there first
                 return None
@@ -298,10 +351,7 @@ class Reflex:
                     return None
                 if self._repeats("click", at, t0):
                     return None
-                name = self._named(at)
-                if name:
-                    self.log(f"reflex: will not click {name!r}")
-                    self.stuck = 3
+                if self._keep_off(at):
                     return None
                 await self.hands.act({"op": "click", "x": at[0], "y": at[1], "quick": True})
             elif kind == "move":
@@ -314,6 +364,8 @@ class Reflex:
                     self.gone += 1
                     return None
                 pts = [[q[0] + now[0] - mid[0], q[1] + now[1] - mid[1]] for q in pts]
+                if self._keep_off(pts[0]):
+                    return None
                 await self.hands.act({"op": "drag", "path": pts, "step_us": 1500})
             self._note(kind, at, t0, {"click": "点击", "move": "移到", "drag": "划过"}[kind] + f" ({v[0]:.0f}, {v[1]:.0f})")
         return None
@@ -331,6 +383,11 @@ class Reflex:
             self.gone += 1
             return
         what = (m[6] or "").lower() if m[5].lower().startswith("key") else "click"
+        if ("click" if what == "click" else "key") not in self.use:
+            self.kept_off["click" if what == "click" else "key"] += 1
+            return
+        if what == "click" and self._keep_off(b):
+            return
         # The same arrival, seen in several pictures: the newest estimate counts.
         for old in [x for x in self.armed if x[1] == what and abs(x[0] - due) < 0.16]:
             old[2].cancel()
@@ -357,8 +414,7 @@ class Reflex:
         self.acts += 1
         self.ms.append((now - t0) * 1000)
         self.front.t_last_act = now
-        if self.acts <= 12 or self.acts % 10 == 0:
-            self.log(f"reflex: {label}, {(now - t0) * 1000:.0f} ms after the picture")
+        self.log(f"reflex: {label}, {(now - t0) * 1000:.0f} ms after the picture")
 
     def _repeats(self, kind: str, what, t0: float) -> bool:
         """Was this already done, and the picture taken before it could show?"""
@@ -366,6 +422,20 @@ class Reflex:
             if when + 0.12 < t0:
                 return False
             if k == kind and (w == what if kind == "key" else math.dist(w, what) < 45):
+                return True
+        return False
+
+    def _keep_off(self, at: list[float]) -> bool:
+        """Is there a control here that the fast hands were not told to press?"""
+        name = self._named(at)
+        if name:  # what cannot be taken back is not for them at all
+            self.log(f"reflex: will not click {name!r}")
+            self.stuck = 3
+            return True
+        for (_, name, _), (x, y, w, h) in self.off_limits.items():
+            if abs(at[0] - x) <= w / 2 + 3 and abs(at[1] - y) <= h / 2 + 3:
+                self.kept_off[name] += 1
+                self.log(f"reflex: not told to press {name!r}, left alone")
                 return True
         return False
 
@@ -378,10 +448,24 @@ class Reflex:
         return None
 
     def same(self, act: dict) -> bool:
-        return str(act.get("do") or "") in ("", self.do)
+        press = {(e.get("role"), e.get("name")) for e in self.obs.get("elements") or [] if e.get("id") in (act.get("press") or [])}
+        return (str(act.get("do") or "") in ("", self.do) and act.get("use", self.use) == self.use
+                and ("press" not in act or press == self.may))
 
     def relocate(self, obs: dict) -> None:
-        pass  # it finds things by looking
+        """What it points at it finds by looking; the controls it must leave
+        alone may have moved. One that has come up since counts when it is
+        still in the same place at the next look: until then it may be the very
+        thing to be caught."""
+        if not obs.get("elements"):
+            return
+        self.obs, there = obs, self._controls(obs)
+        for k, v in there.items():
+            if k[:2] not in self.may and (k in self.off_limits or self.met.get(k) == v):
+                self.off_limits[k] = v
+        # Gone only when missing twice: now and then a reading comes back short.
+        self.off_limits = {k: v for k, v in self.off_limits.items() if k in there or k in self.met}
+        self.met = there
 
     def report(self) -> str:
         """What the fast hands have been doing, for the strong model."""
@@ -389,7 +473,9 @@ class Reflex:
         last = [f"{now - when:.1f} 秒前 {label}" for when, _, _, label in list(self.did)[-8:]]
         late = sum(self.ms) / len(self.ms) if self.ms else 0
         return (f"看了 {self.looks} 次，动手 {self.acts} 次（从看到到动手平均 {late / 1000:.1f} 秒），"
-                f"{self.gone} 次因为目标已经不在而没动。最近：" + ("；".join(last) or "还没动过手"))
+                f"{self.gone} 次因为目标已经不在而没动。"
+                + (f"没让它做的：{'、'.join(f'{k} ×{n}' for k, n in self.kept_off.most_common(4))}。" if self.kept_off else "")
+                + "最近：" + ("；".join(last) or "还没动过手"))
 
 
 class Repeat:
