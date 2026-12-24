@@ -4,7 +4,8 @@
 
 ## 成绩
 
-**说话打断它，它分得清该停还是该继续：Cekura 上做对 94.0%，高于 Skydive 的 88.1% 和 Freefall 的 67.9%。**
+- **听得懂打断**：做到一半被打断，Glide 在 Cekura 上做对 94.0%，高于 Skydive 的 88.1% 和 Freefall 的 67.9%。
+- **跟得上画面**：50 款限时网页游戏（Game Bench），Glide 在 8 款产品里排第二，仅次于 Skydive。
 
 | 测什么 | 评测 | 题数 | Glide | Skydive | Freefall |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -13,15 +14,28 @@
 | 　其中：只是附和，接着做 | | 45 | **97.8%** | **97.8%** | 77.8% |
 | 做到一半被打断 | Full-Duplex-Bench | 498 | 正式测试中 | **95.4%** | 75.3% |
 | 网页任务，打字和语音 | MiniWoB++ | 260 | 80.8% | **86.9%** | 63.1% |
-| 限时网页游戏 | Game Bench | 50 | 42.3 分，过 17 款 | **73.4 分，过 36 款** | – |
+| 限时网页游戏 | Game Bench | 50 | 37.2 分 | **73.4 分** | 11.2 分 |
 
-前三项评测用 [LiveStage](https://github.com/lexmount/livestage) 跑，Skydive 和 Freefall 的数字取自它的公开成绩。看这些数字时请留意：
+Game Bench 完整排名（满分 100）：
 
-- **成绩来自不同版本的 Glide**：Cekura 是发布版 `41dcca4`，MiniWoB++ 是 `6d9938d`，Game Bench 是 `f2d695b`。发布版沿用了 `f2d695b` 的快速反应部分并加了修复，但没有完整跑过 Game Bench。中间的 `8049488` 跑过一场，37.2 分、过 14 款，它的改动大多已撤回。
-- **Game Bench 上的 Skydive** 用的是题库页面收录的官方成绩（局面 1，中文页面，没有公布版本）。
-- **题目是熟悉的**：Cekura 的 84 题，旧版本完整跑过两遍（44 和 49 题通过），开发时分析过失败的题。MiniWoB++ 也用其他随机种子练习过。
-- **反应比 Skydive 慢**：Cekura 里从用户开口到改做正确动作，Glide 中位数 5.3 秒，Skydive 2.8 秒。
-- LiveStage 和 Glide 都由 Lexmount 开发。每题只计一次成绩，各产品的测试机器不完全相同，差距很小时不要过度解读。
+| 产品 | 主要模型 | 得分 | 通关 |
+| --- | --- | ---: | ---: |
+| Skydive | 未公布 | 73.4 | 36/50 |
+| **Glide** | gpt-realtime-2.1 | **37.2** | **14/50** |
+| NanoSkydive | gpt-6.1-terra | 23.9 | 8/50 |
+| Opensky | gpt-6.1-terra | 20.1 | 8/50 |
+| Freefall | gpt-6-luna | 11.2 | 3/50 |
+| Open Skydive | gpt-6-luna | 7.8 | 3/50 |
+| DeskDive | deepseek-v4.1-flash | 3.3 | 0/50 |
+| MiniSkydive | deepseek-v4.1-flash | 0.4 | 0/50 |
+
+数据来源：[LiveStage](https://livestage.lexmount.io/)（前三项评测）和 [Game Bench](https://github.com/waple0820/skydive-game-bench)，截至 2026 年 12 月 24 日。看这些数字时请留意：
+
+- **各项成绩来自不同版本的 Glide**。Cekura 测的是当前发布版。MiniWoB++ 和 Game Bench 测的是更早的版本，发布版没有完整重跑过这两项。
+- **Game Bench 那场有 6 款以“放弃”结束**，其中 2 款查到是误点，其余原因不明。发布版已经拦住这类误点，并把快速反应部分换回了更早的版本，那一版在另一台 Mac 上得过 42.3 分、过 17 款。
+- **题目不是第一次见**。Glide 的旧版本完整跑过两遍 Cekura（84 题先后通过 44 和 49 题），开发时分析过失败的题；MiniWoB++ 用其他随机种子练习过；开发时也读过 Game Bench 的部分运行日志，其中一场很可能用的就是正式局面。
+- **反应比 Skydive 慢**。Cekura 里从用户开口到改做正确动作，Glide 的中位数是 5.3 秒，Skydive 是 2.8 秒。
+- LiveStage 和 Glide 都由 Lexmount 开发。各家的模型和测试机器不同，Game Bench 每家只算一场，其中几家分两段打完；差距不能只归因于产品本身。
 
 ## 它怎么工作
 
