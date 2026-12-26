@@ -181,6 +181,8 @@ class RealtimeFront:
         self.going: dict | None = None  # what they were told, to go on after a nod from the user
         self.parting: tuple[float, dict] | None = None  # what the fast hands saw last, for the next look
         self.stirs = False  # the screen kept moving by itself during the last look
+        self.lag = 0.0  # how long this screen took to answer lately, if it answers late (seconds)
+        self.answered = False  # the last action did work, seen only during the look after it
         self.said = ""  # the last sentence heard
         self.verdict: asyncio.Task | None = None  # the strong model's look at that
         self.recheck = False  # something was said in the middle of the task: look at once
@@ -416,7 +418,7 @@ class RealtimeFront:
         at_look = await self._grid(240, rect)
         look = asyncio.create_task(self._think(goal))
         try:
-            t0, last, changed = time.perf_counter(), at_look, 0.0
+            t0, last, changed, first = time.perf_counter(), at_look, 0.0, 0.0
             moves = grids = 0
             while at_look and time.perf_counter() - t0 < 3:
                 done, _ = await asyncio.wait({look}, timeout=0.25)
@@ -426,12 +428,14 @@ class RealtimeFront:
                 grids += 1
                 if self._moved(last, now, 24) > 12:  # more than a clock or a cursor
                     changed = time.perf_counter()
+                    first = first or changed
                     moves += 1
                 elif changed and time.perf_counter() - changed >= 0.4:
                     if self._moved(at_look, now, 24) > 12 and not look.done():
                         look.cancel()
                         self.looks -= 1
                         self.log("realtime: the screen moved on, looking again")
+                        self._answered_late(first - self.t_last_act)
                         look = asyncio.create_task(self._think(goal))
                     break
                 last = now
@@ -440,6 +444,16 @@ class RealtimeFront:
         except asyncio.CancelledError:
             look.cancel()
             raise
+
+    def _answered_late(self, after: float) -> None:
+        """The screen changed only `after` seconds after the last action. Expect
+        that of the next ones, and take back that this one had no effect."""
+        if after > 2.5:
+            return  # something else going on, or a page that loads: no measure of the next click
+        self.lag = max(self.lag, after)
+        if self.no_use and self.notes and "画面没有任何变化" in self.notes[-1]:
+            self.notes[-1] = f"{self.no_use}：成功，画面过了一会儿才变"
+            self.no_use, self.answered = "", True
 
     def _heard_as(self) -> str:
         """What a spoken request must be labelled with: it is a transcript, and
@@ -557,7 +571,8 @@ class RealtimeFront:
         circles (the same actions on the same screen again and again)."""
         dead: list[str] = []
         ahead, self.ahead = self.ahead, None
-        idle, seen, t0, then = 0, {}, time.perf_counter(), first
+        idle, seen, t0, then, doubt = 0, {}, time.perf_counter(), first, ""
+        self.answered = False
         if first and ahead:
             if self.recheck:  # it is already looking at what the user said in the middle
                 self.verdict = ahead
@@ -591,6 +606,11 @@ class RealtimeFront:
                 acts = await self._think_fresh(goal)
             if self.news != self.seen_news:  # more was said while it looked
                 acts = await self._think_fresh(goal)
+            if self.answered:
+                self.answered, idle = False, 0
+                if doubt in dead:
+                    dead.remove(doubt)
+            doubt = ""
             if not acts:
                 self.notes.append("（没有给出动作）")
                 continue
@@ -644,6 +664,7 @@ class RealtimeFront:
                     idle = 0
                 if bad and not (again and note.startswith("已执行")):
                     dead.append(sig)
+                    doubt = sig
                     break  # what follows assumed this worked
                 if self.held:
                     break  # look at where the thing is before letting go
@@ -917,6 +938,8 @@ class RealtimeFront:
             await self._settle(2.5, close=True)  # it glides to a stop, maybe in a small box
         elif op["op"] not in ("type", "mark", "capture_window") and op.get("combo") not in ("esc", "escape"):
             await self._settle(0.8)
+        if before and op["op"] in ("click", "press", "double", "right", "key", "scroll"):
+            await self._late(before, rect)
         note, dead = await self._effect(op, r, before, rect)
         if self.held:
             note, dead = ("还按着没松手：拖着的东西没有跟到指针（红十字）这里。看清它现在在哪，用 "
@@ -955,6 +978,26 @@ class RealtimeFront:
             if cur is None or 0 <= self._moved(prev, cur) <= still:
                 return
             prev = cur
+
+    async def _late(self, before: bytes, rect: list[float] | None) -> None:
+        """Some screens answer late: a remote desktop, a page that asks its
+        server first. That nothing has changed yet does not say that nothing
+        will, so give it a moment; and where the answer came late before, wait
+        for it as long as it took then."""
+        now = await self._grid(240, rect)
+        same = self._moved(before, now) == 0
+        wait = min(2.5, max(1.2 if same else 0.0, self.lag * 1.3))
+        if not now or not wait or (self.stirs and not same):
+            return
+        while time.perf_counter() - self.t_last_act < wait:
+            await asyncio.sleep(0.05)
+            cur = await self._grid(240, rect)
+            if self._moved(now, cur, 10 if same else 24) > (4 if same else 12):  # more than a cursor or a clock
+                self.lag = min(2.5, time.perf_counter() - self.t_last_act)
+                await self._settle(1.5)
+                return
+        if not same:  # it had answered at once
+            self.lag = self.lag / 2 if self.lag > 0.5 else 0.0
 
     def _win_rect(self) -> list[float] | None:
         f = self.obs.get("frame") or []
@@ -1158,7 +1201,7 @@ class RealtimeFront:
         self.task_open, self.set_aside = False, None
         self.steps, self.notes, self.request = [], [], ""
         self.items, self.obs_kept, self.obs_item = [], [], None
-        self.yielding, self.t_first_action, self.past = False, 0.0, []
+        self.yielding, self.t_first_action, self.past, self.lag = False, 0.0, [], 0.0
         if self.ws is not None:
             await self.ws.close()
 
