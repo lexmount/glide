@@ -183,6 +183,7 @@ class RealtimeFront:
         self.stirs = False  # the screen kept moving by itself during the last look
         self.lag = 0.0  # how long this screen took to answer lately, if it answers late (seconds)
         self.answered = False  # the last action did work, seen only during the look after it
+        self.faint = False  # all that came of the last click was a slight change, after a wait
         self.said = ""  # the last sentence heard
         self.verdict: asyncio.Task | None = None  # the strong model's look at that
         self.recheck = False  # something was said in the middle of the task: look at once
@@ -666,6 +667,9 @@ class RealtimeFront:
                     dead.append(sig)
                     doubt = sig
                     break  # what follows assumed this worked
+                if self.faint and kind == "click" and sum(x.get("type") not in ("wait", "done") for x in acts[n + 1:]) == 1:
+                    self.notes.append("（最后一步还没执行，先看清前面的有没有生效）")
+                    break
                 if self.held:
                     break  # look at where the thing is before letting go
                 if kind in ("drag", "draw") and any(x.get("type") not in ("drag", "draw", "done") for x in acts[n + 1:]):
@@ -938,9 +942,14 @@ class RealtimeFront:
             await self._settle(2.5, close=True)  # it glides to a stop, maybe in a small box
         elif op["op"] not in ("type", "mark", "capture_window") and op.get("combo") not in ("esc", "escape"):
             await self._settle(0.8)
+        self.faint = False
         if before and op["op"] in ("click", "press", "double", "right", "key", "scroll"):
-            await self._late(before, rect, op["op"] not in ("key", "scroll"))
+            pointed = op["op"] not in ("key", "scroll")
+            self.faint = not await self._late(before, rect, pointed) and pointed
         note, dead = await self._effect(op, r, before, rect)
+        self.faint = self.faint and not dead
+        if self.faint:
+            note = "画面只有很小的变化，可能只是鼠标停在上面的样子，看清楚有没有真的生效"
         if self.held:
             note, dead = ("还按着没松手：拖着的东西没有跟到指针（红十字）这里。看清它现在在哪，用 "
                           '{"type": "carry", "now": [它现在的中心 x, y], "to": [要它到的中心 x, y]} 继续带着走，可以多次；'
@@ -979,17 +988,18 @@ class RealtimeFront:
                 return
             prev = cur
 
-    async def _late(self, before: bytes, rect: list[float] | None, pointed: bool) -> None:
+    async def _late(self, before: bytes, rect: list[float] | None, pointed: bool) -> bool:
         """Some screens answer late: a remote desktop, a page that asks its
         server first. That nothing has changed yet does not say that nothing
         will, so give it a moment; and where the answer came late before, wait
         for it as long as it took then. A change well before that time, or a
-        small one away from the pointer, is only a sign that it is working on it."""
+        small one away from the pointer, is only a sign that it is working on it.
+        Returns False when it waited and nothing clear came."""
         now, due = await self._grid(240, rect), self.lag
         same = self._moved(before, now) == 0 or pointed and self._elsewhere(before, now, rect)
         wait = min(2.5, max(1.5 if same else 0.0, due * 1.3))
         if not now or not wait or (self.stirs and not same):
-            return
+            return True
         while (after := time.perf_counter() - self.t_last_act) < wait:
             await asyncio.sleep(0.05)
             cur = await self._grid(240, rect)
@@ -999,10 +1009,13 @@ class RealtimeFront:
                 if after > 0.4:
                     self.lag = after
                 await self._settle(1.5)
-                return
+                return True
             now = cur
-        if not same and self._moved(before, await self._grid(240, rect)) > 12:  # it had answered at once
+        if self._moved(before, await self._grid(240, rect), 24) <= 12:
+            return False
+        if not same:  # it had answered at once
             self.lag = due / 2 if due > 0.5 else 0.0
+        return True
 
     def _elsewhere(self, a: bytes | None, b: bytes | None, rect: list[float] | None) -> bool:
         """Only a few cells differ, and none near where the last pointer action landed."""
