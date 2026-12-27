@@ -1003,27 +1003,32 @@ class RealtimeFront:
         while (after := time.perf_counter() - self.t_last_act) < wait:
             await asyncio.sleep(0.05)
             cur = await self._grid(240, rect)
-            if self._moved(now, cur, 24) <= 12:
+            if self._slight(now, cur):
                 continue
             if after >= due * 0.6:
                 if after > 0.4:
                     self.lag = after
                 await self._settle(1.5)
-                return True
+                return not self._slight(before, await self._grid(240, rect))
             now = cur
-        if self._moved(before, await self._grid(240, rect), 24) <= 12:
+        if self._slight(before, await self._grid(240, rect)):
             return False
         if not same:  # it had answered at once
             self.lag = due / 2 if due > 0.5 else 0.0
         return True
 
+    def _slight(self, a: bytes | None, b: bytes | None) -> bool:
+        """No more of the window differs than a word appearing or a button
+        lighting up under the pointer (measured: 43 and 110 cells of 45000)."""
+        return self._moved(a, b, 24) <= 80 and self._moved(a, b) <= 250
+
     def _elsewhere(self, a: bytes | None, b: bytes | None, rect: list[float] | None) -> bool:
-        """Only a few cells differ, and none near where the last pointer action landed."""
+        """A slight change, and none of it near where the last pointer action landed."""
         if not a or not b or len(a) != len(b) or not rect or not self.last_point:
             return False
         cell, (px, py) = rect[2] / 240, self.last_point[:2]
         moved = [i for i, (x, y) in enumerate(zip(a, b)) if abs(x - y) > 10]
-        return len(moved) <= 40 and self._moved(a, b, 24) <= 12 and all(
+        return self._slight(a, b) and all(
             abs(rect[0] + (i % 240 + 0.5) * cell - px) > 40 or abs(rect[1] + (i // 240 + 0.5) * cell - py) > 40 for i in moved)
 
     def _win_rect(self) -> list[float] | None:
