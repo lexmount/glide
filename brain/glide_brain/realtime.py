@@ -939,7 +939,7 @@ class RealtimeFront:
         elif op["op"] not in ("type", "mark", "capture_window") and op.get("combo") not in ("esc", "escape"):
             await self._settle(0.8)
         if before and op["op"] in ("click", "press", "double", "right", "key", "scroll"):
-            await self._late(before, rect)
+            await self._late(before, rect, op["op"] not in ("key", "scroll"))
         note, dead = await self._effect(op, r, before, rect)
         if self.held:
             note, dead = ("还按着没松手：拖着的东西没有跟到指针（红十字）这里。看清它现在在哪，用 "
@@ -979,25 +979,39 @@ class RealtimeFront:
                 return
             prev = cur
 
-    async def _late(self, before: bytes, rect: list[float] | None) -> None:
+    async def _late(self, before: bytes, rect: list[float] | None, pointed: bool) -> None:
         """Some screens answer late: a remote desktop, a page that asks its
         server first. That nothing has changed yet does not say that nothing
         will, so give it a moment; and where the answer came late before, wait
-        for it as long as it took then."""
-        now = await self._grid(240, rect)
-        same = self._moved(before, now) == 0
-        wait = min(2.5, max(1.2 if same else 0.0, self.lag * 1.3))
+        for it as long as it took then. A change well before that time, or a
+        small one away from the pointer, is only a sign that it is working on it."""
+        now, due = await self._grid(240, rect), self.lag
+        same = self._moved(before, now) == 0 or pointed and self._elsewhere(before, now, rect)
+        wait = min(2.5, max(1.5 if same else 0.0, due * 1.3))
         if not now or not wait or (self.stirs and not same):
             return
-        while time.perf_counter() - self.t_last_act < wait:
+        while (after := time.perf_counter() - self.t_last_act) < wait:
             await asyncio.sleep(0.05)
             cur = await self._grid(240, rect)
-            if self._moved(now, cur, 10 if same else 24) > (4 if same else 12):  # more than a cursor or a clock
-                self.lag = min(2.5, time.perf_counter() - self.t_last_act)
+            if self._moved(now, cur, 24) <= 12:
+                continue
+            if after >= due * 0.6:
+                if after > 0.4:
+                    self.lag = after
                 await self._settle(1.5)
                 return
-        if not same:  # it had answered at once
-            self.lag = self.lag / 2 if self.lag > 0.5 else 0.0
+            now = cur
+        if not same and self._moved(before, await self._grid(240, rect)) > 12:  # it had answered at once
+            self.lag = due / 2 if due > 0.5 else 0.0
+
+    def _elsewhere(self, a: bytes | None, b: bytes | None, rect: list[float] | None) -> bool:
+        """Only a few cells differ, and none near where the last pointer action landed."""
+        if not a or not b or len(a) != len(b) or not rect or not self.last_point:
+            return False
+        cell, (px, py) = rect[2] / 240, self.last_point[:2]
+        moved = [i for i, (x, y) in enumerate(zip(a, b)) if abs(x - y) > 10]
+        return len(moved) <= 40 and self._moved(a, b, 24) <= 12 and all(
+            abs(rect[0] + (i % 240 + 0.5) * cell - px) > 40 or abs(rect[1] + (i // 240 + 0.5) * cell - py) > 40 for i in moved)
 
     def _win_rect(self) -> list[float] | None:
         f = self.obs.get("frame") or []
