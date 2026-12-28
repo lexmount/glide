@@ -1,28 +1,34 @@
-# Glide
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/results-dark.png">
+  <img alt="Glide: say it, and your Mac does it. Glide, Skydive and Freefall score 94.0%, 88.1% and 67.9% on Cekura, 84.7%, 95.4% and 75.3% on Full-Duplex-Bench, and 80.8%, 86.9% and 63.1% on MiniWoB++. On Game Bench, Glide ranks second of 8 products with 37.2 points, behind Skydive with 73.4." src="docs/results-light.png">
+</picture>
 
-用说话操作 Mac 的助手，思路对标 OpenAI Skydive：说话直接进实时模型（gpt-realtime），它一边听一边看屏幕（最新截图 + 界面元素清单），听懂要求并做第一步；一次做不完的，由看图更准的 `gpt-6.1-terra` 看着画面接着做完。执行到一半你开口说「不对 / 停 / 改成……」，它会马上停住听你说。
+Glide is an assistant that operates your Mac by voice, modelled on OpenAI Skydive. Your speech goes straight to a realtime model (gpt-realtime), which listens while it watches the screen (the latest screenshot plus a list of interface elements), works out what you want and takes the first step. If one step is not enough, `gpt-6.1-terra`, which reads images more precisely, watches the screen and finishes the job. Say "no", "stop" or "change that to…" halfway through, and Glide stops at once to listen.
 
-## 成绩
+## Results
 
-- **听得懂打断**：做到一半被打断，Glide 在 Cekura 上做对 94.0%，高于 Skydive 的 88.1% 和 Freefall 的 67.9%。题目更多的 Full-Duplex-Bench 上是 84.7%，高于 Freefall，低于 Skydive。
-- **跟得上画面**：50 款限时网页游戏（Game Bench），Glide 在 8 款产品里排第二，仅次于 Skydive。
+- **It understands interruptions.** When interrupted mid-task, Glide does the right thing 94.0% of the time on Cekura, ahead of Skydive (88.1%) and Freefall (67.9%). On the larger Full-Duplex-Bench it scores 84.7%, ahead of Freefall and behind Skydive.
+- **It keeps up with the screen.** On 50 timed browser games (Game Bench), Glide ranks second of 8 products, behind Skydive.
 
-| 测什么 | 评测 | 题数 | Glide | Skydive | Freefall |
+<details>
+<summary><b>All numbers</b></summary>
+
+| What is tested | Benchmark | Tasks | Glide | Skydive | Freefall |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 做到一半被打断 | Cekura | 84 | **94.0%** | 88.1% | 67.9% |
-| 　其中：该停时停下 | | 39 | **89.7%** | 76.9% | 56.4% |
-| 　其中：只是附和，接着做 | | 45 | **97.8%** | **97.8%** | 77.8% |
-| 做到一半被打断 | Full-Duplex-Bench | 498 | 84.7% | **95.4%** | 75.3% |
-| 　其中：该停时停下 | | 400 | 81.5% | **95.5%** | 71.8% |
-| 　其中：只是附和，接着做 | | 98 | **98.0%** | 94.9% | 89.8% |
-| 网页任务，打字和语音 | MiniWoB++ | 260 | 80.8% | **86.9%** | 63.1% |
-| 限时网页游戏 | Game Bench | 50 | 37.2 分 | **73.4 分** | 11.2 分 |
+| Interrupted mid-task | Cekura | 84 | **94.0%** | 88.1% | 67.9% |
+| &emsp;Stops when it should | | 39 | **89.7%** | 76.9% | 56.4% |
+| &emsp;Carries on after a mere "uh-huh" | | 45 | **97.8%** | **97.8%** | 77.8% |
+| Interrupted mid-task | Full-Duplex-Bench | 498 | 84.7% | **95.4%** | 75.3% |
+| &emsp;Stops when it should | | 400 | 81.5% | **95.5%** | 71.8% |
+| &emsp;Carries on after a mere "uh-huh" | | 98 | **98.0%** | 94.9% | 89.8% |
+| Web tasks, typed and spoken | MiniWoB++ | 260 | 80.8% | **86.9%** | 63.1% |
+| Timed browser games | Game Bench | 50 | 37.2 pts | **73.4 pts** | 11.2 pts |
 
-Game Bench 完整排名（满分 100）：
+Full Game Bench ranking (out of 100):
 
-| 产品 | 主要模型 | 得分 | 通关 |
+| Product | Main model | Score | Games cleared |
 | --- | --- | ---: | ---: |
-| Skydive | 未公布 | 73.4 | 36/50 |
+| Skydive | Not disclosed | 73.4 | 36/50 |
 | **Glide** | gpt-realtime-2.1 | **37.2** | **14/50** |
 | NanoSkydive | gpt-6.1-terra | 23.9 | 8/50 |
 | Opensky | gpt-6.1-terra | 20.1 | 8/50 |
@@ -31,127 +37,133 @@ Game Bench 完整排名（满分 100）：
 | DeskDive | deepseek-v4.1-flash | 3.3 | 0/50 |
 | MiniSkydive | deepseek-v4.1-flash | 0.4 | 0/50 |
 
-数据来源：[LiveStage](https://livestage.lexmount.io/)（前三项评测）和 [Game Bench](https://github.com/waple0820/skydive-game-bench)，截至 2026 年 12 月 24 日。看这些数字时请留意：
+</details>
 
-- **各项成绩来自不同版本的 Glide**。Cekura 和 Full-Duplex-Bench 测的是当前发布版。MiniWoB++ 和 Game Bench 测的是更早的版本，发布版没有完整重跑过这两项。
-- **Game Bench 那场有 6 款以“放弃”结束**，其中 2 款查到是误点，其余原因不明。发布版已经拦住这类误点，并把快速反应部分换回了更早的版本，那一版在另一台 Mac 上得过 42.3 分、过 17 款。
-- **题目不是第一次见**。Glide 的旧版本完整跑过两遍 Cekura（84 题先后通过 44 和 49 题）和 Full-Duplex-Bench（498 题先后通过 351 和 268 题），开发时分析过失败的题；MiniWoB++ 用其他随机种子练习过；开发时也读过 Game Bench 的部分运行日志，其中一场很可能用的就是正式局面。
-- **反应比 Skydive 慢**。从用户开口到改做正确动作的中位用时，Cekura 上 Glide 是 5.3 秒、Skydive 是 2.8 秒，Full-Duplex-Bench 上分别是 6.9 秒和 3.3 秒。
-- LiveStage 和 Glide 都由 Lexmount 开发。各家的模型和测试机器不同，Game Bench 每家只算一场，其中几家分两段打完；差距不能只归因于产品本身。
+Sources: [LiveStage](https://livestage.lexmount.io/) (the first three benchmarks) and [Game Bench](https://github.com/waple0820/skydive-game-bench), as of December 24, 2026. Keep the following in mind when reading these numbers:
 
-## 它怎么工作
+- **The scores come from different versions of Glide.** Cekura and Full-Duplex-Bench tested the December 24 release build (`41dcca4`). MiniWoB++ and Game Bench tested earlier builds, and the release build has not been fully rerun on either. Later changes on `main` have not been fully rerun on any of the four.
+- **Six games in the Game Bench run ended in "give up".** Two were traced to accidental clicks; the cause of the others is unknown. The release build blocks such clicks and returns the fast-reaction part to an earlier version, which scored 42.3 points and cleared 17 games on another Mac.
+- **Glide had seen these tasks before.** Earlier versions ran all of Cekura twice (passing 44, then 49 of 84) and all of Full-Duplex-Bench twice (passing 351, then 268 of 498), and we studied the failures during development. Glide practised MiniWoB++ with other random seeds. We also read parts of the Game Bench logs during development, one of them very likely from the official boards.
+- **It reacts more slowly than Skydive.** The median time from the user speaking to the corrected action is 5.3 s for Glide and 2.8 s for Skydive on Cekura, and 6.9 s and 3.3 s on Full-Duplex-Bench.
+- Lexmount develops both LiveStage and Glide. The products used different models and test machines. Game Bench counts a single run per product, and some of those runs were played in two sittings. The gaps cannot be put down to the products alone.
 
-- `app/`：Swift App（常驻 Glide 浮条、读界面、键鼠、截图、录音、屏幕标注），只监听 127.0.0.1。
-- `brain/`：Python 大脑（realtime 会话、屏幕同步、工具执行、结果核查；豆包流式识别做字幕和热词）。
+## How it works
 
-工作方式：
-- **一个 realtime 会话**承接常听、按住说话、浮条打字三种输入，前后文相通（「撤回刚才那条」）。
-- **屏幕持续同步**：空闲时最新屏幕就放在会话里，下指令不用再等截图；你说完的那一刻会再看一眼，说话期间的变化不会漏。
-- **少等模型**：强模型和实时模型同时开始看屏幕，一次给出多个动作；第一步和它想的一样，就直接接着做。重复性的操作会边做边想下一批。
-- **说话途中就开始**：半句「打开飞书，……」时飞书已经打开；只说「打开 X」完全不调模型（约 0.3–1 秒）。
-- **敏感操作先停 2.5 秒**：发消息、点发送/删除/支付前浮条提示，按 Esc 或开口即取消。
-- **结果核查**：做了实际操作后，再看一次屏幕核对；没做完、又没有做过不可撤回的事，就接着做，否则更正说法。
-- **屏幕标注**：「圈出发送按钮」「教我怎么新建笔记」会在屏幕上画圈说明，不替你点。
+- `app/`: the Swift app (floating bar, reading the interface, mouse and keyboard, screenshots, recording, on-screen marks). It listens on 127.0.0.1 only.
+- `brain/`: the Python brain (realtime session, screen sync, running tools, checking results). Doubao streaming speech recognition provides captions and hotwords.
 
-## 安装（5 分钟）
+What happens when you ask for something:
 
-需要 macOS 14+、Xcode 命令行工具（`xcode-select --install`）和 [uv](https://docs.astral.sh/uv/)（`brew install uv`）。
+- **One realtime session** handles all three inputs: always listening, push-to-talk and typing in the bar. They share context, so "undo the last one" works.
+- **The screen stays in sync.** The latest screen is already in the session while Glide is idle, so a command does not wait for a screenshot. Glide looks once more when you finish speaking and does not miss what changed meanwhile.
+- **Less waiting for models.** The strong model and the realtime model start looking at the screen together, and one look can yield several actions. If the first step matches the strong model's plan, Glide carries on with that plan. In repetitive work it thinks about the next batch while doing the current one.
+- **It starts while you are still speaking.** When a Chinese request begins with "open X, …", X is already open before the sentence ends. A Chinese request that only says "open X" uses no model at all (about 0.3–1 s). The same request in English goes through the model.
+- **It pauses for 2.5 s before sensitive actions.** Before sending a message or pressing send, delete or pay, the bar shows a notice. Press Esc or speak to cancel.
+- **It checks the result.** After acting, Glide looks at the screen again. If the job is unfinished and nothing irreversible has been done, it continues; otherwise it corrects what it told you.
+- **It can point things out.** "Circle the send button" or "show me how to create a note" draws on the screen and leaves the clicking to you.
 
-1. 克隆仓库：`git clone https://github.com/lexmount/glide.git && cd glide`
-2. 找维护者私下要一份 **`glide.conf`**（里面是 API key），放在仓库根目录。它在 `.gitignore` 里，不会被提交。格式见 `glide.conf.example`。
-3. `make app`：安装配置到 `~/.config/glide/glide.conf`（权限 600），编译并打开 `/Applications/Glide.app`。
-4. 第一次打开会请求权限，在 **系统设置 → 隐私与安全性** 里给 Glide 打开：**辅助功能**、**屏幕与系统录音**、**麦克风**。打开后从菜单栏 ◉ 退出 Glide 再重新打开。
-5. `make check`：检查配置、模型、语音识别和权限，全部 ✓ 就可以用了。
+## Installation (5 minutes)
 
-第一次 `make app` 会在本机生成一个自签名证书（`Glide Local Signing`，存在单独的钥匙串里），以后重编译权限不会丢。
+You need macOS 14 or later, the Xcode command line tools (`xcode-select --install`) and [uv](https://docs.astral.sh/uv/) (`brew install uv`).
 
-## 用法
+1. Clone the repository: `git clone https://github.com/lexmount/glide.git && cd glide`
+2. Ask a maintainer privately for a **`glide.conf`**, which holds the API keys, and put it in the repository root. It is listed in `.gitignore` and will not be committed. See `glide.conf.example` for the format.
+3. Run `make app`. It installs the configuration to `~/.config/glide/glide.conf` (mode 600), then builds and opens `/Applications/Glide.app`.
+4. The first launch asks for permissions. In **System Settings → Privacy & Security**, turn on **Accessibility**, **Screen & System Audio Recording** and **Microphone** for Glide. Then quit Glide from the ◉ menu bar icon and open it again.
+5. Run `make check` to test the configuration, models, speech recognition and permissions. When every line shows ✓, you are ready.
 
-| 操作 | 作用 |
+The first `make app` creates a self-signed certificate on your Mac (`Glide Local Signing`, in its own keychain), so rebuilding does not reset the permissions.
+
+## Usage
+
+You can speak or type in English or Chinese. The app's own menus, buttons and status messages are in Chinese for now.
+
+| Action | Effect |
 | --- | --- |
-| 连按两下右 Option | 开 / 关常听模式（菜单栏显示 `◉ 听`）。常听时直接说话，说话会打断正在做的事 |
-| 按住右 Option 说话 | 按住说、松开执行 |
-| 连按两下 Esc | 停止当前任务 |
-| 浮条输入框 | 打字下任务（回车发送，焦点会还给原来的 App） |
-| 浮条「开始常听」/「N 步」/「⋯」 | 开关常听 / 展开步骤和结果 / 检查权限、隐藏、退出 |
+| Double-tap right Option | Turn always-listening mode on or off (the menu bar icon shows when it is on). Just speak; speaking interrupts whatever Glide is doing |
+| Hold right Option and speak | Push-to-talk: Glide acts when you let go |
+| Double-tap Esc | Stop the current task |
+| Text field in the bar | Type a task and press Return. Focus goes back to the app you were in |
+| Buttons in the bar | Turn listening on or off, expand the steps and result, or open the "⋯" menu to check permissions, hide the bar or quit |
 
-常听时：说「停 / 算了」结束任务；说「不对，改成……」会带着刚才做过的步骤重新做；「嗯、好的」这类附和，或者不是对它说的话，它会停一下再接着做。
+While Glide is listening, "stop" or "never mind" ends the task. "No, change that to…" redoes it with the steps so far in mind. After a mere "uh-huh" or "okay", or speech not meant for it, Glide pauses briefly and carries on.
 
-打字输入「打开 github.com」这类网址会直接用默认浏览器打开；「打开飞书」这类只开 App 的话也不经过模型，立刻完成。
-每个做完的任务会在后台再看一次屏幕核对结果，发现说错了会在浮窗里写「更正：……」并读出来。网络断开重连后，正在做的任务会接着做完。
+After each task, Glide checks the screen once more in the background. If it told you something wrong, it shows a correction in the bar and reads it out. If the network drops, it finishes the task after reconnecting.
 
-像 Skydive 一样：
-- **你的鼠标键盘永远优先**：Glide 做事时你一动鼠标（点击、滚动、明显移动）或按键，它立刻停下、松开正在拖的东西，等你停手后接着做；你操作超过 20 秒，任务会暂停，说「继续」再做。
-- **每一步都看效果**：画面有没有变、输入框里现在是什么，都会告诉模型；没有效果就换做法。目标变了，按旧画面定的动作不执行。
-- **画画、手写、拖动**：按住拖动真的画。拖东西时先看它有没有跟到鼠标下，没跟上就按实际移动的比例带过去，到位再松手。
-- **避开悬浮窗**：控件被别的 App 的悬浮条压住时，点没被压住的地方。
-- 没有针对某个 App 的规则：所有 App 都按同一套「看屏幕 → 动手 → 看结果」来做。
+As in Skydive:
 
-可以试的：
-- 打开飞书，给 xxx 发一句你好 → 不对，撤回
-- 新建一条备忘录，写一段周报 → 润色一下，再长一点
-- 打开 Safari 搜一下今天北京的天气，告诉我
-- 把这个窗口截图发给 xxx
-- 打开计算器算一下 128 乘以 3
-- 在屏幕上圈出发送按钮 / 教我怎么在备忘录里新建笔记
+- **Your mouse and keyboard always come first.** If you click, scroll, clearly move the mouse or press a key while Glide is working, it stops at once and lets go of anything it is dragging. It carries on when you stop. If you keep going for more than 20 seconds, the task is paused until you say "continue".
+- **Every step is checked.** The model is told whether the screen changed and what the text field now contains. If a step had no effect, it tries another way. If the target has changed, actions planned on the old screen are dropped.
+- **It draws, writes by hand and drags.** Glide holds the button down and really draws. When dragging, it first checks that the object follows the pointer. If it lags, Glide scales the movement to match and lets go only once the object is in place.
+- **It avoids floating windows.** When another app's floating bar covers a control, Glide clicks a part that is not covered.
+- There are no rules for particular apps. Every app is handled the same way: look at the screen, act, look at the result.
 
-## 配置
+Things to try:
 
-设置按顺序覆盖：`brain/glide_brain/config.py` 默认值 → `~/.config/glide/glide.conf`（团队配置） → `~/.config/glide/config.json`（个人覆盖，可选）。改了配置后，在菜单栏退出并重开 Glide。
+- Open Lark and say hello to someone → "No, take that back"
+- Create a note and write a weekly report → "Polish it and make it a bit longer"
+- Open Safari, look up today's weather in Beijing and tell me
+- Send a screenshot of this window to someone
+- Open Calculator and work out 128 times 3
+- Circle the send button on the screen / Show me how to create a note in Notes
 
-### 模型
+## Configuration
 
-所有模型都走 `glide.conf` 里的同一个网关（OpenAI 兼容接口）。推荐用默认值；要换的话，在 `~/.config/glide/config.json` 里只写要改的项，例如：
+Settings are applied in this order, each overriding the one before: defaults in `brain/glide_brain/config.py` → `~/.config/glide/glide.conf` (team configuration) → `~/.config/glide/config.json` (personal overrides, optional). After a change, quit Glide from the menu bar and open it again.
+
+### Models
+
+All models go through the same gateway in `glide.conf` (OpenAI-compatible API). We recommend the defaults. To change one, put only that setting in `~/.config/glide/config.json`, for example:
 
 ```json
 {"precise": {"model": "gpt-6-luna"}, "realtime": {"model": "gpt-realtime-2.1-mini"}}
 ```
 
-| 用途 | 配置项 | 推荐（默认） | 可替换 | 说明 |
+| Role | Setting | Recommended (default) | Alternatives | Notes |
 | --- | --- | --- | --- | --- |
-| 实时主模型：听语音、看屏幕、调用工具做事 | `realtime.model` | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini`（更快更省，复杂任务弱一些；未完整回归） | 必须支持 OpenAI Realtime 协议（音频输入 + 工具调用）。网关上的 qwen omni / audio realtime 系列协议不同，目前不能直接替换 |
-| 看着画面做事：第一次回复之后的所有步骤、画画、拖动、看图回答 | `precise.model` | `gpt-6.1-terra`（Skydive 同款） | `gpt-6-luna`（测过，空间定位明显差一些）；`gpt-6.3-astra`、`gpt-6.2-sol`（未测） | 大部分步骤由它完成，每看一次约 3–5 秒，换慢的模型会直接变慢；需要支持图片输入，并能给出像素坐标 |
-| 快手：画面自己在动、慢半拍就错过的事 | `reflex.model` | `qwen3.7-flash`（关闭思考） | `qwen3.8-flash`（更准，每次慢约 0.2 秒）；`qwen3.5-flash`（更快，误点稍多） | 看图点位要在 1 秒内答完，坐标按 0–1000 给。规则由 `precise` 写，它只照着做 |
-| 结果核查 | `vision.model` | `gpt-6-luna` | `gpt-6.1-terra`（测过，核查能力相当） | 在回复之后运行，不影响响应速度 |
-| 核查失败时的兜底；不用实时模型时的规划 | `planner.model` | `qwen3.8-flash` | `qwen3.8-max`（未测） | 平时很少用到。qwen 系列返回的是归一化坐标，不能用在 `precise` |
-| 语音字幕与热词 | `asr` | 豆包 SeedASR 2.0（流式） | 目前只支持豆包 | 只用于显示字幕、提供热词、把字幕给主模型参考；实际听懂指令的是实时主模型 |
+| Main realtime model: hears speech, watches the screen, calls tools | `realtime.model` | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini` (faster and cheaper, weaker on complex tasks; not fully regression-tested) | Must support the OpenAI Realtime protocol (audio input and tool calls). The qwen omni / audio realtime models on the gateway use a different protocol and cannot be swapped in yet |
+| Works from the screen: every step after the first reply, drawing, dragging, questions about images | `precise.model` | `gpt-6.1-terra` (same as Skydive) | `gpt-6-luna` (tested, clearly worse at locating things); `gpt-6.3-astra`, `gpt-6.2-sol` (untested) | Takes most of the steps, at about 3–5 s per look, so a slower model slows everything down. Must accept images and return pixel coordinates |
+| Fast hands: things that move by themselves and are missed if you are half a beat late | `reflex.model` | `qwen3.7-flash` (thinking off) | `qwen3.8-flash` (more accurate, about 0.2 s slower each time); `qwen3.5-flash` (faster, slightly more misclicks) | Must locate a target in an image within 1 s, with coordinates from 0 to 1000. `precise` writes the rules; this model only follows them |
+| Checking results | `vision.model` | `gpt-6-luna` | `gpt-6.1-terra` (tested, checks about as well) | Runs after the reply, so it does not affect response time |
+| Fallback when the check fails; planning without the realtime model | `planner.model` | `qwen3.8-flash` | `qwen3.8-max` (untested) | Rarely used. qwen models return normalized coordinates and cannot be used for `precise` |
+| Captions and hotwords | `asr` | Doubao SeedASR 2.0 (streaming) | Doubao only for now | Shows captions, supplies hotwords and gives the main model a caption for reference. The main realtime model is what actually understands you |
 
-换模型后在菜单栏退出并重开 Glide，然后跑 `make check` 确认能连上。
+After changing a model, quit Glide from the menu bar, open it again and run `make check` to confirm that it connects.
 
-### 谁来做、想多久
+### Who acts, and how long it thinks
 
-没有单独的分类器。`precise` 每看一次屏幕，自己选下一步怎么做：
+There is no separate classifier. Each time `precise` looks at the screen, it chooses how to proceed:
 
-- **照常**：看一眼，做一步或几步。
-- **多想一会儿**：要推理的事（棋、谜题、比较很多条件），给自己更多思考时间；想的时候画面变了，会重新看一次再动手。
-- **交给快手**：要跟着画面快速反应的事。它写下规则，`reflex` 每 0.3 秒看一次图照着做。动手前会确认目标还在原处，不在就不点。它能用哪几种动作（点、拖、移、按键）、能点哪些按钮，都由 `precise` 事先列明，没列的由程序挡住。
-- **稳定重复**：同一个动作按固定间隔重复，由本机执行，不用每次问模型。
+- **As usual**: look once and take one or more steps.
+- **Think longer**: for work that needs reasoning (chess, puzzles, weighing many conditions), it gives itself more time. If the screen changes meanwhile, it looks again before acting.
+- **Hand over to the fast hands**: for anything that needs quick reactions to the screen. It writes the rules, and `reflex` looks every 0.3 s and follows them. Before acting, Glide confirms that the target is still there and does not click if it has gone. `precise` lists in advance which actions are allowed (click, drag, move, keys) and which buttons may be pressed; the program blocks everything else.
+- **Repeat steadily**: the Mac repeats the same action at a fixed interval without asking a model each time.
 
-快手和重复在做的时候，`precise` 仍会不时看一眼，该改规则或该停时由它决定。做到一半用户说了别的话，实时主模型先反应，`precise` 同时对照原来的要求再判断一次，不对就改过来。
+While the fast hands or a repeat are at work, `precise` still looks in from time to time and decides when to change the rules or stop. If you say something mid-task, the main realtime model reacts first. `precise` weighs it against the original request as well and corrects course if needed.
 
-语音识别的热词是自动生成的，不用自己设：
-- 这台 Mac 上安装的 App 名和常用指令词；
-- 执行任务时在屏幕上看到的名字；
-- 如果装了并登录了 [lark-cli](https://github.com/larksuite/cli)，还会自动读取你最近的飞书会话名（人名、群名），30 分钟刷新一次。
-  这能显著减少人名识别错误，强烈建议装上。`brain/.venv/bin/python -m glide_brain hotwords` 可以看当前热词。
+Speech recognition hotwords are generated automatically:
 
-## 常见问题
+- names of the apps installed on this Mac, and common command words;
+- names seen on the screen during tasks;
+- if [lark-cli](https://github.com/larksuite/cli) is installed and signed in, the names of your recent Lark chats (people and groups), refreshed every 30 minutes. This greatly reduces misheard names, so we strongly recommend it. Run `brain/.venv/bin/python -m glide_brain hotwords` to see the current hotwords.
 
-- **说话没反应、浮层不显示文字**：看 `~/Library/Logs/Glide/brain.log`。如果有 `mic: default input gives only silence`，说明默认麦克风（常见于蓝牙耳机）录到的是静音，Glide 已自动改用 Mac 内置麦克风，对着电脑说即可。默认输入是虚拟声卡时不会自动切换。
-- **缺权限 / 权限明明开了却不生效**：在系统设置里把 Glide 的开关关掉再打开，然后重开 Glide。
-- **规划或识别报错**：`make check` 会指出是哪个 key 或服务有问题。
-- **看界面元素清单**：`make observe` 打印模型当前看到的元素。
-- 常听时会持续把麦克风音频发到豆包识别服务（按时长计费），不用时请关掉。
+## Troubleshooting
 
-## 测试
+- **Glide does not respond to speech and the bar shows no text**: look at `~/Library/Logs/Glide/brain.log`. The line `mic: default input gives only silence` means that the default microphone (often a Bluetooth headset) records silence. Glide has already switched to the Mac's built-in microphone, so speak towards the computer. It does not switch when the default input is a virtual audio device.
+- **A permission is missing, or is on but has no effect**: turn Glide's switch off and on again in System Settings, then reopen Glide.
+- **Planning or recognition errors**: `make check` tells you which key or service is at fault.
+- **To see the list of interface elements**: `make observe` prints the elements the model currently sees.
+- Always-listening mode streams microphone audio to the Doubao recognition service, which bills by duration. Turn it off when you are not using it.
 
-`brain/.venv/bin/python tests/scenarios.py [名字 ...]` 用打字指令在真实桌面上跑端到端场景（会真的操作电脑，跑的时候别动键鼠），结果和耗时打印在最后，完整日志在 `tests/last_run.log`。飞书相关场景只给自己（登录账号本人）的会话发消息。不要加往终端里输入的场景：开发机上最前面的终端可能正运行着你的编码 agent（每个场景开始前会先切到访达）。
+## Testing
 
-## 安全
+`brain/.venv/bin/python tests/scenarios.py [name ...]` runs end-to-end scenarios on the real desktop from typed commands. It really operates the computer, so leave the mouse and keyboard alone while it runs. Results and timings are printed at the end, and the full log is in `tests/last_run.log`. The Lark scenarios send messages only to your own chat (the signed-in account). Do not add scenarios that type into a terminal: on a development machine, the frontmost terminal may be running your coding agent. Each scenario switches to Finder before it starts.
 
-- `glide.conf` 含 API key：只私下传，不要提交、不要发到公开群。
-- Glide 不会退出 App、关窗口、删文件，除非你要求（规则写在提示词里）；程序里直接拒绝 `cmd+q` 和 `cmd+tab`。
-- 遇到 macOS 的授权弹窗，它不会点，允许还是拒绝由你决定。
-- 发消息、删除、支付前会停 2.5 秒，按 Esc 或开口取消；但它确实会替你点击和发消息，发给别人的东西请留意。
-- 按键和文字只会进当前任务所在的 App，也就是下指令时最前面的、或任务里打开的那个。没有专门拦终端：如果下指令时终端在最前面，它有可能往里输入，请留意。
-- 常听时麦克风音频会持续发给 realtime 模型和豆包识别（都按用量计费），屏幕截图也会发给模型；不用时请关掉常听。
+## Safety
+
+- `glide.conf` contains API keys. Share it privately only. Do not commit it or post it in public groups.
+- Glide does not quit apps, close windows or delete files unless you ask it to. This rule is in the prompt. The program itself refuses `cmd+q` and `cmd+tab`.
+- Glide does not click macOS permission prompts. Allowing or denying them is up to you.
+- It pauses for 2.5 s before sending messages, deleting or paying, and Esc or your voice cancels. It does click and send on your behalf, so keep an eye on anything that goes to other people.
+- Keystrokes and text go only to the app the current task is working in: the one in front when you gave the command, or one opened during the task. Terminals are not specially blocked. If a terminal is in front when you give a command, Glide may type into it.
+- In always-listening mode, microphone audio is sent continuously to the realtime model and to Doubao recognition (both billed by usage), and screenshots are sent to the models. Turn it off when you are not using it.
