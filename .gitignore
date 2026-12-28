@@ -1,11 +1,12 @@
 brain/.venv/
 app/.build/
 app/build/
+dist/
 __pycache__/
 *.egg-info/
 # API keys: shared privately, never committed
-glide.conf
 *.conf
+*.conf.*
 !glide.conf.example
 .DS_Store
 tests/last_run.log

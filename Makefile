@@ -22,7 +22,14 @@ conf:
 check:
 	brain/.venv/bin/python -m glide_brain check
 
+# A disk image that runs on any Apple silicon Mac, with ./glide.conf inside: for colleagues only.
+package:
+	scripts/package.sh --conf glide.conf
+
+test:
+	brain/.venv/bin/python -m unittest discover -s tests
+
 observe:
 	brain/.venv/bin/python -m glide_brain observe
 
-.PHONY: app conf check observe
+.PHONY: app conf check observe package test

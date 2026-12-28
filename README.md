@@ -72,6 +72,8 @@ You need macOS 14 or later, the Xcode command line tools (`xcode-select --instal
 4. The first launch asks for permissions. In **System Settings → Privacy & Security**, turn on **Accessibility**, **Screen & System Audio Recording** and **Microphone** for Glide. Then quit Glide from the ◉ menu bar icon and open it again.
 5. Run `make check` to test the configuration, models, speech recognition and permissions. When every line shows ✓, you are ready.
 
+To give Glide to a colleague who has none of these tools, see [Packaging](#packaging).
+
 The first `make app` creates a self-signed certificate on your Mac (`Glide Local Signing`, in its own keychain), so rebuilding does not reset the permissions.
 
 ## Usage
@@ -109,11 +111,47 @@ Things to try:
 
 ## Configuration
 
-Settings are applied in this order, each overriding the one before: defaults in `brain/glide_brain/config.py` → `~/.config/glide/glide.conf` (team configuration) → `~/.config/glide/config.json` (personal overrides, optional). After a change, quit Glide from the menu bar and open it again.
+Settings are applied in this order, each overriding the one before: defaults in `brain/glide_brain/config.py` → `~/.config/glide/glide.conf` (team configuration) → `~/.config/glide/config.json` (personal overrides, optional) → the chosen [set of models](#sets-of-models). After a change, quit Glide from the menu bar and open it again.
 
-### Models
+### Sets of models
 
-All models go through the same gateway in `glide.conf` (OpenAI-compatible API). We recommend the defaults. To change one, put only that setting in `~/.config/glide/config.json`, for example:
+A set is a group of models that work together. Choose one under **模型组合** in the ◉ menu, or with `models = "volcano"` at the top of `glide.conf`.
+
+| Set | Listens | Works from the screen | Fast hands | Needs |
+| --- | --- | --- | --- | --- |
+| `openai` (default) | GPT realtime | GPT-6.1 Terra | Qwen3.7 Flash | the company gateway |
+| `volcano` | Doubao speech recognition | Doubao Seed 2.1 Pro | Doubao Seed 2.0 Lite | Volcano Engine only |
+| `mixed` | GPT realtime | Doubao Seed 2.1 Pro | Qwen3.7 Flash | both |
+
+In a quick check on December 28, 2026, each set tried the same 24 MiniWoB++ tasks once, chosen at random from tasks we had not used while adapting Glide to Doubao: `openai` solved 21, `volcano` 18 and `mixed` 17. The median task took 10.0 s, 5.7 s and 5.7 s. This is far too small to be a benchmark result. The sets with Doubao failed mostly on dragging, on tasks with many conditions, and on moving targets.
+
+How `volcano` differs:
+
+- **No realtime model.** Doubao recognition writes down each sentence, a small model decides whether it was meant for Glide, and Doubao Seed looks at the screen at the same time. Interrupting, correcting, "uh-huh" and "stop" work as in the default set.
+- **Thinking is off** until Glide is stuck or the task needs it. Leaving it on made each look about three times slower without solving more tasks.
+- **It is weak at fast games.** Doubao hits the target reliably but takes about 1.9 s per look, against 0.7 s for the default fast hands.
+
+To use your own Volcano Engine account, put the Ark key in `glide.conf` as `ARK_API_KEY` under `[keys]`, along with the two `DOUBAO_ASR_…` entries. To reach the models through another gateway, or to define a set of your own:
+
+```toml
+models = "mine"
+
+[providers.volcano]            # another address or key for the same models
+base_url = "https://my-gateway.example/v1"
+key = "MY_KEY"                 # a name under [keys]
+
+[sets.mine.precise]            # roles a set does not name keep the default model
+provider = "volcano"
+model = "doubao-seed-2-1-turbo-260628"
+api = "chat"                   # leave out for the Responses API
+coords = "point"               # how the model writes positions: "point" (Doubao), "1000" (Qwen), pixels if left out
+extra = { thinking = { type = "disabled" } }
+think_extra = { thinking = { type = "enabled" } }
+```
+
+### Models of the default set
+
+These models go through the gateway in `glide.conf` (OpenAI-compatible API). We recommend the defaults. To change one, put only that setting in `~/.config/glide/config.json`, for example:
 
 ```json
 {"precise": {"model": "gpt-6-luna"}, "realtime": {"model": "gpt-realtime-2.1-mini"}}
@@ -125,7 +163,7 @@ All models go through the same gateway in `glide.conf` (OpenAI-compatible API). 
 | Works from the screen: every step after the first reply, drawing, dragging, questions about images | `precise.model` | `gpt-6.1-terra` (same as Skydive) | `gpt-6-luna` (tested, clearly worse at locating things); `gpt-6.3-astra`, `gpt-6.2-sol` (untested) | Takes most of the steps, at about 3–5 s per look, so a slower model slows everything down. Must accept images and return pixel coordinates |
 | Fast hands: things that move by themselves and are missed if you are half a beat late | `reflex.model` | `qwen3.7-flash` (thinking off) | `qwen3.8-flash` (more accurate, about 0.2 s slower each time); `qwen3.5-flash` (faster, slightly more misclicks) | Must locate a target in an image within 1 s, with coordinates from 0 to 1000. `precise` writes the rules; this model only follows them |
 | Checking results | `vision.model` | `gpt-6-luna` | `gpt-6.1-terra` (tested, checks about as well) | Runs after the reply, so it does not affect response time |
-| Fallback when the check fails; planning without the realtime model | `planner.model` | `qwen3.8-flash` | `qwen3.8-max` (untested) | Rarely used. qwen models return normalized coordinates and cannot be used for `precise` |
+| Fallback when the check fails; planning without the realtime model | `planner.model` | `qwen3.8-flash` | `qwen3.8-max` (untested) | Rarely used. To try a qwen model as `precise`, set its `coords` to `"1000"` (untested) |
 | Captions and hotwords | `asr` | Doubao SeedASR 2.0 (streaming) | Doubao only for now | Shows captions, supplies hotwords and gives the main model a caption for reference. The main realtime model is what actually understands you |
 
 After changing a model, quit Glide from the menu bar, open it again and run `make check` to confirm that it connects.
@@ -147,8 +185,18 @@ Speech recognition hotwords are generated automatically:
 - names seen on the screen during tasks;
 - if [lark-cli](https://github.com/larksuite/cli) is installed and signed in, the names of your recent Lark chats (people and groups), refreshed every 30 minutes. This greatly reduces misheard names, so we strongly recommend it. Run `brain/.venv/bin/python -m glide_brain hotwords` to see the current hotwords.
 
+## Packaging
+
+`scripts/package.sh` builds a disk image in `dist/` that runs on any Apple silicon Mac with macOS 14 or later. It contains its own Python, so nothing else has to be installed.
+
+- `make package` puts your `glide.conf` inside, so the app works as soon as its permissions are granted. **Anyone who has this image can read the API keys in it.** It is named `Internal`; share it with colleagues only and never publish it. Models on the company gateway also need the company network or VPN.
+- `scripts/package.sh` without options leaves the keys out. The user puts a `glide.conf` in `~/.config/glide/`.
+
+The image is signed with your local certificate, not notarized by Apple. On another Mac, the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
+
 ## Troubleshooting
 
+- **Glide says it cannot reach the model service (连不上模型服务)**: check the company network or VPN, then turn Glide on under **System Settings → Privacy & Security → Local Network**. macOS asks for this once, when Glide first starts.
 - **Glide does not respond to speech and the bar shows no text**: look at `~/Library/Logs/Glide/brain.log`. The line `mic: default input gives only silence` means that the default microphone (often a Bluetooth headset) records silence. Glide has already switched to the Mac's built-in microphone, so speak towards the computer. It does not switch when the default input is a virtual audio device.
 - **A permission is missing, or is on but has no effect**: turn Glide's switch off and on again in System Settings, then reopen Glide.
 - **Planning or recognition errors**: `make check` tells you which key or service is at fault.
@@ -156,6 +204,8 @@ Speech recognition hotwords are generated automatically:
 - Always-listening mode streams microphone audio to the Doubao recognition service, which bills by duration. Turn it off when you are not using it.
 
 ## Testing
+
+`make test` checks settings, coordinates and turn-taking without a model or a Mac desktop.
 
 `brain/.venv/bin/python tests/scenarios.py [name ...]` runs end-to-end scenarios on the real desktop from typed commands. It really operates the computer, so leave the mouse and keyboard alone while it runs. Results and timings are printed at the end, and the full log is in `tests/last_run.log`. The Lark scenarios send messages only to your own chat (the signed-in account). Do not add scenarios that type into a terminal: on a development machine, the frontmost terminal may be running your coding agent. Each scenario switches to Finder before it starts.
 

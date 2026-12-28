@@ -14,14 +14,14 @@ import sys
 import time
 
 from . import config
-from .agent import Agent, fmt_obs
+from .agent import STOP_ONLY, Agent, fmt_obs
 from .asr import Listener, Utterance
 from .hands import Hands
 from .lexicon import Lexicon
+from .captions import CaptionFront, front as make_front
 from .realtime import RealtimeFront
 from .llm import LLM
 
-STOP_ONLY = re.compile(r"^(停|停下|停止|别做了|算了|取消|stop)[。！!.\s]*$", re.I)
 # Noises and backchannel that should not interrupt anything.
 FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好的?|对|是|ok)$", re.I)
 PAUSE_TIMEOUT_S = 8
@@ -33,6 +33,7 @@ def log(msg: str) -> None:
 
 async def serve() -> None:
     cfg = config.load()
+    config.tell_app(cfg)
     hands = Hands()
     lexicon = Lexicon()
     agent = Agent(cfg, hands, log, lexicon)
@@ -50,9 +51,9 @@ async def serve() -> None:
     if cfg["realtime"].get("enabled"):
         # One realtime session for typed, push-to-talk and always-listening requests,
         # so every request sees the same conversation ("撤回刚才那条").
-        front = RealtimeFront(cfg, hands, log, lexicon, caption=lambda: caption)
+        front = make_front(cfg, hands, log, lexicon, caption=lambda: caption)
         front.start()
-    log(f"brain ready: planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, "
+    log(f"brain ready: models {cfg['models']}, planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, "
         f"precise {cfg['precise']['model']}, asr {cfg['asr']['resource']}")
 
     def busy() -> bool:
@@ -145,7 +146,7 @@ async def serve() -> None:
         caption = text
         lexicon.remember(text)
         log(f"heard (caption): {text!r}")
-        if front and len(re.sub(r"[\s。，,.!！?？、~～]+", "", text)) > 1:
+        if front and (len(re.sub(r"[\s。，,.!！?？、~～]+", "", text)) > 1 or isinstance(front, CaptionFront)):
             front.heard(text)
 
     def caption_partial(text: str) -> None:
@@ -172,7 +173,7 @@ async def serve() -> None:
             listener = Listener(cfg, lexicon.corpus, on_speech=pause, on_partial=partial,
                                 on_final=lambda t: heard(t, "listening"), log=log)
         listener.start()
-        log(f"always listening: on ({'realtime ' + cfg['realtime']['model'] if front else 'asr + planner'})")
+        log(f"always listening: on ({'realtime ' + (cfg['realtime']['model'] or 'captions') if front else 'asr + planner'})")
 
     while line := await reader.readline():
         try:
@@ -264,8 +265,10 @@ async def check() -> None:
         ok = ok and good
         print(f"{'✓' if good else '✗'} {what}" + (f"：{detail}" if detail else ""))
 
-    line(config.CONF_PATH.is_file(), "配置文件", str(config.CONF_PATH))
-    for role in ("planner", "vision", "precise"):
+    used = [p for p in config.conf_files() if p.is_file()]
+    line(bool(used), "配置文件", "、".join(map(str, used)) or f"没有 {config.CONF_PATH}")
+    line(True, "模型组合", cfg["models"])
+    for role in config.ROLES:
         spec = cfg[role]
         if not config.secret(spec["key"]):
             line(False, f"{role} {spec['model']}", f"缺少 {spec['key']}")
@@ -277,7 +280,7 @@ async def check() -> None:
         except Exception as exc:  # noqa: BLE001
             line(False, f"{role} {spec['model']}", str(exc)[:160])
     rt = cfg["realtime"]
-    if rt.get("enabled"):
+    if rt.get("enabled") and rt.get("model"):
         import websockets
         t0 = time.perf_counter()
         try:

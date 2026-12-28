@@ -12,6 +12,11 @@ import httpx
 from . import config
 
 
+THINK_S = 20  # a model told to think by its own switch gets this long for one answer
+TOO_LONG = f"still thinking after {THINK_S} s"
+RAMBLING = 800  # characters: this long without an action is no answer any more
+
+
 class LLM:
     def __init__(self, spec: dict):
         self.spec = spec
@@ -60,6 +65,7 @@ class LLM:
         t0 = time.perf_counter()
         content: list[dict] = [{"type": "input_text", "text": text}]
         content += [{"type": "input_image", "image_url": "data:image/jpeg;base64," + x} for x in images]
+        harder = self.spec.get("think_extra", {}) if effort else {}  # how a chat model is told to think more
         effort = effort or (self.spec.get("extra") or {}).get("reasoning_effort", "low")
         body = {"model": self.spec["model"], "stream": True, "max_output_tokens": max_tokens, "reasoning": {"effort": effort},
                 "instructions": system, "input": [{"role": "user", "content": content}]}
@@ -67,11 +73,12 @@ class LLM:
             body = {"model": self.spec["model"], "stream": True, "max_tokens": max_tokens, "stream_options": {"include_usage": True},
                     "messages": [{"role": "system", "content": system}, {"role": "user", "content": [
                         {"type": "text", "text": text}, *[{"type": "image_url", "image_url": {
-                            "url": "data:image/jpeg;base64," + x}} for x in images]]}], **self.spec.get("extra", {})}
+                            "url": "data:image/jpeg;base64," + x}} for x in images]]}], **self.spec.get("extra", {}), **harder}
         errs: list[str] = []
         self.last_note = ""
+        plain = {k: v for k, v in body.items() if k not in harder} | {k: v for k, v in (self.spec.get("extra") or {}).items() if k in harder}
         started = asyncio.Event()  # the first words of an answer: no need for a second try
-        tries = {asyncio.create_task(self._stream(body, started))}
+        tries = {asyncio.create_task(self._bounded(body, started))}
         sent, second = 1, False
         first_words = asyncio.create_task(started.wait())
         try:
@@ -83,7 +90,7 @@ class LLM:
                     second = True
                     sent += 1
                     errs.append(f"nothing after {late_s:.0f} s, asked again")
-                    tries.add(asyncio.create_task(self._stream(body, started)))
+                    tries.add(asyncio.create_task(self._bounded(body, started)))
                     continue
                 for t in done & tries:
                     tries.discard(t)
@@ -95,14 +102,28 @@ class LLM:
                     errs.append(f"{err[:200]} after {(time.perf_counter() - t0) * 1000:.0f} ms")
                     if fatal:
                         raise RuntimeError(f"{self.spec['model']}: {err}")
+                    if err.startswith(("thinks aloud", "no JSON")) and self.spec.get("think_extra"):
+                        # It has something to work out: let it, where that belongs.
+                        body = {**plain, **self.spec["think_extra"], "max_tokens": max(max_tokens, 6000)}
+                    elif err == TOO_LONG:  # enough of that
+                        body = {**plain, "messages": [*plain["messages"], {"role": "user", "content": "不要再推理了，现在就只回复 JSON，给出最有把握的下一步。"}]}
                 if not tries and sent < 4:
                     await asyncio.sleep(1.5 * (sent - 1) if sent > 1 else 0.5)
                     sent += 1
-                    tries.add(asyncio.create_task(self._stream(body, started)))
+                    tries.add(asyncio.create_task(self._bounded(body, started)))
             raise RuntimeError(f"{self.spec['model']}: {errs[-1] if errs else 'no answer'}")
         finally:
             for t in (*tries, first_words):
                 t.cancel()
+
+    async def _bounded(self, body: dict, started: asyncio.Event) -> tuple[dict | None, dict, str, bool]:
+        think = self.spec.get("think_extra")
+        if not think or any(body.get(k) != v for k, v in think.items()):
+            return await self._stream(body, started)
+        try:
+            return await asyncio.wait_for(self._stream(body, started), THINK_S)
+        except (TimeoutError, asyncio.TimeoutError):
+            return None, {}, TOO_LONG, False
 
     async def _stream(self, body: dict, started: asyncio.Event) -> tuple[dict | None, dict, str, bool]:
         """One try: (the object, token usage, what went wrong, no use trying again)."""
@@ -124,6 +145,8 @@ class LLM:
                         if piece:
                             out += piece
                             started.set()
+                            if len(out) > RAMBLING and '"actions"' not in out:
+                                return None, usage, "thinks aloud instead of answering", False
                         continue
                     if kind == "response.output_text.delta":
                         out += e.get("delta") or ""
@@ -145,7 +168,7 @@ class LLM:
 def parse_json(text: str) -> dict | None:
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
     try:
-        obj = json.loads(text)
+        obj = json.loads(text, strict=False)  # (a line break inside a string is no reason to ask again)
         return obj if isinstance(obj, dict) else None
     except ValueError:
         pass
@@ -161,6 +184,18 @@ def parse_json(text: str) -> dict | None:
         at = text.find("{", end)
     if found:
         return next((o for o in reversed(found) if o.get("actions")), found[-1])
+    # A note to itself with quotation marks in it, or one action written wrongly,
+    # spoils the whole: the actions up to the first unreadable one still hold.
+    if text.startswith("{") and (m := re.search(r'"actions"\s*:\s*\[', text)):
+        acts, at = [], m.end()
+        while (m := re.compile(r"[\s,]*(?=\{)").match(text, at)):
+            try:
+                obj, at = json.JSONDecoder(strict=False).raw_decode(text, m.end())
+            except ValueError:
+                break
+            acts.append(obj)
+        if acts:
+            return {"actions": acts}
     m = re.search(r"\{.*\}", text, re.S)
     if m:
         try:

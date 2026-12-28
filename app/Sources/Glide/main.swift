@@ -10,7 +10,7 @@ let supportDir = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/Glide")
 let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Glide")
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var status: NSStatusItem!
     let overlay = Overlay()
     let marks = Marks()
@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var optionDownAt = Date.distantPast
     var lastTap = Date.distantPast
     let listenItem = NSMenuItem(title: "常听模式（连按两下右 Option）", action: #selector(toggleListening), keyEquivalent: "")
+    let modelMenu = NSMenu()
     var lastEsc = Date.distantPast
     let token = UUID().uuidString
     let port: UInt16 = 8777
@@ -48,6 +49,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(listenItem)
         menu.addItem(withTitle: "显示浮条", action: #selector(showBar), keyEquivalent: "")
         menu.addItem(withTitle: "检查权限", action: #selector(checkPerms), keyEquivalent: "")
+        let models = NSMenuItem(title: "模型组合", action: nil, keyEquivalent: "")
+        modelMenu.delegate = self
+        models.submenu = modelMenu
+        menu.addItem(models)
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Glide", action: #selector(quit), keyEquivalent: "q")
         status.menu = menu
@@ -86,18 +91,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func startBrain() {
-        let cfg = supportDir.appendingPathComponent("brain.json")
-        guard let data = try? Data(contentsOf: cfg),
-              let j = try? JSONSerialization.jsonObject(with: data) as? [String: String],
-              let py = j["python"], let root = j["root"] else {
-            overlay.show(state: "error", text: "找不到大脑：在 glide 目录运行 make app", steps: nil)
-            return
-        }
+        // A packaged app (scripts/package.sh) brings its own Python and brain;
+        // one built with `make app` runs the brain from the repository.
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: py)
-        p.arguments = ["-m", "glide_brain", "serve"]
-        p.currentDirectoryURL = URL(fileURLWithPath: root + "/brain")
         var env = ProcessInfo.processInfo.environment
+        if let own = Bundle.main.resourceURL?.appendingPathComponent("brain"),
+           FileManager.default.isExecutableFile(atPath: own.path + "/python/bin/python3") {
+            p.executableURL = own.appendingPathComponent("python/bin/python3")
+            p.currentDirectoryURL = own
+            env["PYTHONDONTWRITEBYTECODE"] = "1"  // nothing may change inside a signed app
+            env["PYTHONNOUSERSITE"] = "1"
+            env["PYTHONPATH"] = nil
+            env["PYTHONHOME"] = nil
+            env["GLIDE_BUNDLED_CONF"] = own.appendingPathComponent("glide.conf").path
+        } else {
+            let cfg = supportDir.appendingPathComponent("brain.json")
+            guard let data = try? Data(contentsOf: cfg),
+                  let j = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+                  let py = j["python"], let root = j["root"] else {
+                overlay.show(state: "error", text: "找不到大脑：在 glide 目录运行 make app", steps: nil)
+                return
+            }
+            p.executableURL = URL(fileURLWithPath: py)
+            p.currentDirectoryURL = URL(fileURLWithPath: root + "/brain")
+        }
+        p.arguments = ["-m", "glide_brain", "serve"]
         env["GLIDE_PORT"] = String(port)
         env["GLIDE_TOKEN"] = token
         env["PYTHONUNBUFFERED"] = "1"
@@ -618,6 +636,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if r == .alertFirstButtonReturn, !f.stringValue.isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.toBrain(["type": "task", "text": f.stringValue]) }
         }
+    }
+
+    /// The sets of models the brain knows (it writes them down when it starts).
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let f = supportDir.appendingPathComponent("models.json")
+        guard let d = try? Data(contentsOf: f), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let all = j["all"] as? [String] else { return }
+        let titles = ["openai": "GPT（默认）", "volcano": "火山引擎（豆包）", "mixed": "GPT 听，豆包操作"]
+        for name in all {
+            let i = NSMenuItem(title: titles[name] ?? name, action: #selector(pickModels(_:)), keyEquivalent: "")
+            i.target = self
+            i.representedObject = name
+            i.state = name == j["now"] as? String ? .on : .off
+            menu.addItem(i)
+        }
+    }
+
+    @objc func pickModels(_ item: NSMenuItem) {
+        guard let name = item.representedObject as? String else { return }
+        let f = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/glide/config.json")
+        var j: [String: Any] = [:]
+        if let d = try? Data(contentsOf: f) {
+            // Settings of the user's own that cannot be read are not to be written over.
+            guard let old = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+                overlay.show(state: "error", text: "~/.config/glide/config.json 格式不对，没有切换", steps: nil)
+                return
+            }
+            j = old
+        }
+        j["models"] = name
+        do {
+            try FileManager.default.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]).write(to: f, options: .atomic)
+        } catch {
+            overlay.show(state: "error", text: "没有切换：\(error.localizedDescription)", steps: nil)
+            return
+        }
+        brain?.terminationHandler = nil
+        brain?.terminate()
+        startBrain()
+        overlay.show(state: "done", text: "已切换到 \(item.title)", steps: nil)
     }
 
     @objc func checkPerms() {
