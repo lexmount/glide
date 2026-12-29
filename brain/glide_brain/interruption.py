@@ -1,0 +1,115 @@
+"""Selective spoken interruption & echo-suppression classifier.
+
+Combines Glide's Cekura-94% backchannel/stop filtering with Freefall's
+`addressed.py` & `echo.py` rules so full-duplex agents:
+- Halt within <100 ms when directly told to stop or redirected ("stop", "wait",
+  "hold on", "switch to red", "停", "别动", "改成…").
+- NEVER halt on negations ("don't stop", "do not stop", "keep going", "别停"),
+  quoted/reported speech ("he said stop", "the sign says stop"), other addressees
+  ("hey Alex, stop", "Sarah wait"), or backchannels ("mm-hm", "uh-huh", "nice", "嗯").
+- Reject self-echo of the agent's own TTS output.
+"""
+
+from __future__ import annotations
+
+import re
+
+_BACKCHANNEL = re.compile(
+    r"^(?:uh[\s-]?huh|mm[\s-]?hm|mhm|hmm+|hm+|ah+|oh+|ok|okay|yeah|yep|yup|right|sure|cool|nice|great|good|got it|thanks|thank you|"
+    r"嗯+|啊+|哦+|噢+|呃+|额+|好|好的|行|可以|对|对对|是|是的|嗯嗯|谢谢|收到|知道了|不错|挺好)+$",
+    re.I,
+)
+_NEGATED_STOP = re.compile(
+    r"\b(?:don'?t|do\s+not|never|not|no\s+need\s+to)\s+(?:stop|halt|pause|wait|quit|cancel|abort|freeze)\b|"
+    r"\b(?:keep\s+going|carry\s+on|continue|go\s+ahead|don'?t\s+mind\s+me)\b|"
+    r"(?:别停|不要停|不用停|继续|接着做|没事你继续)",
+    re.I,
+)
+_REPORTED_SPEECH = re.compile(
+    r"\b(?:he|she|they|someone|it|the\s+sign|the\s+message|my\s+\w+|john|alex|sam|sarah|mike|anna|tom)\s+"
+    r"(?:said|says|told\s+\w+|shouted|yelled|asked|wrote|reads?)\b|"
+    r'["“][^"”]{1,40}\b(?:stop|wait|halt|pause)\b[^"”]{0,40}["”]|'
+    r"(?:他说|她说|刚才说|上面写着).{0,10}(?:停|等一下|别动)",
+    re.I,
+)
+_OTHER_ADDRESSEE = re.compile(
+    r"^(?:(?i:hey|hi|yo|excuse\s+me)[,\s]+)?"
+    r"(?!(?i:glide|assistant|agent|ai|computer|bot|buddy|skydive)\b)"
+    r"([A-Z][a-z]{2,14})(?:,\s*|\s+)(?i:stop|wait|hold\s+on|pause|cancel|don'?t|please|can\s+you)\b"
+)
+_DIRECT_STOP = re.compile(
+    r"^(?:hey\s+(?:glide|assistant|agent|ai|computer)[,\s]+)?"
+    r"(?:please\s+)?"
+    r"(?:stop(?:\s+(?:now|it|that|clicking|acting|please|right\s+now))?|"
+    r"halt|freeze|abort|cancel(?:\s+(?:it|that|now))?|hold\s+on|wait(?:\s+a\s+(?:sec|second|moment|minute))?|"
+    r"never\s*mind|enough|quit|hands\s+off|that'?s\s+enough|"
+    r"停|停下|停止|别动|别做了|别点了|算了|取消|够了|等等|等一下|先停一下)$",
+    re.I,
+)
+_STOP_KEYWORD = re.compile(
+    r"\b(?:stop|halt|freeze|abort|cancel|hold\s+on|wait\s+a\s+sec|never\s*mind|quit)\b|"
+    r"(?:停下|停止|别动|别做了|算了|取消|等一下)",
+    re.I,
+)
+_REDIRECT_KEYWORD = re.compile(
+    r"\b(?:actually|instead|switch\s+to|change\s+(?:it\s+)?to|no[,\s]+(?:click|do|use|pick|go|move)|scratch\s+that|not\s+that\s+one)\b|"
+    r"(?:不对|改成|换成|不是那个|别点那个|撤回)",
+    re.I,
+)
+
+
+def _bare(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def is_echo(heard: str, last_spoken: str) -> bool:
+    """True when `heard` looks like acoustic feedback from Glide's own voice."""
+    a, b = _bare(heard), _bare(last_spoken)
+    if not a or not b:
+        return False
+    if len(a) >= 3 and a in b:
+        return True
+    # High word overlap with trailing segment of last_spoken
+    wa = set(re.findall(r"[a-z0-9\u4e00-\u9fff]+", heard.lower()))
+    wb = set(re.findall(r"[a-z0-9\u4e00-\u9fff]+", last_spoken.lower()))
+    return bool(wa) and len(wa) >= 2 and (len(wa & wb) / len(wa)) >= 0.8
+
+
+def classify_utterance(
+    text: str,
+    *,
+    last_spoken: str = "",
+    agent_names: tuple[str, ...] = ("glide", "assistant", "agent", "skydive"),
+) -> str:
+    """Fast local verdict: `'stop' | 'redirect' | 'ignore' | 'command'`.
+
+    - `'ignore'`: backchannel, echo, negated stop, quoted speech, or addressed to someone else.
+    - `'stop'`: unambiguous direct halt addressed to the agent (<1 ms, zero model call).
+    - `'redirect'`: mid-task correction/revision ("actually switch to red", "不对，改成…").
+    - `'command'`: general instruction or ambiguous speech (send to model / intent decider).
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return "ignore"
+    if last_spoken and is_echo(raw, last_spoken):
+        return "ignore"
+    stripped = re.sub(r"[.!！?？,，。~～…]+$", "", raw).strip()
+    if not stripped or _BACKCHANNEL.match(stripped):
+        return "ignore"
+    if _NEGATED_STOP.search(raw):
+        return "ignore"
+    if _REPORTED_SPEECH.search(raw):
+        return "ignore"
+    if m := _OTHER_ADDRESSEE.match(raw):
+        who = m.group(1).lower()
+        if who not in agent_names:
+            return "ignore"
+    if _DIRECT_STOP.match(stripped):
+        return "stop"
+    if _REDIRECT_KEYWORD.search(raw):
+        return "redirect"
+    # If the utterance contains a stop word and is short (<8 words) and mentions the agent or stands cleanly, treat as stop.
+    words = raw.split()
+    if _STOP_KEYWORD.search(raw) and len(words) <= 6 and not any(w.lower() in ("if", "when", "until", "don't", "not") for w in words):
+        return "stop"
+    return "command"

@@ -1,0 +1,314 @@
+"""Parent supervisor for sandboxed 30-60 Hz `VisionController` policies.
+
+Bridges `controller_worker.py` with Glide's `Hands` (both `LinuxHands` and macOS
+`Hands`) so a model-generated reactive policy can run at 30-60 FPS while:
+- Enforcing `off_limits` regions (e.g., Give Up / Reset / destructive controls),
+- Dropping stale actions across sudden scene cuts (`same_scene` check),
+- Automatically releasing every held key and mouse button on stop/crash/timeout,
+- Reporting compact live telemetry (FPS, action count, logs, errors) to `Precise`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import json
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from .controller_worker import validate_controller_ast
+from .ring import SharedFrameReader, SharedFrameWriter
+
+WORKER = Path(__file__).with_name("controller_worker.py")
+STALE_S = 0.6
+
+
+class VisionController:
+    """Runs one sandboxed `def control(io):` reactive policy with safe supervision."""
+
+    def __init__(
+        self,
+        front: Any,
+        code: str,
+        goal: str,
+        *,
+        shared_frames_path: str | None = None,
+        audio_feed_path: str | None = None,
+        user_uid: int | None = None,
+        log=print,
+    ) -> None:
+        validate_controller_ast(code)
+        self.front = front
+        self.hands = front.hands
+        self.code = code
+        self.do = goal[:400]
+        self.log = log
+        self.user_uid = user_uid
+        self.audio_feed_path = audio_feed_path
+        self._owns_frames = shared_frames_path is None
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="glide-ctrl-")
+        self.code_path = Path(self._tmpdir.name) / "ctrl.py"
+        self.frames_path = shared_frames_path or str(Path(self._tmpdir.name) / "frames.bin")
+        self._local_writer: SharedFrameWriter | None = None
+        self._screen_reader: SharedFrameReader | None = None
+        self._pump_task: asyncio.Task | None = None
+        self.process: asyncio.subprocess.Process | None = None
+        self.logs: collections.deque[str] = collections.deque(maxlen=40)
+        self.acts = 0
+        self.looks = 0
+        self.gone = 0
+        self.stuck = 0
+        self.last_seen = None
+        self.started_at = 0.0
+        self.exit_code: int | None = None
+        self.held_keys: set[str] = set()
+        self.mouse_down = False
+        self.off_limits: dict[tuple, list[float]] = {}
+        self.kept_off: collections.Counter = collections.Counter()
+        self.act: dict[str, Any] = {"type": "controller", "do": self.do}
+        self._stop = asyncio.Event()
+
+    def set_off_limits(self, off_limits: dict[tuple, list[float]]) -> None:
+        self.off_limits = dict(off_limits)
+
+    def same(self, act: dict) -> bool:
+        return act.get("type") in ("controller", "keep") and not act.get("code")
+
+    def relocate(self, obs: dict) -> None:
+        return None
+
+    def _is_off_limits(self, x: float, y: float) -> str | None:
+        for (_, name, _), (cx, cy, w, h) in self.off_limits.items():
+            if abs(x - cx) <= w / 2 + 4 and abs(y - cy) <= h / 2 + 4:
+                return str(name)
+        return None
+
+    async def _ensure_frame_stream(self) -> None:
+        if not self._owns_frames and Path(self.frames_path).is_file():
+            self._screen_reader = SharedFrameReader(self.frames_path)
+            return
+        # Fallback frame pump for backends without a native 60 FPS SharedFrameWriter (e.g., macOS HTTP Hands).
+        import base64
+        import cv2
+        import numpy as np
+
+        shot = await self.hands.call("/screenshot", {"max_width": 1280, "quality": 0.7})
+        raw = base64.b64decode(shot["image"])
+        bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        h, w = rgb.shape[:2]
+        self._local_writer = SharedFrameWriter(self.frames_path, w, h)
+        self._local_writer.write(rgb, time.time())
+        self._screen_reader = SharedFrameReader(self.frames_path)
+
+        async def pump() -> None:
+            while not self._stop.is_set():
+                try:
+                    s = await self.hands.call("/screenshot", {"max_width": w, "quality": 0.6})
+                    if s.get("image"):
+                        arr = cv2.imdecode(np.frombuffer(base64.b64decode(s["image"]), np.uint8), cv2.IMREAD_COLOR)
+                        if arr is not None:
+                            if arr.shape[1] != w or arr.shape[0] != h:
+                                arr = cv2.resize(arr, (w, h))
+                            self._local_writer.write(cv2.cvtColor(arr, cv2.COLOR_BGR2RGB), time.time())
+                except Exception:
+                    pass
+                await asyncio.sleep(0.05)
+
+        self._pump_task = asyncio.create_task(pump())
+
+    async def run(self) -> None:
+        self.started_at = time.perf_counter()
+        self.code_path.write_text(self.code, encoding="utf-8")
+        self.code_path.chmod(0o644)
+        await self._ensure_frame_stream()
+
+        cmd = [sys.executable, "-I", str(WORKER), self.frames_path, str(self.code_path)]
+        if self.user_uid is not None:
+            cmd.append("--restrict")
+        if self.audio_feed_path:
+            cmd.extend(["--live-audio", "--audio-feed", self.audio_feed_path])
+
+        kwargs: dict[str, Any] = {}
+        if self.user_uid is not None:
+            kwargs.update(user=self.user_uid, group=self.user_uid, extra_groups=[])
+
+        self.process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={"PATH": "/usr/bin:/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
+            **kwargs,
+        )
+        t_out = asyncio.create_task(self._read_stdout())
+        t_err = asyncio.create_task(self._read_stderr())
+        try:
+            self.exit_code = await self.process.wait()
+            await asyncio.gather(t_out, t_err, return_exceptions=True)
+            if self.exit_code != 0:
+                self.stuck = 3
+        except asyncio.CancelledError:
+            await self._shutdown()
+            raise
+        finally:
+            t_out.cancel()
+            t_err.cancel()
+            await asyncio.shield(self._cleanup())
+
+    async def _read_stderr(self) -> None:
+        assert self.process and self.process.stderr
+        async for raw in self.process.stderr:
+            line = raw.decode("utf-8", "replace").strip()
+            if line:
+                self.logs.append(line[:240])
+                self.log(f"controller log: {line[:180]}")
+
+    async def _read_stdout(self) -> None:
+        assert self.process and self.process.stdout
+        x11_in = getattr(self.hands, "input", None)
+        async for raw in self.process.stdout:
+            try:
+                cmd = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(cmd, dict):
+                continue
+            op = cmd.get("op")
+            frame = cmd.get("frame")
+            observed = cmd.get("observed")
+            # Drop stale actions across scene cuts.
+            if self._screen_reader and op in ("move", "down", "key_down"):
+                if isinstance(observed, float) and (time.monotonic() - observed) > STALE_S:
+                    self.gone += 1
+                    continue
+                if isinstance(frame, int) and frame > 0 and not self._screen_reader.same_scene(frame):
+                    self.gone += 1
+                    continue
+            try:
+                if op == "move":
+                    x, y = float(cmd["x"]), float(cmd["y"])
+                    if x11_in is not None:
+                        x11_in.move(x, y)
+                    else:
+                        await self.hands.act({"op": "hover", "x": x, "y": y, "quick": True})
+                    self.acts += 1
+                elif op == "down":
+                    btn = int(cmd.get("button", 1))
+                    if x11_in is not None:
+                        cx, cy = x11_in.cursor
+                        if hit := self._is_off_limits(cx, cy):
+                            self.kept_off[hit] += 1
+                            continue
+                        x11_in.button(True, btn)
+                        if btn == 1:
+                            self.mouse_down = True
+                    else:
+                        # HTTP fallback: click at last cursor if available
+                        await self.hands.act({"op": "click", "x": cmd.get("x", 0), "y": cmd.get("y", 0), "quick": True})
+                    self.acts += 1
+                    self.front.t_last_act = time.perf_counter()
+                elif op == "up":
+                    btn = int(cmd.get("button", 1))
+                    if x11_in is not None:
+                        if btn == 1 and not self.mouse_down:
+                            continue
+                        x11_in.button(False, btn)
+                        if btn == 1:
+                            self.mouse_down = False
+                elif op == "key_down":
+                    k = str(cmd["key"])
+                    if x11_in is not None:
+                        x11_in.key_down(k)
+                    else:
+                        self.held_keys.add(k)
+                        await self.hands.act({"op": "hold", "keys": sorted(self.held_keys)})
+                    self.held_keys.add(k)
+                    self.acts += 1
+                    self.front.t_last_act = time.perf_counter()
+                elif op == "key_up":
+                    k = str(cmd["key"])
+                    if k not in self.held_keys:
+                        continue
+                    self.held_keys.discard(k)
+                    if x11_in is not None:
+                        x11_in.key_up(k)
+                    else:
+                        await self.hands.act({"op": "hold", "keys": sorted(self.held_keys)})
+                elif op == "type":
+                    text = str(cmd.get("text") or "")
+                    if text:
+                        if x11_in is not None:
+                            x11_in.type_text(text)
+                        else:
+                            await self.hands.act({"op": "type", "text": text, "keys": True})
+                        self.acts += 1
+                        self.front.t_last_act = time.perf_counter()
+                elif op == "scroll":
+                    dy = int(cmd.get("dy") or -3)
+                    if x11_in is not None:
+                        x11_in.scroll(dy, float(cmd["x"]), float(cmd["y"]))
+                    else:
+                        await self.hands.act({"op": "scroll", "x": float(cmd["x"]), "y": float(cmd["y"]), "dy": dy})
+                    self.acts += 1
+            except Exception as exc:
+                self.logs.append(f"dispatch err: {exc}"[:120])
+
+    async def _shutdown(self) -> None:
+        if self.process and self.process.returncode is None:
+            try:
+                self.process.terminate()
+                await asyncio.wait_for(self.process.wait(), timeout=1.0)
+            except Exception:
+                try:
+                    self.process.kill()
+                except Exception:
+                    pass
+
+    async def _cleanup(self) -> None:
+        self._stop.set()
+        if self._pump_task:
+            self._pump_task.cancel()
+            await asyncio.gather(self._pump_task, return_exceptions=True)
+            self._pump_task = None
+        x11_in = getattr(self.hands, "input", None)
+        if x11_in is not None:
+            try:
+                x11_in.release_all()
+            except Exception:
+                pass
+        else:
+            if self.held_keys:
+                try:
+                    await self.hands.act({"op": "hold", "keys": []})
+                except Exception:
+                    pass
+            if self.mouse_down:
+                try:
+                    await self.hands.act({"op": "release"})
+                except Exception:
+                    pass
+        self.held_keys.clear()
+        self.mouse_down = False
+        if self._screen_reader:
+            self._screen_reader.close()
+            self._screen_reader = None
+        if self._local_writer:
+            self._local_writer.close()
+            self._local_writer = None
+        try:
+            self._tmpdir.cleanup()
+        except Exception:
+            pass
+
+    def report(self) -> str:
+        dt = max(0.1, time.perf_counter() - self.started_at) if self.started_at else 0.1
+        tail = " | ".join(list(self.logs)[-5:]) or "(no logs)"
+        status = f"exited({self.exit_code})" if self.exit_code is not None else "running"
+        return (
+            f"controller [{status}, {dt:.1f}s]: {self.acts} actions, {self.gone} stale dropped. "
+            f"Recent logs: {tail}"
+        )

@@ -1,0 +1,426 @@
+"""Unit & integration tests for Glide's full-duplex synthesis modules.
+
+Run with:
+    brain/.venv/bin/python -m unittest tests/test_synthesis.py -v
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import math
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "brain"))
+
+from glide_brain import (  # noqa: E402
+    audio_dsp,
+    captions,
+    clock,
+    code_brain,
+    config,
+    controller,
+    controller_worker,
+    gemini_live,
+    instant,
+    interruption,
+    memory,
+    places,
+    realtime,
+    reflex,
+    ring,
+    zoom,
+)
+
+try:
+    import cv2  # noqa: E402
+    import numpy as np  # noqa: E402
+
+    HAS_CV = True
+except ImportError:
+    HAS_CV = False
+
+
+class TestClockAndTelemetry(unittest.TestCase):
+    def test_six_clock_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = clock.SessionClock()
+            tl = clock.TelemetryLog(Path(d) / "t.jsonl")
+            t0 = c.now()
+            tl.record_action(clock.ActionTiming(turn=1, index=0, command="click", frame_t=t0, dispatched_t=t0 + 0.0425))
+            tl.record_action(clock.ActionTiming(turn=1, index=1, command="key", frame_t=t0 + 0.05, dispatched_t=t0 + 0.0625))
+            s = tl.summary()
+            self.assertEqual(s["actions"], 2)
+            self.assertTrue((Path(d) / "t.jsonl").is_file())
+
+
+class TestInstantCommands(unittest.TestCase):
+    def test_bilingual_matches(self):
+        self.assertEqual(instant.match_instant("scroll down 3")[0], {"op": "scroll", "dy": -3})
+        self.assertEqual(instant.match_instant("向下滚动")[0], {"op": "scroll", "dy": -5})
+        self.assertEqual(instant.match_instant("next tab")[0], {"op": "key", "combo": "ctrl+tab"})
+        self.assertEqual(instant.match_instant("撤销", platform="darwin")[0], {"op": "key", "combo": "cmd+z"})
+        self.assertEqual(instant.match_instant("undo", platform="linux")[0], {"op": "key", "combo": "ctrl+z"})
+        self.assertEqual(instant.match_instant("reload")[0]["op"], "key")
+
+    def test_rejects_complex_and_destructive(self):
+        self.assertIsNone(instant.match_instant("scroll down and click submit"))
+        self.assertIsNone(instant.match_instant("write a poem"))
+        self.assertIsNone(instant.match_instant("press cmd+q"))
+        self.assertIsNone(instant.match_instant("press alt+f4"))
+
+
+class TestSelectiveInterruption(unittest.TestCase):
+    def test_direct_stops(self):
+        for s in ("stop", "Stop now!", "hold on", "wait a sec", "停", "停下", "别动", "算了"):
+            self.assertEqual(interruption.classify_utterance(s), "stop", s)
+
+    def test_false_positive_immunity(self):
+        # Negated stops, reported speech, other addressees, backchannels, and echo MUST be ignored!
+        for s in (
+            "don't stop",
+            "do not stop clicking",
+            "keep going",
+            "别停，继续",
+            "he said stop right there",
+            'the sign says "stop"',
+            "Hey Alex, stop doing that",
+            "Sarah wait for me",
+            "uh-huh",
+            "mm-hm",
+            "嗯嗯",
+            "好的",
+        ):
+            self.assertEqual(interruption.classify_utterance(s), "ignore", s)
+
+    def test_echo_and_redirect(self):
+        self.assertEqual(
+            interruption.classify_utterance("已完成文件保存", last_spoken="我已经帮你已完成文件保存了"),
+            "ignore",
+        )
+        self.assertEqual(interruption.classify_utterance("actually switch to red"), "redirect")
+        self.assertEqual(interruption.classify_utterance("不对，改成蓝色的那个"), "redirect")
+        self.assertEqual(interruption.classify_utterance("click the top left button"), "command")
+
+
+class TestAudioDSP(unittest.TestCase):
+    def test_note_detector_pitch_intervals_and_bpm(self):
+        nd = audio_dsp.NoteDetector()
+        # Feed 4 clean quarter notes at 120 BPM (0.5s apart): A4 (440), C5 (523.25), E5 (659.25), A5 (880)
+        freqs = [(0.50, 440.0), (1.00, 523.25), (1.50, 659.25), (2.00, 880.0)]
+        events = []
+        for onset, hz in freqs:
+            events.append({"kind": "sound", "t": onset, "hz": hz, "rms": 0.15})
+            events.append({"kind": "sound", "t": onset + 0.03, "hz": hz, "rms": 0.14})
+        notes = nd.read(events)
+        self.assertEqual([n["note"] for n in notes], ["A4", "C5", "E5", "A5"])
+        self.assertEqual(nd.intervals(), [3, 4, 5])
+        self.assertAlmostEqual(nd.bpm(), 120.0, delta=2.0)
+
+    def test_audio_feed_reader_live_jsonl(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "events.jsonl"
+            p.write_text("", encoding="utf-8")
+            reader = audio_dsp.AudioFeedReader(p, live=False)
+            with p.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"kind": "speech", "t": 1.2, "text": "click the", "final": False}) + "\n")
+                fp.write(json.dumps({"kind": "speech", "t": 1.2, "text": "click the blue cup", "final": True}) + "\n")
+                fp.write(json.dumps({"kind": "sound", "t": 2.0, "hz": 440.0, "rms": 0.2}) + "\n")
+                fp.write(json.dumps({"kind": "sound", "t": 2.03, "hz": 440.0, "rms": 0.18}) + "\n")
+            self.assertTrue(reader.ready())
+            evs = reader.read()
+            self.assertEqual(len(evs), 4)
+            self.assertEqual(len(reader.recent_speech()), 1)
+            self.assertEqual(reader.recent_speech()[0]["text"], "click the blue cup")
+            self.assertIn("A4", reader.summary())
+
+    @unittest.skipUnless(HAS_CV, "requires numpy")
+    def test_pcm16_spectrum_sine(self):
+        sr = 16000
+        t = np.arange(1024) / sr
+        sig = (0.5 * np.sin(2 * math.pi * 440.0 * t) * 32767).astype("<i2")
+        res = audio_dsp.pcm16_spectrum(sig.tobytes(), sr)
+        self.assertIsNotNone(res)
+        self.assertAlmostEqual(res["hz"], 440.0, delta=5.0)
+
+
+class TestMemoryHistoryStore(unittest.TestCase):
+    def test_ledger_and_recall(self):
+        with tempfile.TemporaryDirectory() as d:
+            hs = memory.HistoryStore(Path(d) / "hist", max_entries=100, max_images=2)
+            fake_jpg = base64.b64encode(b"\xff\xd8\xff\xd9").decode()
+            hs.add("obs", "Initial Legend: Red=North, Blue=South", image_b64=fake_jpg)
+            hs.add("speech", "First deliver to zone A")
+            hs.add("obs", "Map screen 2", image_b64=fake_jpg)
+            hs.add("obs", "Map screen 3", image_b64=fake_jpg)  # evicts #1 from RAM, still on disk!
+            hs.add("speech", "Actually change delivery to zone B")
+            ledger = hs.ledger()
+            self.assertIn("zone A", ledger)
+            self.assertIn("zone B", ledger)
+
+            rec_speech = hs.recall("all_speech")
+            self.assertEqual(len(rec_speech.lines), 2)
+
+            rec_start = hs.recall("start")
+            self.assertTrue(any("Legend" in ln for ln in rec_start.lines))
+            self.assertGreaterEqual(len(rec_start.images), 1)
+
+            rec_kw = hs.recall("Legend")
+            self.assertEqual(len(rec_kw.lines), 1)
+            self.assertEqual(len(rec_kw.images), 1)
+
+
+class TestCodeBrainAndSandboxing(unittest.TestCase):
+    def test_run_solve_pure_math_and_bfs(self):
+        code = (
+            "from collections import deque\n"
+            "q = deque([(0, 0)])\n"
+            "seen = {0}\n"
+            "while q:\n"
+            "    x, d = q.popleft()\n"
+            "    if x == 7:\n"
+            "        print(f'steps={d}')\n"
+            "        break\n"
+            "    for nx in (x + 1, x * 2):\n"
+            "        if nx <= 10 and nx not in seen:\n"
+            "            seen.add(nx); q.append((nx, d + 1))\n"
+        )
+        out = code_brain.run_solve(code)
+        self.assertEqual(out, "steps=5")
+
+    def test_run_solve_rejects_io_and_os(self):
+        for bad in (
+            "import os\nprint(os.listdir('.'))",
+            "open('/etc/passwd').read()",
+            "__import__('subprocess').run(['ls'])",
+        ):
+            with self.assertRaises(ValueError):
+                code_brain.run_solve(bad)
+
+    def test_controller_ast_validator(self):
+        good = "def control(io):\n    rgb = io.frame()\n    io.click(10, 20)\n"
+        controller_worker.validate_controller_ast(good)
+        for bad in (
+            "x = 1",  # missing control(io)
+            "import os\ndef control(io): pass",
+            "def control(io):\n    open('x', 'w')",
+            "def control(io):\n    ().__class__.__bases__",
+        ):
+            with self.assertRaises(ValueError):
+                controller_worker.validate_controller_ast(bad)
+
+
+@unittest.skipUnless(HAS_CV, "requires numpy and cv2")
+class TestVisionAndControllerSubprocess(unittest.IsolatedAsyncioTestCase):
+    def test_frame_ring_and_diff_box(self):
+        buf = ring.FrameRingBuffer(maxlen=16)
+        f0 = np.zeros((240, 320, 3), dtype=np.uint8)
+        f1 = f0.copy()
+        f1[100:130, 140:180] = (255, 0, 0)
+        buf.push(f0, mono_t=10.0, force=True)
+        buf.push(f1, mono_t=10.5)
+        latest = buf.latest()
+        self.assertIsNotNone(latest)
+        self.assertIsNotNone(latest.motion_box)
+        self.assertGreater(latest.changed_frac, 0.01)
+        near = buf.frames_around(10.05, offsets=(0.0,))
+        self.assertEqual(near[0][1].mono_t, 10.0)
+
+    def test_zoom_and_coordinate_mapping(self):
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        img[200:300, 400:500] = (20, 200, 40)
+        zr = zoom.make_zoom(img, [380, 180, 160, 160])
+        self.assertTrue(len(zr.image_b64) > 100)
+        sx, sy = zr.to_screen(zr.out_w / 2, zr.out_h / 2)
+        self.assertAlmostEqual(sx, 460.0, delta=2.0)
+        self.assertAlmostEqual(sy, 260.0, delta=2.0)
+
+    def test_visual_diagnostics(self):
+        f0 = np.zeros((240, 320, 3), dtype=np.uint8)
+        f1 = f0.copy()
+        f1[50:80, 100:140] = (10, 220, 30)
+        diag = code_brain.visual_diagnostics([f0, f1])
+        self.assertIn("320x240", diag)
+        self.assertIn("rgb=(10, 220, 30)", diag)
+
+    async def test_vision_controller_real_worker_and_off_limits(self):
+        with tempfile.TemporaryDirectory() as d:
+            fpath = str(Path(d) / "frames.bin")
+            writer = ring.SharedFrameWriter(fpath, 320, 240)
+            frame = np.zeros((240, 320, 3), dtype=np.uint8)
+            frame[100:130, 150:180] = (255, 20, 20)  # bright red target at (165, 115)
+            frame[10:30, 260:310] = (20, 255, 20)  # green "Give up" button at (285, 20)
+            writer.write(frame, time.time())
+
+            class FakeX11In:
+                def __init__(self):
+                    self.cursor = (0.0, 0.0)
+                    self.clicks = []
+                    self.keys = []
+                    self.released = False
+
+                def move(self, x, y):
+                    self.cursor = (x, y)
+
+                def button(self, down, btn=1):
+                    if down:
+                        self.clicks.append((self.cursor[0], self.cursor[1], btn))
+
+                def key_down(self, k):
+                    self.keys.append(("down", k))
+
+                def key_up(self, k):
+                    self.keys.append(("up", k))
+
+                def release_all(self):
+                    self.released = True
+
+            class FakeHands:
+                def __init__(self):
+                    self.input = FakeX11In()
+
+            class FakeFront:
+                def __init__(self):
+                    self.hands = FakeHands()
+                    self.t_last_act = 0.0
+
+            front = FakeFront()
+            code = (
+                "def control(io):\n"
+                "    rgb = io.frame(timeout=1.0)\n"
+                "    reds = io.color_blobs(rgb, (255, 20, 20), tolerance=30, min_area=50)\n"
+                "    if reds:\n"
+                "        io.click(reds[0]['x'], reds[0]['y'])\n"
+                "    # Also attempt clicking the off-limits green box:\n"
+                "    io.click(285, 20)\n"
+                "    io.key_down('space')\n"
+                "    io.done('clicked target')\n"
+            )
+            ctrl = controller.VisionController(front, code, "click red blob", shared_frames_path=fpath, log=lambda m: None)
+            ctrl.set_off_limits({("Button", "Give up", 0): [285.0, 20.0, 50.0, 20.0]})
+            await asyncio.wait_for(ctrl.run(), timeout=8.0)
+            writer.close()
+
+            # Red blob click landed, green off-limits click was blocked, and release_all cleaned up space!
+            self.assertEqual(len(front.hands.input.clicks), 1)
+            cx, cy, _ = front.hands.input.clicks[0]
+            self.assertAlmostEqual(cx, 165.0, delta=3.0)
+            self.assertAlmostEqual(cy, 115.0, delta=3.0)
+            self.assertEqual(ctrl.kept_off["Give up"], 1)
+            self.assertTrue(front.hands.input.released)
+
+
+class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
+    def _make_front(self, *, allow_shell=False, audio_feed_path=None):
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+        cfg["realtime"].update(model="", speak=False, stream=False, head_start=False, verify=False)
+        cfg["system2"]["allow_shell"] = allow_shell
+
+        class FakeHands:
+            async def observe(self, **k):
+                return {"app": "Chrome", "window": "Game", "pid": 42, "elements": [
+                    {"id": 1, "role": "Button", "name": "Give up", "x": 100, "y": 20, "w": 80, "h": 24},
+                    {"id": 2, "role": "Button", "name": "Submit", "x": 300, "y": 400, "w": 80, "h": 24},
+                ], "apps": ["Chrome"]}
+
+            async def call(self, path, body=None):
+                return {"pid": 42, "apps": ["Chrome"], "own_pid": 1}
+
+            async def act(self, op):
+                return {"ok": True}
+
+            async def status(self, state, text=None, steps=None):
+                pass
+
+            async def note(self, text):
+                pass
+
+        return captions.front(cfg, FakeHands(), lambda m: None, audio_feed_path=audio_feed_path)
+
+    async def test_reflex_blocks_give_up_button(self):
+        f = self._make_front()
+        f.obs = await f.hands.observe()
+        r = reflex.Reflex(f, f.cfg["reflex"], lambda m: None)
+        r.rules({"do": "click targets", "use": ["click"]})
+        self.assertEqual(r._named([100.0, 20.0]), "Give up")
+        self.assertTrue(r._keep_off([100.0, 20.0]))
+        self.assertEqual(r.stuck, 3)
+
+    async def test_solve_recall_and_shell_gating(self):
+        f = self._make_front(allow_shell=False)
+        f.history_store.add("speech", "Secret code is 9421")
+        seen_prompts = []
+        plan = [
+            [{"type": "solve", "code": "print(6 * 7)"}],
+            [{"type": "recall", "query": "all_speech"}],
+            [{"type": "shell", "cmd": "echo hi"}],
+            [{"type": "done", "say": "42 and 9421"}],
+        ]
+
+        async def fake_act(system, text, image, **kwargs):
+            seen_prompts.append(text)
+            return {"actions": plan.pop(0)}
+
+        f.precise.act = fake_act
+        f.request = "compute and recall"
+        finished, _ = await f._drive("compute and recall", 0)
+        self.assertEqual(finished, "42 and 9421")
+        # Prompt #2 sees solve output "42"; Prompt #3 sees recalled "9421"; Prompt #4 sees shell refused
+        self.assertIn("42", seen_prompts[1])
+        self.assertIn("9421", seen_prompts[2])
+        self.assertIn("未启用 shell", seen_prompts[3])
+
+        # With allow_shell=True, shell runs and prompt mentions shell action
+        f2 = self._make_front(allow_shell=True)
+        self.assertIn('"shell"', f2._drive_prompt())
+        lbl, note, bad = await f2._drive_act({"type": "shell", "cmd": "echo glide_ok"})
+        self.assertFalse(bad)
+        self.assertIn("glide_ok", note)
+
+    async def test_audio_feed_selective_stop_and_ignore(self):
+        with tempfile.TemporaryDirectory() as d:
+            feed = Path(d) / "events.jsonl"
+            feed.write_text("", encoding="utf-8")
+            f = self._make_front(audio_feed_path=feed)
+            # Write false-positive stop ("don't stop") -> MUST NOT stop!
+            with feed.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"kind": "speech", "t": 1.0, "text": "don't stop, keep going", "final": True}) + "\n")
+                fp.write(json.dumps({"kind": "speech", "t": 2.0, "text": "Hey Alex, stop", "final": True}) + "\n")
+            self.assertIsNone(f._poll_audio())
+            self.assertFalse(f._audio_stopped)
+            # Now write direct stop -> MUST halt immediately!
+            with feed.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"kind": "speech", "t": 3.0, "text": "Stop now!", "final": True}) + "\n")
+            self.assertEqual(f._poll_audio(), "stop")
+            self.assertTrue(f._audio_stopped)
+
+    def test_config_load_file_and_gemini_live_routing(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "eval.conf"
+            p.write_text(
+                '[providers.openai]\nbase_url = "https://gw.example/v1"\nkey = "TEST_K"\n'
+                '[providers.google]\nbase_url = "https://generativelanguage.googleapis.com/v1beta/openai"\nkey = "TEST_G"\n'
+                '[realtime]\nprovider = "google"\nmodel = "gemini-4-live"\n'
+                '[system2]\nprovider = "openai"\nmodel = "gpt-6.3-astra"\nallow_shell = true\n',
+                encoding="utf-8",
+            )
+            cfg = config.load_file(p)
+            self.assertEqual(cfg["system2"]["base_url"], "https://gw.example/v1")
+            self.assertTrue(cfg["system2"]["allow_shell"])
+            self.assertTrue(gemini_live.is_gemini_live(cfg["realtime"]))
+            f = captions.front(cfg, realtime.Hands(), lambda m: None)
+            self.assertIsInstance(f, gemini_live.GeminiLiveFront)
+
+    def test_places_zoom_scaling(self):
+        shot = {"width": 1280, "height": 720, "pt_per_px": 1.0, "origin_x": 0, "origin_y": 0}
+        act = places.to_pixels({"type": "zoom", "rect": [250, 500, 500, 250]}, shot)
+        self.assertEqual(act["rect"], [320.0, 360.0, 640.0, 180.0])
+
+
+if __name__ == "__main__":
+    unittest.main()

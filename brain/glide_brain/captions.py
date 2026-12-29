@@ -149,4 +149,10 @@ class CaptionFront(RealtimeFront):
 
 
 def front(cfg: dict, *a, **k) -> RealtimeFront:
-    return (RealtimeFront if cfg["realtime"].get("model") else CaptionFront)(cfg, *a, **k)
+    if not cfg["realtime"].get("model"):
+        return CaptionFront(cfg, *a, **k)
+    from .gemini_live import GeminiLiveFront, is_gemini_live
+
+    if is_gemini_live(cfg["realtime"]):
+        return GeminiLiveFront(cfg, *a, **k)
+    return RealtimeFront(cfg, *a, **k)

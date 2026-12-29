@@ -1,22 +1,25 @@
 """glide_brain serve        run under Glide.app (JSON lines on stdin)
 glide_brain task "..."   run one task against a running Glide.app
+glide_brain run ...      run one headless task (Linux X11 or macOS) with full synthesis stack
 glide_brain observe      print what the planner would see now
 glide_brain hotwords     print the words speech recognition is told to expect
 glide_brain check        check keys, models, speech recognition and Glide.app permissions"""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import json
 import re
 import sys
 import time
+from pathlib import Path
 
 from . import config
 from .agent import STOP_ONLY, Agent, fmt_obs
 from .asr import REFUSED, Listener, Utterance, refused
-from .hands import Hands
+from .hands import Hands, make_hands
 from .lexicon import Lexicon
 from .captions import CaptionFront, front as make_front
 from .realtime import UNREACHABLE, RealtimeFront, unreachable
@@ -335,12 +338,113 @@ async def check() -> None:
     print("有问题，见上面的 ✗" if not ok else "正常，标 ○ 的功能补上 key 才会完整" if any(f["state"] != "on" for f in cfg["setup"]["features"]) else "全部正常")
 
 
+async def run_headless(argv: list[str]) -> None:
+    p = argparse.ArgumentParser(prog="glide_brain run")
+    p.add_argument("--task", required=True, help="Task instruction to execute")
+    p.add_argument("--config", default="", help="Path to TOML/JSON config file")
+    p.add_argument("--models", default="", help="Model set override")
+    p.add_argument("--backend", default="auto", choices=("auto", "mac", "linux"))
+    p.add_argument("--display", default="", help="X11 display for linux backend (e.g. :99)")
+    p.add_argument("--out", default="", help="Directory for result.json, telemetry.jsonl, and history")
+    p.add_argument("--minutes", type=float, default=10.0, help="Max task duration in minutes")
+    p.add_argument("--max-looks", type=int, default=400, help="Max strong-model looks")
+    p.add_argument("--audio-feed", default="", help="Path to JSONL audio event feed (e.g. /run/audio/events.jsonl)")
+    p.add_argument("--allow-shell", action="store_true", help="Enable System-2 desktop shell action (OSWorld/local)")
+    p.add_argument("--no-reflex", action="store_true", help="Disable fast reflex vision model")
+    p.add_argument("--no-controller", action="store_true", help="Disable 60Hz sandboxed VisionController")
+    p.add_argument("--no-verify", action="store_true", help="Skip post-done visual verification")
+    args = p.parse_args(argv)
+
+    cfg = config.load_file(args.config, args.models or None) if args.config else config.load(args.models or None)
+    cfg["realtime"]["model"] = ""  # Headless text-driven mode uses CaptionFront + Precise/Reflex/Controller directly
+    cfg["realtime"]["speak"] = False
+    cfg["realtime"]["stream"] = False
+    cfg["realtime"]["verify"] = not args.no_verify
+    cfg["realtime"]["max_task_min"] = float(args.minutes)
+    cfg["realtime"]["max_looks"] = int(args.max_looks)
+    cfg["realtime"]["confirm_s"] = 0.0
+    if args.no_reflex:
+        cfg["reflex"]["model"] = ""
+    cfg.setdefault("system2", {})
+    cfg["system2"]["allow_shell"] = bool(args.allow_shell)
+    if args.no_controller:
+        cfg["system2"]["allow_controller"] = False
+
+    out_dir = Path(args.out) if args.out else None
+    if out_dir:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    hands_kwargs = {}
+    if args.display:
+        hands_kwargs["display"] = args.display
+    if out_dir and (args.backend == "linux" or (args.backend == "auto" and sys.platform.startswith("linux"))):
+        hands_kwargs["shared_frames_path"] = str(out_dir / "frames.bin")
+
+    hands = make_hands(args.backend, **hands_kwargs)
+    t0 = time.perf_counter()
+    front = make_front(
+        cfg,
+        hands,
+        log=log,
+        audio_feed_path=args.audio_feed or None,
+        out_dir=out_dir,
+    )
+    front.request = args.task
+    front.t_stop = t0
+    front.t_task = t0
+    front.task_open = True
+    log(
+        f"headless run: backend={type(hands).__name__}, precise={cfg['precise']['model']}, "
+        f"reflex={cfg['reflex']['model'] or 'off'}, system2={cfg['system2'].get('model') or 'precise'}, "
+        f"shell={cfg['system2']['allow_shell']}, audio_feed={args.audio_feed or 'off'}"
+    )
+    finished, seen_done, error = "", False, ""
+    try:
+        obs = await front._observe_safely()
+        front.obs, front.shot = obs, obs.get("screenshot")
+        front.before = f"{obs.get('app') or '-'} | {obs.get('window') or '-'}"
+        finished, seen_done = await asyncio.wait_for(
+            front._drive(args.task, 0),
+            timeout=max(5.0, float(args.minutes) * 60.0),
+        )
+    except (TimeoutError, asyncio.TimeoutError):
+        finished, error = "timeout", f"timeout after {args.minutes:.1f} min"
+        log(f"headless run: {error}")
+    except Exception as exc:  # noqa: BLE001
+        finished, error = f"error: {exc}", f"{type(exc).__name__}: {exc}"
+        log(f"headless run crashed: {error}")
+    finally:
+        front.stop()
+        if hasattr(hands, "close"):
+            try:
+                hands.close()
+            except Exception:
+                pass
+
+    elapsed = time.perf_counter() - t0
+    summary = {
+        "task": args.task,
+        "finished": finished,
+        "seen_done": seen_done,
+        "error": error,
+        "elapsed_s": round(elapsed, 2),
+        "looks": front.looks,
+        "steps": front.steps,
+        "telemetry": front.telemetry.summary(),
+    }
+    if out_dir:
+        (out_dir / "result.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"headless done in {elapsed:.1f}s ({front.looks} looks, {len(front.steps)} steps): {finished}")
+
+
 def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
     if cmd == "serve":
         asyncio.run(serve())
     elif cmd == "task":
         asyncio.run(one_task(" ".join(sys.argv[2:])))
+    elif cmd == "run":
+        asyncio.run(run_headless(sys.argv[2:]))
     elif cmd == "observe":
         asyncio.run(observe())
     elif cmd == "hotwords":

@@ -14,20 +14,29 @@ are deleted, so the context does not grow with every step."""
 from __future__ import annotations
 
 import array
+import os
 import re
 import asyncio
 import base64
 import json
 import time
+from pathlib import Path
 
 import websockets
 
-from . import config, places
+from . import code_brain, config, places
 from .agent import STOP_ONLY, describe, fmt_obs, intent
+from .audio_dsp import AudioFeedReader
+from .clock import ActionTiming, SessionClock, TelemetryLog
+from .controller import VisionController
 from .hands import Hands
+from .instant import match_instant
+from .interruption import classify_utterance, is_echo
 from .llm import LLM
 from .line import RECONNECTING, Line
-from .reflex import Reflex, Repeat
+from .memory import HistoryStore
+from .reflex import ABORT_CONTROL, Reflex, Repeat
+from .zoom import ZoomRegion, make_zoom
 
 INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的通用助手。任何 App、任何界面、任何任务你都能像熟练的人一样完成：打开和切换 App、点击、输入、快捷键、滚动、拖动、在画布上画画和手写、读屏幕回答问题、在 App 之间搬运内容、上网查资料……没见过的界面也一样：看屏幕，判断，动手，看结果，再调整。麦克风一直开着。
 对话里会不断给你屏幕（带编号的截图，以及最前面 App 的界面元素清单：编号、角色、名称、状态、当前值、位置）。截图是最前面的窗口，能看到鼠标指针；红色十字是你上一个点击/拖动的落点，用它核对上一步点没点准。旧屏幕只用来回顾，操作一律以编号最大的最新屏幕为准，元素编号也只用最新屏幕里的。
@@ -161,7 +170,8 @@ class Resampler:
 
 
 class RealtimeFront:
-    def __init__(self, cfg: dict, hands: Hands, log=print, lexicon=None, caption=lambda: ""):
+    def __init__(self, cfg: dict, hands: Hands, log=print, lexicon=None, caption=lambda: "",
+                 *, audio_feed_path: str | Path | None = None, out_dir: str | Path | None = None):
         self.cfg = cfg
         self.rt = cfg["realtime"]
         self.hands = hands
@@ -172,6 +182,21 @@ class RealtimeFront:
         self.line = Line(hands, log)
         self.precise = LLM(cfg.get("precise") or cfg["vision"])  # drives _slow
         self.checker = LLM(cfg["planner"])  # fast vision model that checks the claimed result
+        self.system2_cfg = cfg.get("system2") or {}
+        s2_spec = self.system2_cfg if self.system2_cfg.get("model") and self.system2_cfg.get("base_url") else (cfg.get("precise") or cfg["vision"])
+        self.code_brain = LLM(s2_spec)
+        self.clock = SessionClock()
+        self.telemetry = TelemetryLog(Path(out_dir) / "telemetry.jsonl" if out_dir else None)
+        self.history_store = HistoryStore(Path(out_dir) / "history" if out_dir else None)
+        feed_p = audio_feed_path or cfg.get("audio_feed") or os.environ.get("GLIDE_AUDIO_FEED")
+        self.audio_feed = AudioFeedReader(feed_p, live=True) if feed_p else None
+        self.zoom_region: ZoomRegion | None = None
+        self.recall_context: tuple[str, list[tuple[str, str]]] | None = None
+        self.last_ctrl_feedback = ""
+        self._last_hist_sig: tuple = ()
+        self._last_hist_t = 0.0
+        self._pending_onset_images: list[tuple[str, str]] = []
+        self._audio_stopped = False
         self.request = ""
         self.resample = Resampler()
         self.ws = None
@@ -385,6 +410,10 @@ class RealtimeFront:
 {"type": "wait", "ms": 500}
 {"type": "repeat", "do": {"type": "click", "id": 3}, "every_ms": 800, "times": 20}（匀速重复同一个点击或按键，由本机连着做，中间不用你看。times 是总次数；要一直做到用户另有吩咐或画面变了，就不给 times。它做的同时你会隔几秒看一次：还要继续就原样再给一个 repeat，该停或该换就给别的动作。放在 actions 最后。会发送、删除、付款的不能用。）
 {"type": "reflex", "do": "…", "moving": false, "use": ["click"], "press": []}（交给快手。画面自己一直在动、慢半拍就错过的事，你每看一次要好几秒，来不及；快手每秒看几次、看到就动手，但不会推理，也记不住前一刻看到的，只看得到 do 和画面。do 用英文写一两句：看到什么样的东西就做什么（点哪里、按哪个键、按住哪个键、鼠标移到哪），什么绝不能碰，样子和按键写具体；不要写坐标，它自己会看，坐标系也和你的不同。目标会在屏幕上飞、滑、落，点的时候已经不在原处的，才写 "moving": true；原地出现又消失的不算。use 是它可以用的动作，只列用得到的：click、drag、move、key、hold，没列的它做不了；press 是允许它点的按钮、链接的编号，没列的它点不了，画面里画出来的东西不用列。它做的同时你会隔几秒看一次：还要它做就再给一个 reflex，规则可以照旧也可以改得更准；要换做法或已经做完就给别的动作，它会立刻停手。放在 actions 最后。会发送、删除、付款的界面不要用。）
+{"type": "zoom", "rect": [left, top, width, height]}（放大查看截图中这一块的原图细节并附带全屏坐标刻度，适合读小字、数网格或精确定位；执行后会立刻把放大图带给你再动手）
+{"type": "controller", "goal": "…"}（交给本地 30-60 Hz 视觉/音频实时控制器：适合画面高速移动、需要毫秒级反应、连续追踪、精准节奏/音高同步或持续精细操控的任务。由代码大脑自动根据实时画面与声音编写沙盒控制程序并在本机高频运行，你每几秒巡检一次；还要继续就再给 controller 或 wait，要修正策略就在 goal 里写清问题，要换回自己操作就给别的动作。放在 actions 最后）
+{"type": "recall", "query": "…"}（回看本任务更早记录过的画面和语音历史：query 可写 "all_speech"、"last 2m"、"start" 或关键词，用于回忆刚才消失的提示、规则、口头更改或更早的画面）
+{"type": "solve", "code": "…"}（在无网络无文件的纯计算沙盒中运行一小段 Python 并把 print 输出带给你：适合精确算术、路径搜索、解谜推演、排布规划或几何弹道计算）
 {"type": "done", "say": "告诉用户的话"}
 {"type": "fail", "say": "一句话说为什么做不成"}
 
@@ -405,7 +434,63 @@ class RealtimeFront:
         text = self.DRIVE_PROMPT
         if not self.cfg["reflex"].get("model"):
             text = "".join(x for x in text.splitlines(True) if not x.startswith('{"type": "reflex"'))
+        if self.system2_cfg.get("allow_shell"):
+            text = text + '\n{"type": "shell", "cmd": "…"}（桌面终端可用：执行一条本机 shell 命令并返回输出，适合文件处理、批量整理、查配置或运行脚本）'
         return places.reword(text, self.precise.spec)
+
+    def _poll_audio(self) -> str | None:
+        """Poll desktop audio feed for live speech/notes; returns 'stop', 'redirect', or None."""
+        if not self.audio_feed or not self.audio_feed.ready():
+            return None
+        events = self.audio_feed.read()
+        verdict: str | None = None
+        ring = getattr(self.hands, "ring", None)
+        for ev in events:
+            if ev.get("kind") != "speech":
+                continue
+            txt = str(ev.get("text") or "").strip()
+            if not txt:
+                continue
+            is_final = bool(ev.get("final"))
+            onset_t = ev.get("t")
+            cls = classify_utterance(txt, last_spoken=self.last_said)
+            if is_final:
+                self.history_store.add(
+                    "speech",
+                    txt,
+                    mono_t=float(onset_t) if isinstance(onset_t, (int, float)) else None,
+                    meta={"verdict": cls},
+                )
+            if cls == "stop":
+                self.log(f"realtime: audio_feed direct STOP: {txt!r}")
+                self._audio_stopped = True
+                return "stop"
+            if cls in ("redirect", "command") and is_final:
+                self.said = txt
+                self.news += 1
+                self.recheck = True
+                self.notes.append(f"（实时语音：「{txt}」）")
+                if ring is not None and isinstance(onset_t, (int, float)):
+                    try:
+                        import cv2
+
+                        near = ring.frames_around(float(onset_t), offsets=(-0.25, 0.0))
+                        if near:
+                            _, bf = near[-1]
+                            bgr = cv2.cvtColor(bf.rgb, cv2.COLOR_RGB2BGR)
+                            h, w = bgr.shape[:2]
+                            if w > 960:
+                                bgr = cv2.resize(bgr, (960, max(1, round(h * 960 / w))), interpolation=cv2.INTER_AREA)
+                            ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
+                            if ok:
+                                self._pending_onset_images.append(
+                                    (f"说话「{txt[:36]}」发生时刻（t={onset_t:.2f}s）的画面", base64.b64encode(buf.tobytes()).decode("ascii"))
+                                )
+                                self._pending_onset_images = self._pending_onset_images[-2:]
+                    except Exception:
+                        pass
+                verdict = "redirect"
+        return verdict
 
     async def _think(self, goal: str, obs: dict | None = None, coming: list[dict] | None = None,
                      into: dict | None = None) -> list[dict]:
@@ -426,6 +511,43 @@ class RealtimeFront:
                 pass
         if shot:
             obs["screenshot"] = shot
+        self._poll_audio()
+        # Archive keyframes in HistoryStore when the screen meaningfully changes or every 6 s.
+        now_m = time.monotonic()
+        obs_sig3 = self._sig(obs)[:3]
+        if shot and shot.get("image") and (obs_sig3 != self._last_hist_sig or now_m - self._last_hist_t >= 6.0):
+            self._last_hist_sig, self._last_hist_t = obs_sig3, now_m
+            self.history_store.add("obs", f"{obs.get('app') or '-'} | {obs.get('window') or '-'}", image_b64=shot["image"])
+        extra_images: list[str] = []
+        extra_blocks: list[str] = []
+        if self.audio_feed:
+            aud_sum = self.audio_feed.summary()
+            if aud_sum:
+                extra_blocks.append(aud_sum)
+        if self._pending_onset_images:
+            onset_items, self._pending_onset_images = list(self._pending_onset_images), []
+            for idx, (lbl, b64) in enumerate(onset_items, 1):
+                extra_images.append(b64)
+                extra_blocks.append(f"附加图 #{len(extra_images)}：{lbl}（用于对齐“那个/这个/刚才”指代的位置）。")
+        if self.zoom_region:
+            zr, self.zoom_region = self.zoom_region, None
+            extra_images.append(zr.image_b64)
+            extra_blocks.append(
+                f"附加图 #{len(extra_images)}：局部放大图（对应全屏区域 left={zr.x}, top={zr.y}, width={zr.w}, height={zr.h}，"
+                "红色刻度直接标出了全屏像素坐标，请按全屏坐标操作）。"
+            )
+        if self.recall_context:
+            rtext, rimgs = self.recall_context
+            self.recall_context = None
+            extra_blocks.append(rtext)
+            for lbl, b64 in rimgs[:3]:
+                extra_images.append(b64)
+                extra_blocks.append(f"附加图 #{len(extra_images)}：历史回看截图 {lbl}。")
+        if any(e.kind == "speech" for e in self.history_store.entries) or len(self.history_store.entries) >= 5:
+            ledger = self.history_store.ledger()
+            if ledger:
+                extra_blocks.append(ledger)
+        extra_text = ("\n" + "\n".join(extra_blocks) + "\n") if extra_blocks else ""
         scaled, again = places.scaled(self.precise.spec), self._in_a_rut()
         past = "".join(f"- {p['request']} → {'；'.join(p['steps'][-6:])} → {p['result']}\n" for p in self.past[-3:])
         text = ((f"之前做过的事（供理解“刚才那个”之类的说法）：\n{past}" if past else "")
@@ -436,19 +558,23 @@ class RealtimeFront:
                 + (f"\n（最后这个动作连着做了 {again} 次，每次都是这个结果：要是没有离目标更近，就说明它不对，换一种做法）" if again else "")
                 + (f"\n正在做，这次看完之前就会做完：{json.dumps([places.as_told(x, self.shot, self.precise.spec) for x in coming], ensure_ascii=False)[:600]}\n给出这些做完之后接着的动作。"
                    if coming else "")
-                + (f"\n快手正在做：{self.hands_free.do}\n它{self.hands_free.report()}\n你看的这会儿它还在继续做。\n" if self.hands_free else "")
+                + (f"\n快手/控制器正在做：{self.hands_free.do}\n它{self.hands_free.report()}\n你看的这会儿它还在继续做。\n" if self.hands_free else "")
                 + ("\n你上一次想的时候，画面一直在自己动。\n" if self.stirs and not self.hands_free else "")
                 + (f"\n有两张图：第一张是快手停手前最后看到的画面（{time.perf_counter() - self.parting[0]:.0f} 秒前，之后画面换了；结果可能只在那一刻显示过），"
                    "第二张是当前屏幕，动作只按第二张给。\n" if self.parting and shot else "")
+                + extra_text
                 + ("\n当前屏幕（没有截图）：\n" if not shot else "\n当前屏幕（位置从 0 到 1000）：\n" if scaled
                    else f"\n当前屏幕（截图 {shot['width']}x{shot['height']} 像素）：\n")
                 + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 5000)), scaled=scaled))
         parting, self.parting = self.parting if shot else None, None
         hard = self.think or self.precise.spec.get("think_extra") and (again or self._repeats() > 2)
+        act_kwargs = {"before": parting[1]["image"] if parting else None}
+        if extra_images:
+            act_kwargs["extra_images"] = extra_images
+        if hard:
+            act_kwargs.update(max_tokens=6000, effort=self.rt.get("think_effort", "medium"), late_s=14)
         r = await self.line.during(self.precise.spec["base_url"], self.precise.act(self._drive_prompt(), places.reword(text, self.precise.spec, places.CARRY), shot["image"] if shot else None,
-                                   before=parting[1]["image"] if parting else None,
-                                   **({"max_tokens": 6000, "effort": self.rt.get("think_effort", "medium"), "late_s": 14}
-                                      if hard else {})), self.precise.stuck, patient_s=30 if hard else 12)
+                                   **act_kwargs), self.precise.stuck, patient_s=30 if hard else 12)
         if into is None:
             self.obs, self.shot = obs, shot
         else:  # a look ahead: the actions under way still go by the screen they were planned on
@@ -664,6 +790,11 @@ class RealtimeFront:
                 ahead.cancel()
             ahead = None
         for look in range(int(self.rt.get("max_looks", 1500))):
+            if self._poll_audio() == "stop" or self._audio_stopped:
+                if self.held:
+                    await self.hands.act({"op": "release"})
+                    self.held = None
+                return "已停止", False
             if idle >= 8:
                 return "试了很多次都没有进展，先停下", False
             if time.perf_counter() - t0 > 60 * float(self.rt.get("max_task_min", 180)):
@@ -714,9 +845,22 @@ class RealtimeFront:
                     self.log("realtime: going in circles")
                     return "同样的画面反复出现，没有进展，先停下", False
             for n, act in enumerate(acts):
+                aud = self._poll_audio()
+                if aud == "stop":
+                    if self.held:
+                        await self.hands.act({"op": "release"})
+                        self.held = None
+                    return "已停止", False
+                if aud == "redirect":
+                    break
                 kind = act.get("type")
                 if kind in ("reflex", "repeat"):
                     did, then = await self._reflex(goal, act)
+                    if did:
+                        idle = 0
+                    break
+                if kind == "controller":
+                    did, then = await self._run_controller(goal, act)
                     if did:
                         idle = 0
                     break
@@ -753,17 +897,28 @@ class RealtimeFront:
                     # else the next step depends on what appears.
                     if self._sig(await self._observe_safely())[:3] == steady:
                         self._look_ahead(goal, acts[n:])
+                t_act_start = self.clock.now()
                 label, note, bad = await self._drive_act(act)
+                self.telemetry.record_action(ActionTiming(
+                    turn=self.looks,
+                    index=n,
+                    command=str(kind),
+                    frame_t=t_act_start,
+                    dispatched_t=self.clock.now(),
+                    extra={"ok": not bad, "label": label[:80], "note": note[:120]},
+                ))
                 if kind in ("draw", "type", "drag"):  # what makes something, unlike a click on the way there
                     self.unmet.pop(kind, None)
                     if bad:
                         self.unmet[kind] = f"「{label[:40]}」"
-                if kind in ("wait", "draw") or note.startswith(("没", "至少")):  # the others are noted where they run
+                if kind in ("wait", "draw", "zoom", "recall", "solve", "shell") or note.startswith(("没", "至少")):  # the others are noted where they run
                     if self.notes[-1:] != [f"{label}：{note}"]:
                         self.notes.append(f"{label}：{note}")
                 self.log(f"realtime: drive {label} -> {note[:80]}")
                 if not bad and kind != "wait" and "没有变化" not in note:
                     idle = 0
+                if kind in ("zoom", "recall", "solve", "shell"):
+                    break  # immediately re-think with zoomed image / recalled memory / solver / shell output
                 if bad and not (again and note.startswith("已执行")):
                     dead.append(sig)
                     doubt = sig
@@ -810,6 +965,13 @@ class RealtimeFront:
             while not work.done():
                 until = time.perf_counter() + float(self.cfg["reflex"].get("check_s", 4))
                 while not work.done() and not self.recheck and time.perf_counter() < until:
+                    aud = self._poll_audio()
+                    if aud == "stop":
+                        why = "收到停止语音"
+                        work.cancel()
+                        break
+                    if aud == "redirect":
+                        break
                     await asyncio.wait({work}, timeout=0.1)
                 self.recheck = False
                 if work.done():
@@ -864,6 +1026,144 @@ class RealtimeFront:
             self.notes.append(f"快手（{hand.do[:160]}）：{hand.report()}。{why}，已停手")
         return hand.acts > 0, then
 
+    async def _run_controller(self, goal: str, act: dict) -> tuple[bool, list[dict] | None]:
+        """Run a sandboxed 30-60 Hz visual/audio reactive controller while Precise supervises."""
+        if not self.system2_cfg.get("allow_controller", True):
+            self.notes.append("controller：当前配置未启用，请改用 reflex 或自己动手")
+            return False, None
+        ctrl_goal = str(act.get("goal") or act.get("do") or goal).strip()
+        code = str(act.get("code") or "").strip()
+        if not code:
+            b64_frames: list[str] = []
+            rgb_frames = []
+            ring = getattr(self.hands, "ring", None)
+            if ring is not None and ring.latest() is not None:
+                try:
+                    import cv2
+
+                    f1 = ring.latest()
+                    await asyncio.sleep(0.18)
+                    f2 = ring.latest()
+                    if f1 is not None and f2 is not None:
+                        rgb_frames = [f1.rgb, f2.rgb] if f2.seq != f1.seq else [f1.rgb]
+                    elif f1 is not None:
+                        rgb_frames = [f1.rgb]
+                    for rgb in rgb_frames:
+                        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                        if ok:
+                            b64_frames.append(base64.b64encode(buf.tobytes()).decode("ascii"))
+                except Exception:
+                    pass
+            if not b64_frames:
+                for i in range(2):
+                    try:
+                        s = await asyncio.wait_for(self.hands.call("/screenshot", {"max_width": 1280, "quality": 0.75}), 4)
+                        if s.get("image"):
+                            b64_frames.append(s["image"])
+                            try:
+                                import cv2
+                                import numpy as np
+
+                                arr = cv2.imdecode(np.frombuffer(base64.b64decode(s["image"]), np.uint8), cv2.IMREAD_COLOR)
+                                if arr is not None:
+                                    rgb_frames.append(cv2.cvtColor(arr, cv2.COLOR_BGR2RGB))
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+                    if i == 0:
+                        await asyncio.sleep(0.2)
+            diag = ""
+            if rgb_frames:
+                try:
+                    diag = code_brain.visual_diagnostics(rgb_frames)
+                except Exception:
+                    pass
+            aud_sum = self.audio_feed.summary() if self.audio_feed else ""
+            await self.hands.status("thinking", "编写实时视觉控制程序…", self.steps)
+            code, status = await code_brain.generate_controller(
+                self.code_brain,
+                ctrl_goal,
+                b64_frames,
+                diagnostics=diag,
+                audio_summary=aud_sum,
+                prior_feedback=self.last_ctrl_feedback,
+            )
+            self.log(f"realtime: code_brain controller gen -> {status}")
+            if not code:
+                self.notes.append(f"controller 生成失败（{status}），请改用 reflex 或直接操作")
+                return False, None
+        try:
+            ctrl = VisionController(
+                self,
+                code,
+                ctrl_goal,
+                shared_frames_path=getattr(self.hands, "shared_frames_path", None),
+                audio_feed_path=str(self.audio_feed.path) if self.audio_feed and self.audio_feed.refresh_enabled() else None,
+                log=lambda m: self.log("realtime: " + m),
+            )
+        except Exception as exc:
+            self.notes.append(f"controller 代码校验未通过（{exc}），请改用 reflex 或重写")
+            return False, None
+        # Protect abort / destructive controls from 60 Hz clicks.
+        off = {}
+        for k, v in Reflex._controls(self.obs).items():
+            if ABORT_CONTROL.search(str(k[1] or "")) or self._risky({"op": "click", "name_hint": str(k[1] or "")}):
+                off[k] = v
+        ctrl.set_off_limits(off)
+        self.hands_free, self.going = ctrl, ctrl.act
+        self.log(f"realtime: starting 60Hz controller for {ctrl_goal[:200]!r}")
+        await self.hands.status("acting", "实时控制中…", self.steps)
+        if not self.t_first_action:
+            self.t_first_action = time.perf_counter()
+        work = asyncio.create_task(ctrl.run())
+        then: list[dict] | None = None
+        why = "控制器自行结束"
+        try:
+            while not work.done():
+                until = time.perf_counter() + float(self.cfg["reflex"].get("check_s", 4))
+                while not work.done() and not self.recheck and time.perf_counter() < until:
+                    aud = self._poll_audio()
+                    if aud == "stop":
+                        why = "收到停止语音"
+                        work.cancel()
+                        break
+                    if aud == "redirect":
+                        break
+                    await asyncio.wait({work}, timeout=0.1)
+                self.recheck = False
+                if work.done():
+                    break
+                seen: dict = {}
+                acts = await self._think(goal, into=seen)
+                if self.news != self.seen_news:
+                    continue
+                nxt = acts[0] if acts else {}
+                if nxt.get("type") == "controller" and not nxt.get("code") and (not nxt.get("goal") or nxt.get("goal") == ctrl_goal):
+                    continue
+                if acts and all(x.get("type") == "wait" for x in acts):
+                    continue
+                why = "切换到新的策略"
+                if acts:
+                    then, self.obs, self.shot = acts, seen.get("obs") or self.obs, seen.get("shot") or self.shot
+                break
+            self.going = None
+        except asyncio.CancelledError:
+            why = "用户打断"
+            raise
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            self.hands_free = None
+            rep = ctrl.report()
+            self.last_ctrl_feedback = rep
+            self.log(f"realtime: controller stopped ({why}): {rep}")
+            if ctrl.acts:
+                self.steps.append(f"实时控制器操作 {ctrl.acts} 次")
+            self.notes.append(f"控制器（{ctrl_goal[:140]}）：{rep}。{why}，已停手")
+        return ctrl.acts > 0, then
+
     async def _drive_act(self, act: dict) -> tuple[str, str, bool]:
         """Run one of the driver's actions: (what it was, what came of it, no use)."""
         if act.get("type") == "drag" and self.held and len(act.get("path") or []) > 1:
@@ -874,6 +1174,55 @@ class RealtimeFront:
         if kind == "wait":
             await asyncio.sleep(min(5000, int(act.get("ms") or 500)) / 1000)
             return "等待", "等了一下", False
+        if kind == "zoom":
+            rect = act.get("rect")
+            if not isinstance(rect, list) or len(rect) != 4:
+                return "放大", "需要 rect=[left, top, width, height]", True
+            try:
+                import cv2
+                import numpy as np
+
+                rgb = None
+                ring = getattr(self.hands, "ring", None)
+                bf = ring.latest() if ring is not None else None
+                if bf is not None:
+                    rgb = bf.rgb
+                    # Map screenshot pixel rect to native frame pixels if shot was scaled down.
+                    s = self.shot or {}
+                    k = float(s.get("pt_per_px") or 1.0)
+                    ox, oy = float(s.get("origin_x") or 0.0), float(s.get("origin_y") or 0.0)
+                    rect_native = [ox + float(rect[0]) * k, oy + float(rect[1]) * k, float(rect[2]) * k, float(rect[3]) * k]
+                elif self.shot and self.shot.get("image"):
+                    arr = cv2.imdecode(np.frombuffer(base64.b64decode(self.shot["image"]), np.uint8), cv2.IMREAD_COLOR)
+                    if arr is not None:
+                        rgb = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
+                    rect_native = [float(v) for v in rect]
+                if rgb is None:
+                    return "放大", "当前没有可用图像", True
+                self.zoom_region = make_zoom(rgb, rect_native)
+                return f"放大 {rect}", "已截取局部放大图并附带全屏坐标刻度，请看放大图再操作", False
+            except Exception as exc:
+                return "放大", f"失败：{exc}", True
+        if kind == "recall":
+            q = str(act.get("query") or "all_speech").strip()
+            res = self.history_store.recall(q, max_frames=3)
+            self.recall_context = (res.format_text(), res.images)
+            return f"回看 {q[:30]}", f"已检索到 {len(res.lines)} 条记录与 {len(res.images)} 张历史截图", False
+        if kind == "solve":
+            if not self.system2_cfg.get("allow_solve", True):
+                return "求解", "当前未启用 solve", True
+            try:
+                out = await asyncio.wait_for(asyncio.to_thread(code_brain.run_solve, str(act.get("code") or "")), 3.0)
+                return "纯计算求解", f"输出：\n{out}", False
+            except Exception as exc:
+                return "纯计算求解", f"出错：{exc}", True
+        if kind == "shell":
+            if not self.system2_cfg.get("allow_shell", False):
+                return "shell", "当前模式未启用 shell，请改用界面操作或 solve", True
+            cmd = str(act.get("cmd") or "").strip()
+            res = await code_brain.run_shell(cmd)
+            self.steps.append(f"执行命令 {cmd[:32]}")
+            return f"shell {cmd[:40]}", f"exit={res['exit_code']}:\n{res['output'][:1500]}", not res["ok"]
         if kind == "draw":
             paths, why = self._strokes({"strokes": act.get("strokes") or []})
             if not paths:
@@ -1450,7 +1799,7 @@ class RealtimeFront:
         t = time.perf_counter()
         self.early_opened = set()  # the sentence is over; the next one may open again
         bare = lambda s: "".join(c for c in s if c.isalnum())
-        if self.last_said and bare(text) and bare(text) in bare(self.last_said):
+        if self.last_said and (is_echo(text, self.last_said) or (bare(text) and bare(text) in bare(self.last_said))):
             self.log(f"realtime: {text!r} is Glide's own voice, ignored")
             return
         late, self.untold = self.untold, None
@@ -1495,6 +1844,19 @@ class RealtimeFront:
 
         asyncio.create_task(check())
 
+    async def _instant_op(self, op: dict, label: str, t: float) -> None:
+        self.turn += 1
+        self.interrupt()
+        self.set_aside = None
+        r = await self.hands.act(op)
+        ok = bool(r.get("ok"))
+        self.t_last_act = time.perf_counter()
+        say = f"已执行：{label}" if ok else f"失败：{r.get('error')}"
+        self.log(f"realtime: instant op {label!r} -> {'ok' if ok else r.get('error')}; done in "
+                 f"{time.perf_counter() - t:.2f} s, 0 round(s)")
+        self.steps = [label]
+        await self.hands.status("done" if ok else "error", say, self.steps)
+
     def submit(self, text: str) -> None:
         """A typed request (Glide bar) or a push-to-talk sentence."""
         self.log(f"realtime: typed {text!r}")
@@ -1506,6 +1868,12 @@ class RealtimeFront:
         if app:
             asyncio.create_task(self._instant_open(app, time.perf_counter()))
             return
+        if self.rt.get("instant_commands", True):
+            hit = match_instant(text)
+            if hit:
+                op, label = hit
+                asyncio.create_task(self._instant_op(op, label, time.perf_counter()))
+                return
         if why := config.why_off(self.cfg, "tasks"):
             asyncio.create_task(self.hands.status("error", why, []))
             return
@@ -1856,14 +2224,15 @@ class RealtimeFront:
         # Only a caption of this utterance counts, never the previous one.
         mine = self.caption_at > self.t_speech_start
         bare = re.sub(r"[\s。，,.!！?？、~～…]+", "", self.caption())
-        if mine and bare and FILLER.match(bare):
-            self.log(f"realtime: {self.caption()!r} is backchannel, ignored")
+        utt_cls = classify_utterance(self.caption(), last_spoken=self.last_said) if mine and bare else ""
+        if mine and bare and (FILLER.match(bare) or utt_cls == "ignore"):
+            self.log(f"realtime: {self.caption()!r} is backchannel/ignored, ignored")
             if self.set_aside:  # (with what they said before the nod, if that was not acted on yet)
                 self.exec_task = asyncio.create_task(self._pick_up(self._told()))
                 return
             await self.hands.status("idle", "")
             return
-        if mine and STOP_ONLY.match(self.caption().strip()):  # no model is needed, or asked whether it is really over
+        if mine and (STOP_ONLY.match(self.caption().strip()) or utt_cls == "stop"):  # no model is needed, or asked whether it is really over
             self.log(f"realtime: {self.caption().strip()!r}, stopping")
             self.halt()
             self.outbox.put_nowait(_ev("conversation.item.create", item={

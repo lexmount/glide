@@ -76,13 +76,16 @@ class LLM:
 
 
     async def act(self, system: str, text: str, image: str | None, max_tokens: int = 1500,
-                  effort: str | None = None, late_s: float = 7, before: str | None = None) -> dict:
+                  effort: str | None = None, late_s: float = 7, before: str | None = None,
+                  extra_images: list[str] | None = None) -> dict:
         """One JSON object from the Responses API, streamed: it answers a
         screenshot about a second sooner than chat completions do. The service
         is now and then several times slower than usual: when nothing has come
         after `late_s`, ask a second time and take whichever answers first.
-        `before` is an earlier picture, shown ahead of the current one."""
-        images = [x for x in (before, image) if x]
+        `before` is an earlier picture, shown ahead of the current one.
+        `extra_images` appends additional pictures (close-up zoom, audio-onset
+        frames, or recalled historical keyframes) after the current one."""
+        images = [x for x in (before, image, *(extra_images or ())) if x]
         t0 = time.perf_counter()
         content: list[dict] = [{"type": "input_text", "text": text}]
         content += [{"type": "input_image", "image_url": "data:image/jpeg;base64," + x} for x in images]

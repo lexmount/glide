@@ -1,0 +1,399 @@
+"""Sandboxed 30-60 Hz visual/acoustic reactive controller worker process.
+
+Spawned by `controller.py` as an isolated script (`python -I controller_worker.py
+FRAMES CODE [--restrict] [--live-audio]`). Reads live frames directly from the
+shared mmap ring buffer (`SharedFrameReader`) and emits mouse/keyboard requests
+as newline-delimited JSON on stdout. The parent verifies scene continuity,
+safety bounds (`off_limits`), and executes OS input.
+
+Includes general, zero-task-specific vision/audio primitives on `io`:
+- `io.frame(timeout=0.5)` -> live RGB numpy array `(H, W, 3)`
+- `io.audio()` / `io.notes(events)` / `io.speech(events)` / `io.bpm()`
+- `io.background()`, `io.changes(rgb, bg)`, `io.blobs(mask)`, `io.color_blobs(...)`,
+  `io.hsv_blobs(...)`, `io.template_match(rgb, patch)`, `io.optical_flow(...)`
+- `io.click`, `io.double_click`, `io.right_click`, `io.move`, `io.down`, `io.up`,
+  `io.drag`, `io.key_down`, `io.key_up`, `io.press`, `io.hold`, `io.type_text`,
+  `io.sleep`, `io.log`, `io.done`
+"""
+
+from __future__ import annotations
+
+import ast
+import collections
+import heapq
+import json
+import math
+import operator
+import os
+import sys
+import time
+import traceback
+
+# Ensure sibling modules can be imported even under `python -I`.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+try:
+    import cv2  # noqa: E402
+    cv2.setNumThreads(1)
+except ImportError:  # pragma: no cover - optional on minimal macOS bundles
+    cv2 = None  # type: ignore[assignment]
+
+try:
+    import numpy as np  # noqa: E402
+except ImportError:  # pragma: no cover - optional on minimal macOS bundles
+    np = None  # type: ignore[assignment]
+
+if __package__:
+    from .audio_dsp import AudioFeedReader, NoteDetector  # noqa: E402
+    from .ring import SharedFrameReader  # noqa: E402
+else:
+    from audio_dsp import AudioFeedReader, NoteDetector  # noqa: E402
+    from ring import SharedFrameReader  # noqa: E402
+
+# Block dangerous imports/calls even before seccomp so macOS/non-root stays safe too.
+_FORBIDDEN_MODULES = frozenset({
+    "os", "sys", "subprocess", "socket", "http", "urllib", "ctypes", "pathlib",
+    "shutil", "importlib", "builtins", "multiprocessing", "signal", "fcntl",
+    "pty", "resource", "webbrowser", "httpx", "requests", "websockets",
+})
+_FORBIDDEN_NAMES = frozenset({"open", "exec", "eval", "compile", "__import__", "input", "breakpoint", "globals", "locals"})
+
+
+def validate_controller_ast(source: str) -> None:
+    """Reject unsafe constructs in model-generated controller code before execution."""
+    tree = ast.parse(source)
+    has_control = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "control":
+            has_control = True
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root in _FORBIDDEN_MODULES:
+                    raise ValueError(f"forbidden import: {root}")
+        elif isinstance(node, ast.ImportFrom):
+            root = (node.module or "").split(".")[0]
+            if root in _FORBIDDEN_MODULES:
+                raise ValueError(f"forbidden import: {root}")
+        elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
+            raise ValueError(f"forbidden builtin: {node.id}")
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
+            if node.attr not in ("__len__", "__iter__", "__getitem__"):
+                raise ValueError(f"forbidden dunder attribute: {node.attr}")
+    if not has_control:
+        raise ValueError("controller code must define `def control(io):`")
+
+
+class IO:
+    def __init__(self, frames: SharedFrameReader, *, live_audio: bool = False, audio_path: str | None = None) -> None:
+        self._frames = frames
+        self._seen = 0
+        self._said = 0
+        self._observed: float | None = None
+        self.W = frames.width
+        self.H = frames.height
+        _, t0, _ = frames.latest()
+        self.time = t0 or time.time()
+        self._audio = AudioFeedReader(audio_path, live=live_audio)
+        self._notes = NoteDetector()
+        self._wake_audio = False
+        self._held_keys: set[str] = set()
+
+    # -- Sensors -----------------------------------------------------------
+
+    def audio(self) -> list[dict]:
+        self._wake_audio = self._audio.live and self._audio.enabled
+        return self._audio.read()
+
+    def notes(self, events: list[dict]) -> list[dict]:
+        return self._notes.read(events)
+
+    def bpm(self) -> float | None:
+        return self._notes.bpm()
+
+    def intervals(self, last_n: int = 12) -> list[int]:
+        return self._notes.intervals(last_n)
+
+    @staticmethod
+    def speech(events: list[dict]) -> list[dict]:
+        return [e for e in events if e.get("kind") == "speech"]
+
+    def frame(self, timeout: float = 0.5) -> np.ndarray:
+        wake = self._audio.ready if self._wake_audio else None
+        self._wake_audio = False
+        self._frames.wait(self._seen, timeout, wake=wake)
+        seq, self.time, rgb = self._frames.latest()
+        if seq > self._seen:
+            self._observed = time.monotonic()
+        self._seen = seq
+        return rgb
+
+    def frame_gray(self, timeout: float = 0.5) -> np.ndarray:
+        return cv2.cvtColor(self.frame(timeout), cv2.COLOR_RGB2GRAY)
+
+    # -- General Computer-Vision Helpers -----------------------------------
+
+    def background(self, seconds: float = 1.2) -> np.ndarray:
+        if seconds == 1.2 and self._frames.history is not None:
+            return self._frames.history.copy()
+        frames = []
+        gap = max(0.0, min(seconds, 4.0)) / 6
+        for i in range(7):
+            if i:
+                time.sleep(gap)
+            frames.append(cv2.resize(self.frame(0.3), (self.W // 2, self.H // 2), interpolation=cv2.INTER_AREA))
+        samples = np.stack(frames, axis=-1)
+        med = np.median(samples, axis=-1).astype(np.uint8)
+        return cv2.resize(med, (self.W, self.H))
+
+    def changes(self, rgb: np.ndarray, background: np.ndarray, threshold: int = 38, min_area: int = 60, box=None) -> list[dict]:
+        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        diff = cv2.absdiff(rgb[top:bottom, left:right], background[top:bottom, left:right])
+        mask = (diff.max(axis=2) > int(threshold)).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        return self._regions(mask, min_area, left, top)
+
+    def color_blobs(self, rgb: np.ndarray, color, tolerance: int = 25, min_area: int = 25, box=None) -> list[dict]:
+        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        channels = tuple(int(c) for c in color[:3])
+        tol = int(tolerance)
+        lo = tuple(max(0, c - tol) for c in channels)
+        hi = tuple(min(255, c + tol) for c in channels)
+        mask = cv2.inRange(rgb[top:bottom, left:right], lo, hi)
+        return self._regions(mask, min_area, left, top)
+
+    def hsv_blobs(self, rgb: np.ndarray, low, high, min_area: int = 25, box=None) -> list[dict]:
+        """Find connected components matching HSV range (OpenCV H:0..179, S:0..255, V:0..255). Handles red wraparound."""
+        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        hsv = cv2.cvtColor(rgb[top:bottom, left:right], cv2.COLOR_RGB2HSV)
+        lo = tuple(int(v) for v in low[:3])
+        hi = tuple(int(v) for v in high[:3])
+        if lo[0] <= hi[0]:
+            mask = cv2.inRange(hsv, lo, hi)
+        else:
+            mask = cv2.inRange(hsv, (lo[0], lo[1], lo[2]), (179, hi[1], hi[2])) | cv2.inRange(hsv, (0, lo[1], lo[2]), (hi[0], hi[1], hi[2]))
+        return self._regions(mask, min_area, left, top)
+
+    def blobs(self, mask: np.ndarray, min_area: int = 25, dx: int = 0, dy: int = 0) -> list[dict]:
+        return self._regions(mask, min_area, dx, dy)
+
+    @staticmethod
+    def _regions(mask: np.ndarray, min_area: int, dx: int, dy: int) -> list[dict]:
+        n, _, stats, centre = cv2.connectedComponentsWithStats(
+            np.asarray(mask).astype(np.uint8, copy=False), connectivity=8
+        )
+        found = []
+        for i in range(1, n):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if area < min_area:
+                continue
+            left, top, width, height, _ = stats[i].tolist()
+            left += dx
+            top += dy
+            found.append({
+                "x": float(centre[i, 0]) + dx,
+                "y": float(centre[i, 1]) + dy,
+                "left": left,
+                "top": top,
+                "right": left + width,
+                "bottom": top + height,
+                "w": width,
+                "h": height,
+                "area": area,
+            })
+        return sorted(found, key=lambda b: -b["area"])
+
+    def template_match(self, rgb: np.ndarray, patch: np.ndarray, *, box=None, threshold: float = 0.72) -> tuple[float, float, float] | None:
+        """Return `(cx, cy, score)` of best template match inside `box` (or full screen)."""
+        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        region = rgb[top:bottom, left:right]
+        ph, pw = patch.shape[:2]
+        if region.shape[0] < ph or region.shape[1] < pw:
+            return None
+        scores = cv2.matchTemplate(region, patch, cv2.TM_CCOEFF_NORMED)
+        _, best, _, (x, y) = cv2.minMaxLoc(scores)
+        if best < threshold:
+            return None
+        return float(left + x + pw / 2.0), float(top + y + ph / 2.0), float(best)
+
+    @staticmethod
+    def track_points(prev_gray: np.ndarray, cur_gray: np.ndarray, points: list[tuple[float, float]]) -> list[tuple[float, float] | None]:
+        """Lucas-Kanade optical flow update for a list of (x, y) points (ideal for multi-object tracking)."""
+        if not points:
+            return []
+        p0 = np.array(points, dtype=np.float32).reshape(-1, 1, 2)
+        p1, st, _ = cv2.calcOpticalFlowPyrLK(prev_gray, cur_gray, p0, None, winSize=(21, 21), maxLevel=3)
+        out: list[tuple[float, float] | None] = []
+        for i in range(len(points)):
+            if st is not None and st[i][0] == 1:
+                out.append((float(p1[i][0][0]), float(p1[i][0][1])))
+            else:
+                out.append(None)
+        return out
+
+    # -- Actuators ---------------------------------------------------------
+
+    def _send(self, op: str, **args) -> None:
+        if op in ("move", "down", "key_down", "type", "scroll"):
+            args.update(frame=self._seen, observed=self._observed)
+        sys.stdout.write(json.dumps({"op": op, **args}, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+    def move(self, x: float, y: float) -> None:
+        self._send("move", x=float(x), y=float(y))
+
+    def down(self, x: float | None = None, y: float | None = None, button: int = 1) -> None:
+        if x is not None and y is not None:
+            self.move(x, y)
+        self._send("down", button=int(button))
+
+    def up(self, x: float | None = None, y: float | None = None, button: int = 1) -> None:
+        if x is not None and y is not None:
+            self.move(x, y)
+        self._send("up", button=int(button))
+
+    def click(self, x: float, y: float, seconds: float = 0.018) -> None:
+        self.down(x, y)
+        time.sleep(max(0.005, min(0.2, seconds)))
+        self.up()
+
+    def double_click(self, x: float, y: float) -> None:
+        self.click(x, y)
+        time.sleep(0.04)
+        self.click(x, y)
+
+    def right_click(self, x: float, y: float) -> None:
+        self.down(x, y, button=3)
+        time.sleep(0.02)
+        self.up(button=3)
+
+    def drag(self, points: list[tuple[float, float]], seconds: float = 0.14) -> None:
+        if len(points) < 2:
+            return
+        self.down(*points[0])
+        step_s = max(0.004, seconds / max(1, len(points) - 1))
+        for p in points[1:]:
+            time.sleep(step_s)
+            self.move(*p)
+        time.sleep(0.015)
+        self.up()
+
+    def scroll(self, x: float, y: float, dy: int) -> None:
+        self._send("scroll", x=float(x), y=float(y), dy=int(dy))
+
+    def key_down(self, key: str) -> None:
+        k = str(key)
+        self._held_keys.add(k)
+        self._send("key_down", key=k)
+
+    def key_up(self, key: str) -> None:
+        k = str(key)
+        self._held_keys.discard(k)
+        self._send("key_up", key=k)
+
+    def hold(self, keys: list[str] | str) -> None:
+        want = {keys} if isinstance(keys, str) else {str(k) for k in keys if str(k)}
+        for k in list(self._held_keys - want):
+            self.key_up(k)
+        for k in want:
+            if k not in self._held_keys:
+                self.key_down(k)
+
+    def press(self, key: str, seconds: float = 0.03) -> None:
+        self.key_down(key)
+        time.sleep(max(0.008, min(0.5, seconds)))
+        self.key_up(key)
+
+    def type_text(self, text: str) -> None:
+        self._send("type", text=str(text))
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(max(0.0, min(5.0, float(seconds))))
+
+    def log(self, *what) -> None:
+        self._said += 1
+        if self._said < 4000:
+            sys.stderr.write(" ".join(map(str, what)).replace("\n", " ")[:300] + "\n")
+            sys.stderr.flush()
+
+    def done(self, reason: str = "completed") -> None:
+        self.log(f"DONE: {reason}")
+        raise SystemExit(0)
+
+
+def _apply_seccomp() -> None:
+    try:
+        import pyseccomp as seccomp  # type: ignore
+
+        guard = seccomp.SyscallFilter(defaction=seccomp.ALLOW)
+        for sc in (
+            "socket", "socketpair", "connect", "clone", "clone3", "fork",
+            "vfork", "execve", "execveat", "io_uring_setup",
+        ):
+            try:
+                guard.add_rule(seccomp.ERRNO(1), sc)
+            except Exception:
+                pass
+        guard.load()
+    except ImportError:
+        pass
+
+
+def main() -> int:
+    frames_path = sys.argv[1]
+    code_path = sys.argv[2]
+    live_audio = "--live-audio" in sys.argv
+    restrict = "--restrict" in sys.argv
+    audio_path = None
+    for i, arg in enumerate(sys.argv):
+        if arg == "--audio-feed" and i + 1 < len(sys.argv):
+            audio_path = sys.argv[i + 1]
+
+    source = open(code_path, encoding="utf-8").read()
+    validate_controller_ast(source)
+
+    io = IO(SharedFrameReader(frames_path), live_audio=live_audio, audio_path=audio_path)
+    if restrict:
+        _apply_seccomp()
+
+    safe_builtins = {
+        k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k)
+        for k in (
+            "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
+            "frozenset", "int", "isinstance", "len", "list", "map", "max", "min",
+            "pow", "range", "reversed", "round", "set", "slice", "sorted", "str",
+            "sum", "tuple", "zip", "Exception", "ValueError", "KeyError", "IndexError",
+            "RuntimeError", "StopIteration", "SystemExit", "print",
+        )
+    }
+    safe_builtins["print"] = io.log
+    space = {
+        "__builtins__": safe_builtins,
+        "__name__": "controller",
+        "np": np,
+        "cv2": cv2,
+        "math": math,
+        "time": time,
+        "collections": collections,
+        "heapq": heapq,
+    }
+    try:
+        exec(compile(source, "<controller>", "exec"), space, space)
+        fn = space.get("control")
+        if not callable(fn):
+            raise RuntimeError("controller missing callable `control(io)`")
+        fn(io)
+    except SystemExit:
+        pass
+    except BaseException:
+        traceback.print_exc(file=sys.stderr)
+        return 1
+    finally:
+        io.hold([])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

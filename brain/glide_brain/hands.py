@@ -52,3 +52,17 @@ class Hands:
             await self.call("/status", body)
         except httpx.HTTPError:
             pass
+
+
+def make_hands(backend: str = "auto", **kwargs):
+    """Return macOS `Hands` (Glide.app HTTP client) or in-process `LinuxHands` (X11/AT-SPI)."""
+    import sys
+
+    choice = backend.lower().strip()
+    if choice == "auto":
+        choice = "linux" if sys.platform.startswith("linux") else "mac"
+    if choice == "linux":
+        from .linux_hands import LinuxHands
+
+        return LinuxHands(**kwargs)
+    return Hands()
