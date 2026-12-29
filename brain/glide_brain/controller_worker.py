@@ -127,22 +127,26 @@ class IO:
         return self._notes.read(events)
 
     def bpm(self) -> float | None:
-        return self._notes.bpm()
+        self._audio.sync()
+        return self._audio.detector.bpm() or self._notes.bpm()
 
     def intervals(self, last_n: int = 12) -> list[int]:
-        return self._notes.intervals(last_n)
+        self._audio.sync()
+        return self._audio.detector.intervals(last_n) or self._notes.intervals(last_n)
 
     def recent_notes(self, seconds: float = 60.0, min_rms: float = 0.0) -> list[dict]:
-        """All detected notes (including pre-start lookback) within the last `seconds`."""
-        notes = list(self._notes.recent_notes)
+        """All detected notes (including pre-start lookback and live events) within the last `seconds`."""
+        self._audio.sync()
+        notes = list(self._audio.detector.recent_notes) or list(self._notes.recent_notes)
         if not notes:
             return []
         cutoff = notes[-1]["t"] - float(seconds)
         return [n for n in notes if n["t"] >= cutoff and float(n.get("rms") or 0.0) >= float(min_rms)]
 
     def recent_speech(self, seconds: float = 60.0) -> list[dict]:
-        """All speech utterances (including pre-start lookback) within the last `seconds`."""
-        items = self._audio.recent_speech(40)
+        """All speech utterances (including pre-start lookback and live events) within the last `seconds`."""
+        self._audio.sync()
+        items = self._audio.recent_speech(60)
         if not items:
             return []
         last_t = next((e["t"] for e in reversed(items) if isinstance(e.get("t"), (int, float))), None)

@@ -413,9 +413,9 @@ class RealtimeFront:
 {"type": "copy_window", "app": "App 名"}（把它的窗口截图放进剪贴板）
 {"type": "wait", "ms": 500}
 {"type": "repeat", "do": {"type": "click", "id": 3}, "every_ms": 800, "times": 20}（匀速重复同一个点击或按键，由本机连着做，中间不用你看。times 是总次数；要一直做到用户另有吩咐或画面变了，就不给 times。它做的同时你会隔几秒看一次：还要继续就原样再给一个 repeat，该停或该换就给别的动作。放在 actions 最后。会发送、删除、付款的不能用。）
-{"type": "reflex", "do": "…", "moving": false, "use": ["click"], "press": []}（交给快手。画面自己一直在动、慢半拍就错过的事，你每看一次要好几秒，来不及；快手每秒看几次、看到就动手，但不会推理，也记不住前一刻看到的，只看得到 do 和画面。do 用英文写一两句：看到什么样的东西就做什么（点哪里、按哪个键、按住哪个键、鼠标移到哪），什么绝不能碰，样子和按键写具体；不要写坐标，它自己会看，坐标系也和你的不同。目标会在屏幕上飞、滑、落，点的时候已经不在原处的，才写 "moving": true；原地出现又消失的不算。use 是它可以用的动作，只列用得到的：click、drag、move、key、hold，没列的它做不了；press 是允许它点的按钮、链接的编号，没列的它点不了，画面里画出来的东西不用列。它做的同时你会隔几秒看一次：还要它做就再给一个 reflex，规则可以照旧也可以改得更准；要换做法或已经做完就给别的动作，它会立刻停手。放在 actions 最后。会发送、删除、付款的界面不要用。）
+{"type": "controller", "goal": "…"}（优先用于所有实时动态/音频/高速交互任务：本地 30-60 Hz 视觉与音频实时控制器，适合画面持续移动、毫秒级反应、连续追踪、按住跟随、挥砍、转向、节拍/音高同步、口令急停或持续精细操控。代码大脑会根据 1:1 全屏带刻度截图、精确 RGB/HSV 与实时音频自动编写沙盒程序（你也可直接附带 "code": "def control(io): ..." 省去一次调用），你每几秒巡检一次；控制器正常运行中回复 [{"type": "wait", "ms": 4000}] 让它继续跑（保留状态），只有确认出错/卡死才加 "replace": true 替换。切记：遇到任何需要听声音、跟移动目标或 <200ms 时机的任务，点完 Start 进入任务画面后立刻直接发 controller（绝不要先用慢速逐帧操作或 wait 浪费时间！），goal 写精炼清晰（60-100 词说清规则、键鼠操控和关键颜色/区域即可），不要和点击 Start 混在同一次回复里。放在 actions 最后）
+{"type": "reflex", "do": "…", "moving": false, "use": ["click"], "press": []}（快手，仅适合无音频、无持续追踪、纯靠看图点静态/慢速目标的简单重复操作；涉及声音、高速移动、按住追踪或精准节拍时请直接用 controller！do 用英文写一两句规则，不写坐标；use 列 click/drag/move/key/hold；press 列允许点的元素编号。放在 actions 最后。会发送、删除、付款的界面不要用。）
 {"type": "zoom", "rect": [left, top, width, height]}（放大查看截图中这一块的原图细节并附带全屏坐标刻度，适合读小字、数网格或精确定位；执行后会立刻把放大图带给你再动手）
-{"type": "controller", "goal": "…"}（交给本地 30-60 Hz 视觉/音频实时控制器：适合画面高速移动、需要毫秒级反应、连续追踪、挥砍、转向、节拍/音高同步、口令急停或持续精细操控的任务。由代码大脑根据实时双帧画面、精确 RGB/HSV 与声音特征自动编写沙盒控制程序并在本机 60Hz 运行（你也可直接附带 "code": "def control(io): ..." 省去一次调用），你每几秒巡检一次；控制器正常运行中回复 [{"type": "wait", "ms": 4000}] 让它继续跑（保留状态），只有发现它确实出错/卡住才加 "replace": true 写新 goal 替换它；要换回自己操作就给别的动作。切记：点完 Start 进入实际任务画面后立刻发 controller，不要多花一轮去 wait 等倒计时或等演示（控制器内部会自动处理倒计时并通过 io.recent_notes()/io.recent_speech() 回读之前的声音）；只在还没看到实际界面时不要和点击 Start 混在同一次回复里。放在 actions 最后）
 {"type": "recall", "query": "…"}（回看本任务更早记录过的画面和语音历史：query 可写 "all_speech"、"last 2m"、"start" 或关键词，用于回忆刚才消失的提示、规则、口头更改或更早的画面）
 {"type": "solve", "code": "…"}（在无网络无文件的纯计算沙盒中运行一小段 Python 并把 print 输出带给你：适合精确算术、路径搜索、解谜推演、多约束排布规划或几何弹道计算；遇到多约束排程或路线优化时先用 solve 算好再一次性批量执行！）
 {"type": "done", "say": "告诉用户的话"}
@@ -1493,11 +1493,11 @@ class RealtimeFront:
         # Wait until the screen stops moving (fast when nothing moves, patient
         # when a page loads); plain typing only needs a beat.
         if op["op"] == "open" or op.get("enter") or op.get("combo") in ("return", "enter"):
-            await self._settle(1.5)
+            await self._settle(0.25 if self.continuous else 1.5)
         elif op["op"] == "scroll":
-            await self._settle(2.5, close=True)  # it glides to a stop, maybe in a small box
+            await self._settle(0.35 if self.continuous else 2.5, close=True)  # it glides to a stop, maybe in a small box
         elif op["op"] not in ("type", "mark", "capture_window") and op.get("combo") not in ("esc", "escape"):
-            await self._settle(0.8)
+            await self._settle(0.18 if self.continuous else 0.8)
         self.faint = False
         if before and op["op"] in ("click", "press", "double", "right", "key", "scroll"):
             pointed = op["op"] not in ("key", "scroll")
@@ -1553,7 +1553,7 @@ class RealtimeFront:
         Returns False when it waited and nothing clear came."""
         now, due = await self._grid(240, rect), self.lag
         same = self._moved(before, now) == 0 or pointed and self._elsewhere(before, now, rect)
-        wait = min(2.5, max(1.5 if same else 0.0, due * 1.3))
+        wait = min(0.25 if self.continuous else 2.5, max((0.20 if self.continuous else 1.5) if same else 0.0, due * 1.3))
         if not now or not wait or (self.stirs and not same):
             return True
         while (after := time.perf_counter() - self.t_last_act) < wait:

@@ -492,6 +492,27 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             rd.close()
             w.close()
 
+    def test_recent_speech_and_notes_sync_live_without_audio_call(self):
+        with tempfile.TemporaryDirectory() as d:
+            fpath = str(Path(d) / "frames.bin")
+            feed = Path(d) / "events.jsonl"
+            feed.write_text("", encoding="utf-8")
+            w = ring.SharedFrameWriter(fpath, 160, 120)
+            w.write(np.zeros((120, 160, 3), dtype=np.uint8), 1.0)
+            rd = ring.SharedFrameReader(fpath)
+            io_obj = controller_worker.IO(rd, live_audio=True, audio_path=str(feed))
+            # Append live speech after IO construction; recent_speech() MUST see it without calling io.audio(),
+            # AND calling io.audio() afterwards must STILL receive the event!
+            with feed.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"kind": "speech", "t": 10.0, "text": "Nova, please stop now.", "final": True}) + "\n")
+            sp = io_obj.recent_speech(30.0)
+            self.assertEqual(len(sp), 1)
+            self.assertIn("Nova", sp[0]["text"])
+            evs = io_obj.audio()
+            self.assertEqual(len(evs), 1)
+            rd.close()
+            w.close()
+
 
 if __name__ == "__main__":
     unittest.main()

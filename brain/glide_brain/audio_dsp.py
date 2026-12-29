@@ -185,25 +185,37 @@ class AudioFeedReader:
             self.enabled = True
         return self.enabled
 
+    def sync(self) -> list[dict[str, Any]]:
+        """Non-destructively pull new events into `detector`, `speech_log`, and `_pending`."""
+        if not self.refresh_enabled():
+            return []
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return []
+        if size == self._checked:
+            return []
+        self._checked = size
+        fresh = self._pull()
+        if fresh:
+            self.detector.read(fresh)
+            for ev in fresh:
+                if ev.get("kind") == "speech" and (ev.get("text") or "").strip():
+                    self._record_speech(ev)
+            self._pending.extend(fresh)
+        return fresh
+
     def ready(self) -> bool:
         if not self.refresh_enabled():
             return False
-        if not self._pending:
-            size = self.path.stat().st_size
-            if size != self._checked:
-                self._checked = size
-                self._pending = self._pull()
+        self.sync()
         return bool(self._pending)
 
     def read(self) -> list[dict[str, Any]]:
         if not self.refresh_enabled():
             return []
+        self.sync()
         events, self._pending = self._pending, []
-        events.extend(self._pull())
-        self.detector.read(events)
-        for ev in events:
-            if ev.get("kind") == "speech" and (ev.get("text") or "").strip():
-                self._record_speech(ev)
         if self.live and len(events) > 64:
             finals = [i for i, e in enumerate(events) if e.get("kind") == "speech" and e.get("final")]
             keep = set(finals[-64:])
