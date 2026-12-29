@@ -411,7 +411,7 @@ class RealtimeFront:
 {"type": "repeat", "do": {"type": "click", "id": 3}, "every_ms": 800, "times": 20}（匀速重复同一个点击或按键，由本机连着做，中间不用你看。times 是总次数；要一直做到用户另有吩咐或画面变了，就不给 times。它做的同时你会隔几秒看一次：还要继续就原样再给一个 repeat，该停或该换就给别的动作。放在 actions 最后。会发送、删除、付款的不能用。）
 {"type": "reflex", "do": "…", "moving": false, "use": ["click"], "press": []}（交给快手。画面自己一直在动、慢半拍就错过的事，你每看一次要好几秒，来不及；快手每秒看几次、看到就动手，但不会推理，也记不住前一刻看到的，只看得到 do 和画面。do 用英文写一两句：看到什么样的东西就做什么（点哪里、按哪个键、按住哪个键、鼠标移到哪），什么绝不能碰，样子和按键写具体；不要写坐标，它自己会看，坐标系也和你的不同。目标会在屏幕上飞、滑、落，点的时候已经不在原处的，才写 "moving": true；原地出现又消失的不算。use 是它可以用的动作，只列用得到的：click、drag、move、key、hold，没列的它做不了；press 是允许它点的按钮、链接的编号，没列的它点不了，画面里画出来的东西不用列。它做的同时你会隔几秒看一次：还要它做就再给一个 reflex，规则可以照旧也可以改得更准；要换做法或已经做完就给别的动作，它会立刻停手。放在 actions 最后。会发送、删除、付款的界面不要用。）
 {"type": "zoom", "rect": [left, top, width, height]}（放大查看截图中这一块的原图细节并附带全屏坐标刻度，适合读小字、数网格或精确定位；执行后会立刻把放大图带给你再动手）
-{"type": "controller", "goal": "…"}（交给本地 30-60 Hz 视觉/音频实时控制器：适合画面高速移动、需要毫秒级反应、连续追踪、精准节奏/音高同步或持续精细操控的任务。由代码大脑自动根据实时画面与声音编写沙盒控制程序并在本机高频运行，你每几秒巡检一次；还要继续就再给 controller 或 wait，要修正策略就在 goal 里写清问题，要换回自己操作就给别的动作。放在 actions 最后）
+{"type": "controller", "goal": "…"}（交给本地 30-60 Hz 视觉/音频实时控制器：适合画面高速移动、需要毫秒级反应、连续追踪、挥砍、转向、节拍/音高同步或持续精细操控的任务（如乒乓球、切水果、赛车、接落物、堆叠时机、打地鼠、道岔切换、追踪杯子等）。由代码大脑根据实时双帧画面、精确 RGB/HSV 与声音特征自动编写沙盒控制程序并在本机 60Hz 运行，你每几秒巡检一次；还要继续就再给 controller 或 wait，要修正策略就在 goal 里写清问题，要换回自己操作就给别的动作。切记：先点完 Start/进入具体界面并看清规则后再发 controller，不要在还没看到实际画面时和点击 Start 混在同一次回复里。放在 actions 最后）
 {"type": "recall", "query": "…"}（回看本任务更早记录过的画面和语音历史：query 可写 "all_speech"、"last 2m"、"start" 或关键词，用于回忆刚才消失的提示、规则、口头更改或更早的画面）
 {"type": "solve", "code": "…"}（在无网络无文件的纯计算沙盒中运行一小段 Python 并把 print 输出带给你：适合精确算术、路径搜索、解谜推演、排布规划或几何弹道计算）
 {"type": "done", "say": "告诉用户的话"}
@@ -624,6 +624,8 @@ class RealtimeFront:
         comes to rest again (a reply arrives, a page finishes loading), look
         again at once: the answer would be about a screen that is gone. A
         screen that keeps moving is no reason, there is no better moment."""
+        if self.stirs:
+            return await self._think(goal)
         rect = self._win_rect()
         at_look = await self._grid(240, rect)
         look = asyncio.create_task(self._think(goal))
@@ -844,6 +846,7 @@ class RealtimeFront:
                 if seen[here] >= 4:
                     self.log("realtime: going in circles")
                     return "同样的画面反复出现，没有进展，先停下", False
+            changed_in_batch = False
             for n, act in enumerate(acts):
                 aud = self._poll_audio()
                 if aud == "stop":
@@ -854,6 +857,9 @@ class RealtimeFront:
                 if aud == "redirect":
                     break
                 kind = act.get("type")
+                if kind in ("reflex", "repeat", "controller") and n > 0 and changed_in_batch:
+                    self.notes.append("（前面的操作已让画面变化，先看清当前最新画面再决定策略）")
+                    break
                 if kind in ("reflex", "repeat"):
                     did, then = await self._reflex(goal, act)
                     if did:
@@ -917,6 +923,8 @@ class RealtimeFront:
                 self.log(f"realtime: drive {label} -> {note[:80]}")
                 if not bad and kind != "wait" and "没有变化" not in note:
                     idle = 0
+                    if "画面有变化" in note or kind in ("click", "open"):
+                        changed_in_batch = True
                 if kind in ("zoom", "recall", "solve", "shell"):
                     break  # immediately re-think with zoomed image / recalled memory / solver / shell output
                 if bad and not (again and note.startswith("已执行")):
@@ -1032,8 +1040,9 @@ class RealtimeFront:
             self.notes.append("controller：当前配置未启用，请改用 reflex 或自己动手")
             return False, None
         ctrl_goal = str(act.get("goal") or act.get("do") or goal).strip()
-        code = str(act.get("code") or "").strip()
-        if not code:
+        explicit_code = str(act.get("code") or "").strip()
+
+        async def _capture_context() -> tuple[list[str], str, str]:
             b64_frames: list[str] = []
             rgb_frames = []
             ring = getattr(self.hands, "ring", None)
@@ -1081,88 +1090,112 @@ class RealtimeFront:
                 except Exception:
                     pass
             aud_sum = self.audio_feed.summary() if self.audio_feed else ""
-            await self.hands.status("thinking", "编写实时视觉控制程序…", self.steps)
-            code, status = await code_brain.generate_controller(
-                self.code_brain,
-                ctrl_goal,
-                b64_frames,
-                diagnostics=diag,
-                audio_summary=aud_sum,
-                prior_feedback=self.last_ctrl_feedback,
-            )
-            self.log(f"realtime: code_brain controller gen -> {status}")
-            if not code:
-                self.notes.append(f"controller 生成失败（{status}），请改用 reflex 或直接操作")
-                return False, None
-        try:
-            ctrl = VisionController(
-                self,
-                code,
-                ctrl_goal,
-                shared_frames_path=getattr(self.hands, "shared_frames_path", None),
-                audio_feed_path=str(self.audio_feed.path) if self.audio_feed and self.audio_feed.refresh_enabled() else None,
-                log=lambda m: self.log("realtime: " + m),
-            )
-        except Exception as exc:
-            self.notes.append(f"controller 代码校验未通过（{exc}），请改用 reflex 或重写")
-            return False, None
-        # Protect abort / destructive controls from 60 Hz clicks.
-        off = {}
-        for k, v in Reflex._controls(self.obs).items():
-            if ABORT_CONTROL.search(str(k[1] or "")) or self._risky({"op": "click", "name_hint": str(k[1] or "")}):
-                off[k] = v
-        ctrl.set_off_limits(off)
-        self.hands_free, self.going = ctrl, ctrl.act
-        self.log(f"realtime: starting 60Hz controller for {ctrl_goal[:200]!r}")
-        await self.hands.status("acting", "实时控制中…", self.steps)
-        if not self.t_first_action:
-            self.t_first_action = time.perf_counter()
-        work = asyncio.create_task(ctrl.run())
+            return b64_frames, diag, aud_sum
+
+        total_acts = 0
         then: list[dict] | None = None
-        why = "控制器自行结束"
-        try:
-            while not work.done():
-                until = time.perf_counter() + float(self.cfg["reflex"].get("check_s", 4))
-                while not work.done() and not self.recheck and time.perf_counter() < until:
-                    aud = self._poll_audio()
-                    if aud == "stop":
-                        why = "收到停止语音"
-                        work.cancel()
+        for repair_try in range(2):
+            code = explicit_code if (repair_try == 0 and explicit_code) else ""
+            if not code:
+                b64_frames, diag, aud_sum = await _capture_context()
+                await self.hands.status("thinking", "编写实时视觉控制程序…", self.steps)
+                code, status = await code_brain.generate_controller(
+                    self.code_brain,
+                    ctrl_goal,
+                    b64_frames,
+                    diagnostics=diag,
+                    audio_summary=aud_sum,
+                    prior_feedback=self.last_ctrl_feedback,
+                )
+                self.log(f"realtime: code_brain controller gen (try {repair_try + 1}) -> {status}")
+                if not code:
+                    self.notes.append(f"controller 生成失败（{status}），请改用 reflex 或直接操作")
+                    return total_acts > 0, None
+            try:
+                ctrl = VisionController(
+                    self,
+                    code,
+                    ctrl_goal,
+                    shared_frames_path=getattr(self.hands, "shared_frames_path", None),
+                    audio_feed_path=str(self.audio_feed.path) if self.audio_feed and self.audio_feed.refresh_enabled() else None,
+                    log=lambda m: self.log("realtime: " + m),
+                )
+            except Exception as exc:
+                self.last_ctrl_feedback = f"AST validation error: {exc}"
+                if repair_try == 0 and not explicit_code:
+                    continue
+                self.notes.append(f"controller 代码校验未通过（{exc}），请改用 reflex 或重写")
+                return total_acts > 0, None
+            off = {}
+            for k, v in Reflex._controls(self.obs).items():
+                if ABORT_CONTROL.search(str(k[1] or "")) or self._risky({"op": "click", "name_hint": str(k[1] or "")}):
+                    off[k] = v
+            ctrl.set_off_limits(off)
+            self.hands_free, self.going = ctrl, ctrl.act
+            self.stirs = True
+            self.log(f"realtime: starting 60Hz controller for {ctrl_goal[:200]!r}")
+            await self.hands.status("acting", "实时控制中…", self.steps)
+            if not self.t_first_action:
+                self.t_first_action = time.perf_counter()
+            t_start = time.perf_counter()
+            work = asyncio.create_task(ctrl.run())
+            why = "控制器自行结束"
+            crashed_fast = False
+            try:
+                while not work.done():
+                    until = time.perf_counter() + float(self.cfg["reflex"].get("check_s", 4))
+                    while not work.done() and not self.recheck and time.perf_counter() < until:
+                        aud = self._poll_audio()
+                        if aud == "stop":
+                            why = "收到停止语音"
+                            work.cancel()
+                            break
+                        if aud == "redirect":
+                            break
+                        await asyncio.wait({work}, timeout=0.1)
+                    self.recheck = False
+                    if work.done():
                         break
-                    if aud == "redirect":
-                        break
-                    await asyncio.wait({work}, timeout=0.1)
-                self.recheck = False
-                if work.done():
+                    seen: dict = {}
+                    acts = await self._think(goal, into=seen)
+                    if self.news != self.seen_news:
+                        continue
+                    nxt = acts[0] if acts else {}
+                    if nxt.get("type") == "controller" and not nxt.get("code") and (not nxt.get("goal") or nxt.get("goal") == ctrl_goal):
+                        continue
+                    if acts and all(x.get("type") == "wait" for x in acts):
+                        continue
+                    why = "切换到新的策略"
+                    if acts:
+                        then, self.obs, self.shot = acts, seen.get("obs") or self.obs, seen.get("shot") or self.shot
                     break
-                seen: dict = {}
-                acts = await self._think(goal, into=seen)
-                if self.news != self.seen_news:
-                    continue
-                nxt = acts[0] if acts else {}
-                if nxt.get("type") == "controller" and not nxt.get("code") and (not nxt.get("goal") or nxt.get("goal") == ctrl_goal):
-                    continue
-                if acts and all(x.get("type") == "wait" for x in acts):
-                    continue
-                why = "切换到新的策略"
-                if acts:
-                    then, self.obs, self.shot = acts, seen.get("obs") or self.obs, seen.get("shot") or self.shot
-                break
-            self.going = None
-        except asyncio.CancelledError:
-            why = "用户打断"
-            raise
-        finally:
-            work.cancel()
-            await asyncio.gather(work, return_exceptions=True)
-            self.hands_free = None
-            rep = ctrl.report()
-            self.last_ctrl_feedback = rep
-            self.log(f"realtime: controller stopped ({why}): {rep}")
-            if ctrl.acts:
-                self.steps.append(f"实时控制器操作 {ctrl.acts} 次")
-            self.notes.append(f"控制器（{ctrl_goal[:140]}）：{rep}。{why}，已停手")
-        return ctrl.acts > 0, then
+                self.going = None
+            except asyncio.CancelledError:
+                why = "用户打断"
+                raise
+            finally:
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+                self.hands_free = None
+                rep = ctrl.report()
+                self.last_ctrl_feedback = rep
+                total_acts += ctrl.acts
+                self.log(f"realtime: controller stopped ({why}): {rep}")
+                if ctrl.acts:
+                    self.steps.append(f"实时控制器操作 {ctrl.acts} 次")
+                self.notes.append(f"控制器（{ctrl_goal[:140]}）：{rep}。{why}，已停手")
+                crashed_fast = (
+                    repair_try == 0
+                    and not explicit_code
+                    and then is None
+                    and ctrl.exit_code not in (None, 0)
+                    and (time.perf_counter() - t_start) < 6.0
+                )
+            if crashed_fast:
+                self.log("realtime: controller crashed quickly, auto-regenerating with traceback")
+                continue
+            break
+        return total_acts > 0, then
 
     async def _drive_act(self, act: dict) -> tuple[str, str, bool]:
         """Run one of the driver's actions: (what it was, what came of it, no use)."""
@@ -1253,7 +1286,7 @@ class RealtimeFront:
             pts = [self._point({"x": q[0], "y": q[1]}) for q in act.get("path") or [] if len(q) >= 2]
             if len(pts) < 2:
                 return "拖动", "至少要两个点", True
-            op = {"op": "drag", "path": [[q["x"], q["y"]] for q in pts], "step_us": 5000, "hold": True}
+            op = {"op": "drag", "path": [[q["x"], q["y"]] for q in pts], "step_us": 5000, "hold": bool(act.get("hold", False))}
         elif kind == "carry":
             if not self.held:
                 return "带着走", "现在没有按住东西，用 drag", True

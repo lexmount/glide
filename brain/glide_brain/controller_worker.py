@@ -179,6 +179,18 @@ class IO:
     def blobs(self, mask: np.ndarray, min_area: int = 25, dx: int = 0, dy: int = 0) -> list[dict]:
         return self._regions(mask, min_area, dx, dy)
 
+    def sample_rgb(self, rgb: np.ndarray, x: float, y: float) -> tuple[int, int, int]:
+        h, w = rgb.shape[:2]
+        ix = max(0, min(w - 1, int(round(x))))
+        iy = max(0, min(h - 1, int(round(y))))
+        px = rgb[iy, ix]
+        return (int(px[0]), int(px[1]), int(px[2]))
+
+    def sample_hsv(self, rgb: np.ndarray, x: float, y: float) -> tuple[int, int, int]:
+        r, g, b = self.sample_rgb(rgb, x, y)
+        hsv = cv2.cvtColor(np.uint8([[[r, g, b]]]), cv2.COLOR_RGB2HSV)[0, 0]
+        return (int(hsv[0]), int(hsv[1]), int(hsv[2]))
+
     @staticmethod
     def _regions(mask: np.ndarray, min_area: int, dx: int, dy: int) -> list[dict]:
         n, _, stats, centre = cv2.connectedComponentsWithStats(
@@ -305,6 +317,9 @@ class IO:
         self.key_down(key)
         time.sleep(max(0.008, min(0.5, seconds)))
         self.key_up(key)
+
+    def key_tap(self, key: str, hold_s: float = 0.05) -> None:
+        self.press(key, seconds=hold_s)
 
     def type_text(self, text: str) -> None:
         self._send("type", text=str(text))

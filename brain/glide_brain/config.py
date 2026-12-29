@@ -54,7 +54,7 @@ DEFAULTS = {
     "system2": {
         "provider": "openai",
         "model": "gpt-6.3-astra",
-        "extra": {"reasoning_effort": "medium"},
+        "extra": {"reasoning_effort": "low"},
         "allow_controller": True,
         "allow_solve": True,
         "allow_shell": False,

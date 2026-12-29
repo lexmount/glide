@@ -50,26 +50,29 @@ Available imports/modules ALREADY in scope (do NOT import os/sys/subprocess/sock
   bg = io.background(seconds=1.2)       # median background RGB frame
   blobs = io.changes(rgb, bg, threshold=38, min_area=60, box=(x1,y1,x2,y2))
   blobs = io.color_blobs(rgb, (R,G,B), tolerance=25, min_area=25, box=None)
-  blobs = io.hsv_blobs(rgb, (Hlo,Slo,Vlo), (Hhi,Shi,Vhi), min_area=25, box=None)
+  blobs = io.hsv_blobs(rgb, (Hlo,Slo,Vlo), (Hhi,Shi,Vhi), min_area=25, box=None)  # OpenCV HSV: H=0..179, S=0..255, V=0..255 (wraps if Hlo>Hhi)
   blobs = io.blobs(binary_mask, min_area=25, dx=0, dy=0)
     # Each blob dict has keys: x, y (centroid), left, top, right, bottom, w, h, area (sorted largest first)
+  r, g, b = io.sample_rgb(rgb, x, y)    # exact RGB tuple at (x, y)
+  h, s, v = io.sample_hsv(rgb, x, y)    # exact OpenCV HSV tuple at (x, y)
   match = io.template_match(rgb, patch, box=None, threshold=0.72)  # -> (cx, cy, score) or None
   pts = io.track_points(prev_gray, cur_gray, [(x,y), ...])         # Lucas-Kanade optical flow
 
 Actuators (all sub-10ms):
   io.click(x, y) | io.double_click(x, y) | io.right_click(x, y) | io.move(x, y)
   io.down(x, y) | io.up(x, y) | io.drag([(x1,y1), (x2,y2), ...], seconds=0.14)
-  io.key_down(key) | io.key_up(key) | io.hold(["left"]) | io.hold([]) | io.press("space")
+  io.key_down(key) | io.key_up(key) | io.key_tap(key, hold_s=0.05) | io.hold(["left"]) | io.hold([]) | io.press("space")
   io.type_text("abc") | io.scroll(x, y, dy) | io.sleep(0.02) | io.log("msg") | io.done("reason")
   Key names: "left", "right", "up", "down", "space", "enter", "a".."z", "0".."9"
 
 CRITICAL RULES:
 1. Inspect the screenshots and the visual diagnostics (screen size, playfield bounds, exact RGB/HSV colors and moving boxes).
-2. Always restrict vision searches to the active playfield `box=(x1,y1,x2,y2)` so header bars, timers, or "Give up" buttons are NEVER clicked or confused with targets.
+2. Always restrict vision searches to the active playfield `box=(x1,y1,x2,y2)` (usually `y >= 70`) so header bars, timers, or "Give up" buttons are NEVER clicked or confused with targets.
 3. Wrap main loop in `try: ... finally: io.hold([]); io.up()` so keys/buttons never stick.
-4. Detect scene change / game over / completion cleanly (e.g., playfield stops moving or overlay appears) and return cleanly.
-5. Keep each frame iteration fast (<15 ms). Log brief progress every ~2 seconds with `io.log(...)`.
-6. Output ONLY raw Python code starting with `def control(io):` (inside one ```python block or plain code). No extra prose."""
+4. Keep the code concise (25-80 lines) and fast (<15 ms per frame). Prefer direct `io.hsv_blobs` / `io.color_blobs` / numpy masks over slow Python pixel loops.
+5. Detect game-over / pass overlay or static end screen cleanly (if playfield stops changing for >4s after acting, call `io.done("scene settled")` and return).
+6. Log brief progress every ~1.5 seconds with `io.log(...)`.
+7. Output ONLY raw Python code starting with `def control(io):` (inside one ```python block or plain code). No extra prose."""
 
 
 def extract_python_code(text: str) -> str | None:
@@ -81,38 +84,77 @@ def extract_python_code(text: str) -> str | None:
     return code[idx:].strip()
 
 
+def _rgb_to_hsv_tuple(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
+    import cv2
+
+    px = np.uint8([[[rgb[0], rgb[1], rgb[2]]]])
+    hsv = cv2.cvtColor(px, cv2.COLOR_RGB2HSV)[0, 0]
+    return (int(hsv[0]), int(hsv[1]), int(hsv[2]))
+
+
 def visual_diagnostics(frames: list[np.ndarray]) -> str:
     """Compute compact, general RGB/HSV & motion diagnostics from 1-3 live frames."""
-    if not frames:
+    if not frames or np is None:
         return ""
+    import cv2
+
     cur = frames[-1]
     h, w = cur.shape[:2]
     lines = [f"Screen size: {w}x{h} px."]
+    y0 = min(70, h // 4)
+    field = cur[y0:, :]
+    sample = field[::4, ::4].reshape(-1, 3)
+    bg_rgb = tuple(int(v) for v in np.median(sample, axis=0))
+    bg_hsv = _rgb_to_hsv_tuple(bg_rgb)
+    lines.append(f"Playfield (y>={y0}) median background: rgb={bg_rgb} hsv={bg_hsv}")
+
     if len(frames) >= 2:
         prev = frames[-2]
-        diff = np.abs(cur.astype(np.int16) - prev.astype(np.int16)).max(axis=2)
-        mask = (diff > 28).astype(np.uint8) * 255
-        import cv2
+        if prev.shape == cur.shape:
+            diff = np.abs(cur.astype(np.int16) - prev.astype(np.int16)).max(axis=2)
+            mask = (diff > 28).astype(np.uint8) * 255
+            n, _, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            movers = []
+            for i in range(1, n):
+                area = int(stats[i, cv2.CC_STAT_AREA])
+                if area < 16:
+                    continue
+                lx, ty, bw, bh, _ = stats[i].tolist()
+                cx, cy = int(round(cents[i, 0])), int(round(cents[i, 1]))
+                patch = cur[ty : ty + bh, lx : lx + bw]
+                med_rgb = tuple(int(v) for v in np.median(patch.reshape(-1, 3), axis=0))
+                med_hsv = _rgb_to_hsv_tuple(med_rgb)
+                movers.append((area, cx, cy, lx, ty, bw, bh, med_rgb, med_hsv))
+            movers.sort(reverse=True)
+            if movers:
+                lines.append("Top moving regions between last two frames (area, center, box, median RGB, HSV):")
+                for area, cx, cy, lx, ty, bw, bh, rgb, hsv in movers[:10]:
+                    lines.append(f"  area={area} center=({cx},{cy}) box=({lx},{ty},{lx+bw},{ty+bh}) rgb={rgb} hsv={hsv}")
+            else:
+                lines.append("Screen was static between last two frames.")
 
-        n, _, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        movers = []
-        for i in range(1, n):
-            area = int(stats[i, cv2.CC_STAT_AREA])
-            if area < 20:
-                continue
-            lx, ty, bw, bh, _ = stats[i].tolist()
-            cx, cy = int(round(cents[i, 0])), int(round(cents[i, 1]))
-            # Sample median RGB of the moving region in `cur`
-            patch = cur[ty : ty + bh, lx : lx + bw]
-            med_rgb = tuple(int(v) for v in np.median(patch.reshape(-1, 3), axis=0))
-            movers.append((area, cx, cy, lx, ty, bw, bh, med_rgb))
-        movers.sort(reverse=True)
-        if movers:
-            lines.append("Top moving regions between last two frames (area, center, bbox, median RGB):")
-            for area, cx, cy, lx, ty, bw, bh, rgb in movers[:10]:
-                lines.append(f"  area={area} center=({cx},{cy}) box=({lx},{ty},{lx+bw},{ty+bh}) rgb={rgb}")
-        else:
-            lines.append("Screen was static between last two frames.")
+    fg_diff = np.abs(field.astype(np.int16) - np.array(bg_rgb, dtype=np.int16)).max(axis=2)
+    fg_mask = (fg_diff > 40).astype(np.uint8) * 255
+    n2, _, stats2, cents2 = cv2.connectedComponentsWithStats(fg_mask, connectivity=8)
+    objs = []
+    for i in range(1, n2):
+        area = int(stats2[i, cv2.CC_STAT_AREA])
+        if area < 20 or area > (w * (h - y0)) * 0.65:
+            continue
+        lx, ty, bw, bh, _ = stats2[i].tolist()
+        cy_full = int(round(cents2[i, 1])) + y0
+        cx_full = int(round(cents2[i, 0]))
+        patch = field[ty : ty + bh, lx : lx + bw]
+        pmask = fg_mask[ty : ty + bh, lx : lx + bw] > 0
+        fg_px = patch[pmask]
+        med_rgb = tuple(int(v) for v in np.median(fg_px, axis=0)) if fg_px.size else bg_rgb
+        med_hsv = _rgb_to_hsv_tuple(med_rgb)
+        objs.append((area, cx_full, cy_full, lx, ty + y0, bw, bh, med_rgb, med_hsv))
+    objs.sort(reverse=True)
+    if objs:
+        lines.append("Top salient foreground objects in playfield (area, center, box, median RGB, HSV):")
+        for area, cx, cy, lx, ty, bw, bh, rgb, hsv in objs[:12]:
+            lines.append(f"  area={area} center=({cx},{cy}) box=({lx},{ty},{lx+bw},{ty+bh}) rgb={rgb} hsv={hsv}")
     return "\n".join(lines)
 
 
@@ -125,7 +167,7 @@ async def generate_controller(
     audio_summary: str = "",
     prior_feedback: str = "",
 ) -> tuple[str | None, str]:
-    """Ask the System-2 Code Brain to write a validated `def control(io):` policy."""
+    """Ask the System-2 Code Brain to write a validated `def control(io):` policy via streaming API."""
     parts = [f"Task / real-time control goal:\n{goal}"]
     if diagnostics:
         parts.append(f"Live visual diagnostics:\n{diagnostics}")
@@ -133,44 +175,79 @@ async def generate_controller(
         parts.append(f"Live audio diagnostics:\n{audio_summary}")
     if prior_feedback:
         parts.append(f"Previous controller attempt feedback (fix these issues):\n{prior_feedback}")
-    parts.append("Write `def control(io):` now. Output ONLY Python code.")
+    parts.append("Write a concise, fast `def control(io):` now. Output ONLY Python code.")
     prompt = "\n\n".join(parts)
-
-    content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-    for img in images_b64[-2:]:
-        content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + img}})
 
     t0 = time.perf_counter()
     model_name = llm.spec["model"]
-    limit = {"max_completion_tokens": 3500} if model_name.startswith("gpt-") else {"max_tokens": 3500}
-    extra = dict(llm.spec.get("extra") or {})
-    body = {
-        "model": model_name,
-        "messages": [
-            {"role": "system", "content": CONTROLLER_SYSTEM},
-            {"role": "user", "content": content},
-        ],
-        **limit,
-        **extra,
-    }
-    try:
-        r = await llm.http.post(
-            llm.spec["base_url"].rstrip("/") + "/chat/completions",
-            json=body,
-            headers={"Authorization": f"Bearer {llm.key}"},
-            timeout=45,
-        )
-        if r.status_code != 200:
-            return None, f"HTTP {r.status_code}: {r.text[:160]}"
-        data = r.json()
-        raw = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-        code = extract_python_code(raw)
-        if not code:
-            return None, f"no `def control(io):` in reply ({(time.perf_counter() - t0)*1000:.0f} ms)"
-        validate_controller_ast(code)
-        return code, f"ok ({len(code.splitlines())} lines, {(time.perf_counter() - t0)*1000:.0f} ms)"
-    except Exception as exc:
-        return None, f"{type(exc).__name__}: {str(exc)[:180]}"
+    use_chat = llm.spec.get("api") == "chat" or not model_name.startswith("gpt-")
+    effort = (llm.spec.get("extra") or {}).get("reasoning_effort", "low")
+
+    if use_chat:
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        for img in images_b64[-2:]:
+            content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + img}})
+        url = llm.spec["base_url"].rstrip("/") + "/chat/completions"
+        extra = {k: v for k, v in (llm.spec.get("extra") or {}).items() if k != "reasoning_effort"}
+        body = {
+            "model": model_name,
+            "stream": True,
+            "max_tokens": 2400,
+            "messages": [
+                {"role": "system", "content": CONTROLLER_SYSTEM},
+                {"role": "user", "content": content},
+            ],
+            **extra,
+        }
+    else:
+        content = [{"type": "input_text", "text": prompt}]
+        for img in images_b64[-2:]:
+            content.append({"type": "input_image", "image_url": "data:image/jpeg;base64," + img})
+        url = llm.spec["base_url"].rstrip("/") + "/responses"
+        body = {
+            "model": model_name,
+            "stream": True,
+            "max_output_tokens": 2400,
+            "reasoning": {"effort": effort},
+            "instructions": CONTROLLER_SYSTEM,
+            "input": [{"role": "user", "content": content}],
+        }
+
+    last_err = ""
+    for attempt in range(2):
+        raw = ""
+        try:
+            async with llm.http.stream(
+                "POST",
+                url,
+                json=body,
+                headers={"Authorization": f"Bearer {llm.key}"},
+                timeout=24.0,
+            ) as r:
+                if r.status_code != 200:
+                    last_err = f"HTTP {r.status_code}: {(await r.aread())[:160]!r}"
+                    if r.status_code < 500:
+                        break
+                    continue
+                async for line in r.aiter_lines():
+                    if not line.startswith("data: ") or line == "data: [DONE]":
+                        continue
+                    e = json.loads(line[6:])
+                    if use_chat:
+                        raw += ((e.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
+                    elif e.get("type") == "response.output_text.delta":
+                        raw += e.get("delta") or ""
+            code = extract_python_code(raw.strip())
+            if not code:
+                last_err = f"no `def control(io):` in reply ({(time.perf_counter() - t0)*1000:.0f} ms)"
+                continue
+            validate_controller_ast(code)
+            return code, f"ok ({len(code.splitlines())} lines, {(time.perf_counter() - t0)*1000:.0f} ms)"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {str(exc)[:180]}"
+            if attempt == 0:
+                await asyncio.sleep(0.4)
+    return None, last_err
 
 
 # -- Pure-computation sandboxed solver (black-box safe!) -------------------
