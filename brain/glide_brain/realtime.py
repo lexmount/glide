@@ -413,7 +413,7 @@ class RealtimeFront:
 {"type": "copy_window", "app": "App 名"}（把它的窗口截图放进剪贴板）
 {"type": "wait", "ms": 500}
 {"type": "repeat", "do": {"type": "click", "id": 3}, "every_ms": 800, "times": 20}（匀速重复同一个点击或按键，由本机连着做，中间不用你看。times 是总次数；要一直做到用户另有吩咐或画面变了，就不给 times。它做的同时你会隔几秒看一次：还要继续就原样再给一个 repeat，该停或该换就给别的动作。放在 actions 最后。会发送、删除、付款的不能用。）
-{"type": "controller", "goal": "…"}（仅用于需要 30-60 Hz 连续视觉追踪、高速移动目标、物理操控、节拍/音高同步或毫秒级口令急停的实时任务：本地运行沙盒 Python 控制程序，代码大脑会根据 1:1 全屏带刻度截图、精确 RGB/HSV 与实时音频自动编写程序（控制器内还可用非阻塞 io.ask_vlm 快速识别复杂动画/场景语义，你也可直接附带 "code": "def control(io): ..." 省去一次调用），你每几秒巡检一次；控制器正常运行中回复 [{"type": "wait", "ms": 4000}] 让它继续跑（保留状态），只有确认出错/卡死才加 "replace": true 替换。切记：(1) 对于**纯键盘+音频**任务（开始页已写清全部按键与听音规则、无需先看实战画面位置，如听旋律按空格、听口令按回车/空格），**不要先点 Start**！直接发 {"type": "controller", "start_click": [start_x, start_y], "goal": "…"}——系统会先在开始页零计时编译并启动 60Hz 控制器，再自动点击 Start，实现第 1 关 0.00 秒零延迟反应！(2) 若需要看展开后的实战画面坐标/颜色（如落键轨道、杯子、地形、3D 视野），则在同一轮把点击 Start 和 {"type": "controller", "goal": "60-100词精炼规则与操控"} 一起发出（先点 Start、等画面展开后立刻截最新实战画面交给代码大脑）；若已在实战画面则立刻发 controller（不要先 wait）；(3) 凡是需要阅读表格/文字、填表单、理解复杂口头内容/改动、送货派单/包裹分拣/按语音改单、多约束排班调度或图片语义辨认的任务，绝不要用 controller（请直接批量点击/输入/拖动并配合 solve 求解）。放在 actions 最后）
+{"type": "controller", "goal": "…"}（仅用于需要 30-60 Hz 连续视觉追踪、高速移动目标、物理操控、节拍/音高同步或毫秒级口令急停的实时任务：本地运行沙盒 Python 控制程序，代码大脑会根据 1:1 全屏带刻度截图、精确 RGB/HSV 与实时音频自动编写程序（控制器内还可用非阻塞 io.ask_vlm 快速识别复杂动画/场景语义，你也可直接附带 "code": "def control(io): ..." 省去一次调用），你每几秒巡检一次；控制器正常运行中回复 [{"type": "wait", "ms": 4000}] 让它继续跑（保留状态），只有确认出错/卡死才加 "replace": true 替换。切记：(1) 对于开始页已写清全部规则且无需提前看固定槽位坐标的任务（如纯键盘+音频听旋律/听口令、幻灯片记忆网格、杯子追踪、画桥过河），**不要先点 Start**！直接发 {"type": "controller", "start_click": [start_x, start_y], "goal": "…"}——系统会先在开始页零计时编译并启动 60Hz 控制器，再自动点击 Start，实现第 1 关 0.00 秒零延迟反应！(2) 若必须先看展开后的固定槽位/颜色/3D顶视图坐标（如钢琴键位、彩色卡片、3D传送带），则在同一轮把点击 Start 和 {"type": "controller", "goal": "60-100词精炼规则与操控"} 一起发出；若已在实战画面则立刻发 controller（不要先 wait）；(3) 凡是需要阅读表格/文字、填表单、理解复杂口头内容/改动、送货派单/包裹分拣/按语音改单、多约束排班调度或图片语义辨认的任务，绝不要用 controller（请直接批量点击/输入/拖动并配合 solve 求解）。放在 actions 最后）
 {"type": "reflex", "do": "…", "moving": false, "use": ["click"], "press": []}（快手，仅适合无音频、无持续追踪、纯靠看图点静态/慢速目标的简单重复操作；涉及声音、高速移动、按住追踪或精准节拍时请直接用 controller！do 用英文写一两句规则，不写坐标；use 列 click/drag/move/key/hold；press 列允许点的元素编号。放在 actions 最后。会发送、删除、付款的界面不要用。）
 {"type": "zoom", "rect": [left, top, width, height]}（放大查看截图中这一块的原图细节并附带全屏坐标刻度，适合读小字、数网格或精确定位；执行后会立刻把放大图带给你再动手）
 {"type": "recall", "query": "…"}（回看本任务更早记录过的画面和语音历史：query 可写 "all_speech"、"last 2m"、"start" 或关键词，用于回忆刚才消失的提示、规则、口头更改或更早的画面）
@@ -1088,13 +1088,13 @@ class RealtimeFront:
             rgb_frames = []
             ring = getattr(self.hands, "ring", None)
             if wait_live and ring is not None and ring.latest() is not None and getattr(self, "checker", None) is not None:
-                # Wait briefly past post-Start loading spinners / 3-2-1 countdown overlays so CodeBrain
-                # sees the actual rendered playfield, cue bars, and moving objects on Try 1!
+                # Wait briefly past blank/loading spinners (e.g. 3D WebGL init) so CodeBrain sees the
+                # rendered playfield on Try 1, without wasting 3-4s on transparent countdown overlays!
                 try:
                     import cv2
 
-                    deadline = time.perf_counter() + 4.5
-                    await asyncio.sleep(0.55)
+                    deadline = time.perf_counter() + 3.0
+                    await asyncio.sleep(0.45)
                     while time.perf_counter() < deadline:
                         bf = ring.latest()
                         if bf is None:
@@ -1108,17 +1108,18 @@ class RealtimeFront:
                             break
                         verdict = (
                             await self.checker.quick_vision(
-                                "Is this screen currently a loading spinner, a 3-2-1 countdown/Get-Ready overlay, "
-                                "or live interactive gameplay? Reply ONLY one word: LOADING, COUNTDOWN, or LIVE.",
+                                "Is this screen currently a blank/loading spinner where the game playfield has NOT rendered yet, "
+                                "or is the playfield/canvas already visible (even with a countdown number)? "
+                                "Reply ONLY one word: LOADING or VISIBLE.",
                                 base64.b64encode(buf.tobytes()).decode("ascii"),
                                 max_tokens=16,
-                                timeout=2.5,
+                                timeout=2.0,
                             )
                         ).upper()
-                        if "LIVE" in verdict or ("LOAD" not in verdict and "COUNT" not in verdict):
+                        if "VISIBLE" in verdict or "LOAD" not in verdict:
                             break
-                        self.log(f"realtime: playfield readiness check -> {verdict.strip()[:24]}; waiting 0.85s")
-                        await asyncio.sleep(0.85)
+                        self.log(f"realtime: playfield readiness check -> {verdict.strip()[:24]}; waiting 0.75s")
+                        await asyncio.sleep(0.75)
                 except Exception:
                     pass
             if ring is not None and ring.latest() is not None:
@@ -1297,6 +1298,17 @@ class RealtimeFront:
                     wants_replace = bool(nxt.get("replace")) or bool(nxt.get("code")) or str(nxt.get("goal") or "").lstrip().upper().startswith("REPLACE")
                     if nxt.get("type") == "controller" and not wants_replace:
                         continue
+                    if nxt.get("type") == "controller" and wants_replace:
+                        now_p = time.perf_counter()
+                        idle_s = now_p - (ctrl.last_act_t or ctrl.started_at)
+                        recent_n = sum(1 for t, _ in ctrl._recent_acts if now_p - t <= 8.0)
+                        has_err = any("Traceback" in ln or "Error:" in ln for ln in list(ctrl.logs)[-5:])
+                        if ctrl.exit_code is None and ctrl.acts > 0 and idle_s < 18.0 and recent_n <= 35 and not has_err:
+                            self.log(
+                                f"realtime: kept healthy active controller despite replace request "
+                                f"(acts={ctrl.acts}, idle={idle_s:.1f}s, recent8s={recent_n})"
+                            )
+                            continue
                     if acts and all(x.get("type") == "wait" for x in acts):
                         continue
                     why = "切换到新的策略"

@@ -309,7 +309,7 @@ class IO:
         blobs: list[dict],
         *,
         max_dist: float = 160.0,
-        max_missed: int = 14,
+        max_missed: int = 18,
     ) -> list[dict]:
         """Constant-velocity multi-object tracker with optimal minimum-cost assignment and occlusion coasting."""
         now = time.monotonic()
@@ -338,7 +338,7 @@ class IO:
         )
         med_area = active_areas[len(active_areas) // 2] if len(active_areas) >= 2 else 0
         med_w = active_ws[len(active_ws) // 2] if len(active_ws) >= 2 else 0
-        ambig_r = max(med_w * 1.15, 55.0) if med_w > 0 else 55.0
+        ambig_r = max(med_w * 1.25, 65.0) if med_w > 0 else 65.0
         match_blobs = blobs
         if len(blobs) < len(tracks) and (med_area > 0 or len(tracks) >= 2):
             filtered = []
