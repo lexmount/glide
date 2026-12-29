@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import socket
+import sys
 import time
 
 import httpx
@@ -17,6 +19,15 @@ TOO_LONG = f"still thinking after {THINK_S} s"
 RAMBLING = 800  # characters: this long without an action is no answer any more
 
 
+def _on_its_way(sock) -> int:
+    """Bytes handed to macOS for sending that the other side has not got yet: a
+    screenshot fits into that buffer, and seems sent long before it is."""
+    try:
+        return sock.getsockopt(socket.SOL_SOCKET, 0x1024) if sys.platform == "darwin" else 0  # SO_NWRITE
+    except OSError:  # closed
+        return 0
+
+
 class LLM:
     def __init__(self, spec: dict):
         self.spec = spec
@@ -26,10 +37,13 @@ class LLM:
         self.last_usage: dict = {}
         self.last_note = ""  # what went wrong on the way to the last answer, if anything
         self.unsent: dict[object, float] = {}  # requests not sent off yet, and since when
+        self.t_ask = 0.0
+        self.socks: list = []
 
     def stuck(self) -> bool:
         """Connecting or sending takes long: that is the network, not the model."""
-        return any(time.perf_counter() - t > 2 for t in self.unsent.values())
+        now = time.perf_counter()
+        return any(now - t > 2 for t in self.unsent.values()) or now - self.t_ask > 2 and any(map(_on_its_way, self.socks))
 
     async def json(self, messages: list[dict], max_tokens: int = 1200) -> dict:
         t0 = time.perf_counter()
@@ -84,6 +98,7 @@ class LLM:
         errs: list[str] = []
         self.last_note = ""
         self.unsent.clear()
+        self.t_ask = t0
         plain = {k: v for k, v in body.items() if k not in harder} | {k: v for k, v in (self.spec.get("extra") or {}).items() if k in harder}
         started = asyncio.Event()  # the first words of an answer: no need for a second try
         tries = {asyncio.create_task(self._bounded(body, started))}
@@ -139,6 +154,8 @@ class LLM:
         self.unsent[object()] = time.perf_counter()
 
         async def trace(event: str, info: dict) -> None:
+            if event == "connection.connect_tcp.complete":
+                self.socks = [s for s in self.socks if s.fileno() >= 0] + [info["return_value"].get_extra_info("socket")]
             if event.endswith("send_request_body.complete"):
                 self.unsent.clear()  # (a try that failed to connect counts until one goes through)
         try:

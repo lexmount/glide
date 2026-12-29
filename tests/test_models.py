@@ -353,13 +353,13 @@ class Slow(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(9)
         server = await asyncio.start_server(serve, "127.0.0.1", 0, limit=1024)
         url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
-        for reads in (False, True):
+        for reads, size in ((False, 20_000_000), (False, 700_000), (True, 700_000)):  # (the smaller fits into the buffers)
             if reads:
                 got.set()
             m = LLM({"model": "m", "key": "K", "base_url": url})
-            look = asyncio.create_task(m.act("s", "t", "x" * 20_000_000))
+            look = asyncio.create_task(m.act("s", "t", "x" * size))
             await asyncio.sleep(2.6)
-            self.assertEqual(m.stuck(), not reads)
+            self.assertEqual(m.stuck(), not reads, size)
             look.cancel()
             await asyncio.gather(look, return_exceptions=True)
         server.close()
