@@ -183,15 +183,19 @@ class VisionController:
                 continue
             op = cmd.get("op")
             frame = cmd.get("frame")
+            sent = cmd.get("sent")
             observed = cmd.get("observed")
-            # Drop stale actions across scene cuts.
+            # Drop actions that sat stale in the pipe, or clicks/keypresses after an abrupt scene cut
+            # (never drop mid-drag moves or intentional multi-step actuator sequences after io.sleep()).
             if self._screen_reader and op in ("move", "down", "key_down"):
-                if isinstance(observed, float) and (time.monotonic() - observed) > STALE_S:
+                ref_t = sent if isinstance(sent, float) else observed
+                if isinstance(ref_t, float) and (time.monotonic() - ref_t) > STALE_S:
                     self.gone += 1
                     continue
-                if isinstance(frame, int) and frame > 0 and not self._screen_reader.same_scene(frame):
-                    self.gone += 1
-                    continue
+                if op in ("down", "key_down") and not self.mouse_down and isinstance(frame, int) and frame > 0:
+                    if not self._screen_reader.same_scene(frame):
+                        self.gone += 1
+                        continue
             try:
                 if op == "move":
                     x, y = float(cmd["x"]), float(cmd["y"])

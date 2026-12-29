@@ -169,6 +169,11 @@ class IO:
     def frame_gray(self, timeout: float = 0.5) -> np.ndarray:
         return cv2.cvtColor(self.frame(timeout), cv2.COLOR_RGB2GRAY)
 
+    @staticmethod
+    def gray(rgb: np.ndarray) -> np.ndarray:
+        """Convert an already-fetched RGB frame to grayscale without waiting for another frame."""
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
     # -- General Computer-Vision Helpers -----------------------------------
 
     def background(self, seconds: float = 1.2) -> np.ndarray:
@@ -285,7 +290,7 @@ class IO:
 
     def _send(self, op: str, **args) -> None:
         if op in ("move", "down", "key_down", "type", "scroll"):
-            args.update(frame=self._seen, observed=self._observed)
+            args.update(frame=self._seen, observed=self._observed, sent=time.monotonic())
         sys.stdout.write(json.dumps({"op": op, **args}, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 

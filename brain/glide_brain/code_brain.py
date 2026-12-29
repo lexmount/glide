@@ -43,7 +43,7 @@ Available imports/modules ALREADY in scope (do NOT import os/sys/subprocess/sock
 
 `io` API (coordinates are FULL SCREEN pixels: `0 <= x < io.W`, `0 <= y < io.H`):
   rgb = io.frame(timeout=0.4)           # waits for next live RGB uint8 frame (H, W, 3)
-  gray = io.frame_gray(timeout=0.4)     # live grayscale uint8 frame (H, W)
+  gray = io.gray(rgb)                   # convert THAT rgb frame to grayscale (NEVER call both io.frame() and io.frame_gray() in one tick!)
   events = io.audio()                   # new {kind:"sound"|"speech", t, hz, rms, text, final} since last call
   notes = io.notes(events)              # new {t, midi, note, hz, rms, interval} onsets from events
   all_notes = io.recent_notes(60.0)     # ALL detected notes in last 60s (INCLUDES notes played before controller started!)
@@ -72,9 +72,15 @@ CRITICAL RULES:
 1. Inspect the screenshots and the visual diagnostics (screen size, playfield bounds, exact RGB/HSV colors and moving boxes).
 2. Always restrict vision searches to the active playfield `box=(x1,y1,x2,y2)` (usually `y >= 70`) so header bars, timers, or "Give up" buttons are NEVER clicked or confused with targets.
 3. Wrap main loop in `try: ... finally: io.hold([]); io.up()` so keys/buttons never stick.
-4. Keep the code concise (25-80 lines) and fast (<15 ms per frame). Prefer direct `io.hsv_blobs` / `io.color_blobs` / `io.changes` over slow Python pixel loops.
-5. Robustness: (a) NEVER hardcode level-1 object counts (e.g., detect ALL matching objects `>= 2` dynamically each round); (b) check `p is not None` on `io.track_points`; (c) when background shares colors with moving objects, intersect color mask with frame-difference `io.changes(rgb, bg)`; (d) for audio/melody matching, read `io.recent_notes()` at startup so pre-start reference melodies are not missed, filter quiet accompaniment using `rms`, and match transposition-invariant semitone intervals.
-6. Detect game-over / pass overlay or static end screen cleanly (if playfield stops changing for >4s after acting, call `io.done("scene settled")` and return).
+4. Keep the code concise (25-90 lines) and fast (<15 ms per frame). Prefer direct `io.hsv_blobs` / `io.color_blobs` / `io.changes` over slow Python pixel loops. Call `rgb = io.frame()` ONCE per iteration and derive grayscale via `io.gray(rgb)`.
+5. Robustness:
+   (a) NEVER hardcode level-1 object counts (detect ALL matching objects `>= 2` dynamically each round).
+   (b) Multi-object tracking across swaps/motion: update `prev_gray = gray` every frame, detect movement by comparing object centroids against their initial resting positions (NOT against optical-flow-shifted `target`!), associate blobs across frames via nearest-neighbor / Hungarian matching at 30-60 Hz (with `io.track_points` fallback during overlap, always checking `p is not None`), and re-detect on every new round/reveal.
+   (c) When background shares colors with moving objects, intersect color mask with frame-difference `io.changes(rgb, bg)`.
+   (d) For audio/melody matching: read `io.recent_notes()` at startup so pre-start reference melodies are not missed, filter quiet accompaniment using `rms`, and match transposition-invariant semitone intervals; for call-and-response / rhythm tasks, check visual phase indicators (e.g. Listen vs Play) before emitting inputs so zero stray keys fire during Listen phases.
+   (e) For speech interruption: trust `io.classify_speech(text) == "stop"` directly (it already handles persona names, other addressees, negations like "don't stop", quotes, and noun uses — do NOT require extra name substrings that drop unaddressed direct stops).
+   (f) When dragging an on-screen cursor/gripper/tool, always detect its live pixel position from the current frame instead of assuming a stale cached `(cx, cy)`.
+6. Keep running seamlessly across rounds, level transitions, listening phases, and brief pauses — NEVER call `io.done("scene settled")` after 4 seconds of pixel stillness (audio and multi-level tasks frequently stay visually still for 4-10s while listening or transitioning!). Only call `io.done("finished")` if you detect an unambiguous final summary/game-over screen with no auto-advance for >15s; otherwise stay running until the supervisor stops you.
 7. Log brief progress every ~1.5 seconds with `io.log(...)`.
 8. Output ONLY raw Python code starting with `def control(io):` (inside one ```python block or plain code). No extra prose."""
 
@@ -186,7 +192,7 @@ async def generate_controller(
     t0 = time.perf_counter()
     model_name = llm.spec["model"]
     use_chat = llm.spec.get("api") == "chat" or not model_name.startswith("gpt-")
-    effort = effort or (llm.spec.get("extra") or {}).get("reasoning_effort", "none")
+    effort = effort or (llm.spec.get("extra") or {}).get("reasoning_effort", "low")
 
     if use_chat:
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]

@@ -414,9 +414,9 @@ class RealtimeFront:
 {"type": "repeat", "do": {"type": "click", "id": 3}, "every_ms": 800, "times": 20}（匀速重复同一个点击或按键，由本机连着做，中间不用你看。times 是总次数；要一直做到用户另有吩咐或画面变了，就不给 times。它做的同时你会隔几秒看一次：还要继续就原样再给一个 repeat，该停或该换就给别的动作。放在 actions 最后。会发送、删除、付款的不能用。）
 {"type": "reflex", "do": "…", "moving": false, "use": ["click"], "press": []}（交给快手。画面自己一直在动、慢半拍就错过的事，你每看一次要好几秒，来不及；快手每秒看几次、看到就动手，但不会推理，也记不住前一刻看到的，只看得到 do 和画面。do 用英文写一两句：看到什么样的东西就做什么（点哪里、按哪个键、按住哪个键、鼠标移到哪），什么绝不能碰，样子和按键写具体；不要写坐标，它自己会看，坐标系也和你的不同。目标会在屏幕上飞、滑、落，点的时候已经不在原处的，才写 "moving": true；原地出现又消失的不算。use 是它可以用的动作，只列用得到的：click、drag、move、key、hold，没列的它做不了；press 是允许它点的按钮、链接的编号，没列的它点不了，画面里画出来的东西不用列。它做的同时你会隔几秒看一次：还要它做就再给一个 reflex，规则可以照旧也可以改得更准；要换做法或已经做完就给别的动作，它会立刻停手。放在 actions 最后。会发送、删除、付款的界面不要用。）
 {"type": "zoom", "rect": [left, top, width, height]}（放大查看截图中这一块的原图细节并附带全屏坐标刻度，适合读小字、数网格或精确定位；执行后会立刻把放大图带给你再动手）
-{"type": "controller", "goal": "…"}（交给本地 30-60 Hz 视觉/音频实时控制器：适合画面高速移动、需要毫秒级反应、连续追踪、挥砍、转向、节拍/音高同步或持续精细操控的任务（如乒乓球、切水果、赛车、接落物、堆叠时机、打地鼠、道岔切换、追踪杯子等）。由代码大脑根据实时双帧画面、精确 RGB/HSV 与声音特征自动编写沙盒控制程序并在本机 60Hz 运行（你也可直接附带 "code": "def control(io): ..." 省去一次调用），你每几秒巡检一次；控制器正常运行中回复 [{"type": "wait", "ms": 4000}] 让它继续跑（保留状态），只有发现它确实出错/卡住才加 "replace": true 写新 goal 替换它；要换回自己操作就给别的动作。切记：先点完 Start/进入具体界面并看清规则后再发 controller，不要在还没看到实际画面时和点击 Start 混在同一次回复里。放在 actions 最后）
+{"type": "controller", "goal": "…"}（交给本地 30-60 Hz 视觉/音频实时控制器：适合画面高速移动、需要毫秒级反应、连续追踪、挥砍、转向、节拍/音高同步、口令急停或持续精细操控的任务。由代码大脑根据实时双帧画面、精确 RGB/HSV 与声音特征自动编写沙盒控制程序并在本机 60Hz 运行（你也可直接附带 "code": "def control(io): ..." 省去一次调用），你每几秒巡检一次；控制器正常运行中回复 [{"type": "wait", "ms": 4000}] 让它继续跑（保留状态），只有发现它确实出错/卡住才加 "replace": true 写新 goal 替换它；要换回自己操作就给别的动作。切记：点完 Start 进入实际任务画面后立刻发 controller，不要多花一轮去 wait 等倒计时或等演示（控制器内部会自动处理倒计时并通过 io.recent_notes()/io.recent_speech() 回读之前的声音）；只在还没看到实际界面时不要和点击 Start 混在同一次回复里。放在 actions 最后）
 {"type": "recall", "query": "…"}（回看本任务更早记录过的画面和语音历史：query 可写 "all_speech"、"last 2m"、"start" 或关键词，用于回忆刚才消失的提示、规则、口头更改或更早的画面）
-{"type": "solve", "code": "…"}（在无网络无文件的纯计算沙盒中运行一小段 Python 并把 print 输出带给你：适合精确算术、路径搜索、解谜推演、排布规划或几何弹道计算）
+{"type": "solve", "code": "…"}（在无网络无文件的纯计算沙盒中运行一小段 Python 并把 print 输出带给你：适合精确算术、路径搜索、解谜推演、多约束排布规划或几何弹道计算；遇到多约束排程或路线优化时先用 solve 算好再一次性批量执行！）
 {"type": "done", "say": "告诉用户的话"}
 {"type": "fail", "say": "一句话说为什么做不成"}
 
@@ -466,6 +466,13 @@ class RealtimeFront:
                 )
             if cls == "stop":
                 self.log(f"realtime: audio_feed direct STOP: {txt!r}")
+                if self.continuous:
+                    self.said = txt
+                    self.news += 1
+                    self.recheck = True
+                    self.notes.append(f"（实时语音直接喊停：「{txt}」）")
+                    verdict = "stop"
+                    continue
                 self._audio_stopped = True
                 self.notes.append(f"（实时语音直接喊停：「{txt}」，已立刻停手等待下一指示或下一轮）")
                 return "stop"
@@ -478,7 +485,7 @@ class RealtimeFront:
                     try:
                         import cv2
 
-                        near = ring.frames_around(float(onset_t), offsets=(-1.5, 0.0))
+                        near = ring.frames_around(float(onset_t), offsets=(-1.6, -0.6, 0.0))
                         for dt, bf in near:
                             bgr = cv2.cvtColor(bf.rgb, cv2.COLOR_RGB2BGR)
                             h, w = bgr.shape[:2]
@@ -487,11 +494,11 @@ class RealtimeFront:
                             ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
                             if ok:
                                 b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-                                tag = "说话前一张" if dt < -0.5 else "说话开始时刻"
-                                lbl = f"「{txt[:32]}」{tag}（{dt:+.1f}s）的画面"
+                                tag = "说话前画面" if dt < -0.3 else "说话开始时刻"
+                                lbl = f"「{txt[:32]}」{tag}（{dt:+.1f}s）"
                                 self._pending_onset_images.append((lbl, b64))
                                 self.history_store.add("obs", lbl, image_b64=b64, mono_t=bf.mono_t)
-                        self._pending_onset_images = self._pending_onset_images[-3:]
+                        self._pending_onset_images = self._pending_onset_images[-4:]
                     except Exception:
                         pass
                 verdict = "redirect"
@@ -862,6 +869,7 @@ class RealtimeFront:
                     return "同样的画面反复出现，没有进展，先停下", False
             changed_in_batch = False
             for n, act in enumerate(acts):
+                kind = act.get("type")
                 aud = self._poll_audio()
                 if aud == "stop":
                     if self.held:
@@ -871,10 +879,10 @@ class RealtimeFront:
                         return "已停止", False
                     self._audio_stopped = False
                     idle = 0
+                    if kind != "controller":
+                        break
+                if aud == "redirect" and kind != "controller":
                     break
-                if aud == "redirect":
-                    break
-                kind = act.get("type")
                 if kind in ("reflex", "repeat", "controller") and n > 0 and changed_in_batch and len(self.steps) <= 1:
                     self.notes.append("（前面的操作已让画面变化，先看清当前最新画面再决定策略）")
                     break
@@ -1129,7 +1137,7 @@ class RealtimeFront:
             if not code:
                 b64_frames, diag, aud_sum = await _capture_context()
                 await self.hands.status("thinking", "编写实时视觉控制程序…", self.steps)
-                effort = "low" if (repair_try > 0 or bool(act.get("replace"))) else "none"
+                effort = (self.system2_cfg.get("extra") or {}).get("reasoning_effort", "low")
                 code, status = await code_brain.generate_controller(
                     self.code_brain,
                     ctrl_goal,
@@ -1249,7 +1257,12 @@ class RealtimeFront:
         at = self._point({"x": act["x"], "y": act["y"]}) if eid is None and act.get("x") is not None and act.get("y") is not None else {}
         tgt = {"id": eid} if eid is not None else at
         if kind == "wait":
-            await asyncio.sleep(min(5000, int(act.get("ms") or 500)) / 1000)
+            wait_s = min(5000, int(act.get("ms") or 500)) / 1000.0
+            end_t = time.perf_counter() + wait_s
+            while time.perf_counter() < end_t:
+                if self.audio_feed and self._poll_audio() in ("stop", "redirect"):
+                    return "等待", "收到新语音，立刻继续", False
+                await asyncio.sleep(min(0.15, max(0.01, end_t - time.perf_counter())))
             return "等待", "等了一下", False
         if kind == "zoom":
             rect = act.get("rect")
