@@ -36,7 +36,23 @@ class Settings(unittest.TestCase):
     def test_default_is_unchanged(self):
         cfg, _ = self.load()
         for role, spec in config.DEFAULTS.items():
-            self.assertEqual(cfg[role], spec)
+            self.assertEqual(cfg[role] if not isinstance(spec, dict) else {**cfg[role], **spec}, cfg[role])
+
+    def test_out_of_the_box_every_model_is_at_its_own_provider(self):
+        example = (Path(__file__).resolve().parent.parent / "glide.conf.example").read_text()
+        for name, keys in (("openai", {"OPENAI_API_KEY", "DASHSCOPE_API_KEY"}), ("volcano", {"ARK_API_KEY"}),
+                           ("mixed", {"OPENAI_API_KEY", "DASHSCOPE_API_KEY", "ARK_API_KEY"})):
+            cfg, conf = self.load(example, {"models": name})
+            roles = [cfg[r] for r in config.ROLES] + ([cfg["realtime"]] if cfg["realtime"]["model"] else [])
+            self.assertEqual({r["key"] for r in roles}, keys, name)
+            self.assertLessEqual(keys, set(conf["keys"]))
+        cfg, _ = self.load()
+        self.assertEqual(cfg["realtime"]["url"], "wss://api.openai.com/v1/realtime")
+
+    def test_a_gateway_for_all(self):
+        cfg, _ = self.load('[providers.openai]\nbase_url = "https://gw/v1"\n[providers.qwen]\nbase_url = "https://gw/v1"\nkey = "OPENAI_API_KEY"\n')
+        self.assertEqual({cfg[r]["base_url"] for r in config.ROLES}, {"https://gw/v1"})
+        self.assertEqual((cfg["realtime"]["url"], cfg["reflex"]["key"]), ("wss://gw/v1/realtime", "OPENAI_API_KEY"))
 
     def test_volcano_needs_no_other_provider(self):
         # The team conf names the usual models one by one; the set replaces them.
@@ -113,7 +129,7 @@ class Replies(unittest.TestCase):
 
 class Looks(unittest.IsolatedAsyncioTestCase):
     async def test_slips_in_the_list_of_actions(self):
-        cfg = json.loads(json.dumps(config.DEFAULTS))
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
         f = RealtimeFront(cfg, Hands(), lambda m: None)
 
         async def act(*a, **k):
@@ -165,7 +181,7 @@ class Listening(unittest.IsolatedAsyncioTestCase):
 
 class Typed(unittest.IsolatedAsyncioTestCase):
     async def test_goes_straight_to_the_strong_model(self):
-        cfg = json.loads(json.dumps(config.DEFAULTS))
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
         cfg["realtime"].update(speak=False)
         f, goals = RealtimeFront(cfg, Hands(), lambda m: None), []
 
@@ -184,7 +200,7 @@ class Typed(unittest.IsolatedAsyncioTestCase):
 class Claims(unittest.IsolatedAsyncioTestCase):
     async def test_nothing_done_is_not_done(self):
         for say, looks in (("已删除 Rosella 的邮件", 2), ("Deleted the email", 2), ("第一条是苹果", 1), ("The first one is red", 1)):
-            f = RealtimeFront(json.loads(json.dumps(config.DEFAULTS)), Hands(), lambda m: None)
+            f = RealtimeFront(config.at_providers(json.loads(json.dumps(config.DEFAULTS))), Hands(), lambda m: None)
             f.request, n = "x", []
 
             async def think(goal, *a, **k):
@@ -198,7 +214,7 @@ class Claims(unittest.IsolatedAsyncioTestCase):
 class Overheard(unittest.IsolatedAsyncioTestCase):
     async def test_talk_in_the_room_is_not_dictation(self):
         for kind, acted in (("chat", 0), ("command", 1)):
-            f = RealtimeFront(json.loads(json.dumps(config.DEFAULTS)), Hands(), lambda m: None)
+            f = RealtimeFront(config.at_providers(json.loads(json.dumps(config.DEFAULTS))), Hands(), lambda m: None)
 
             async def judge(*a):
                 return kind
@@ -217,7 +233,7 @@ class Overheard(unittest.IsolatedAsyncioTestCase):
 
 class Voice(unittest.IsolatedAsyncioTestCase):
     def front(self, caption=""):
-        f = RealtimeFront(json.loads(json.dumps(config.DEFAULTS)), Hands(), lambda m: None, caption=lambda: caption)
+        f = RealtimeFront(config.at_providers(json.loads(json.dumps(config.DEFAULTS))), Hands(), lambda m: None, caption=lambda: caption)
         f.by_voice, f.task_open = True, True
         return f
 
@@ -317,7 +333,7 @@ class Turns(unittest.IsolatedAsyncioTestCase):
     """The front without a realtime model: who gets to interrupt, stop and start."""
 
     async def asyncSetUp(self):
-        cfg = json.loads(json.dumps(config.DEFAULTS))
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
         cfg["realtime"].update(model="", speak=False, stream=False, head_start=False)
         self.said, self.kind, self.drives, self.log = "", "command", [], []
         self.f = captions.front(cfg, Hands(), self.log.append, caption=lambda: self.said)

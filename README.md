@@ -67,7 +67,14 @@ What happens when you ask for something:
 You need macOS 14 or later, the Xcode command line tools (`xcode-select --install`) and [uv](https://docs.astral.sh/uv/) (`brew install uv`).
 
 1. Clone the repository: `git clone https://github.com/lexmount/glide.git && cd glide`
-2. Ask a maintainer privately for a **`glide.conf`**, which holds the API keys, and put it in the repository root. It is listed in `.gitignore` and will not be committed. See `glide.conf.example` for the format.
+2. Run `cp glide.conf.example glide.conf` and fill in your keys. The file is listed in `.gitignore` and will not be committed. If someone gave you a finished `glide.conf`, use that instead.
+
+   | To get | Set | Keys you need |
+   | --- | --- | --- |
+   | The models we use ourselves | `models = "openai"` | [OpenAI](https://platform.openai.com/api-keys), [Alibaba Cloud Model Studio](https://bailian.console.aliyun.com) (Qwen), [Doubao speech recognition](https://console.volcengine.com/speech) |
+   | The quickest setup, one provider | `models = "volcano"` | [Volcano Engine Ark](https://console.volcengine.com/ark) and [Doubao speech recognition](https://console.volcengine.com/speech) |
+
+   For speech recognition, enable streaming recognition 2.0, billed by the hour (`volc.seedasr.sauc.duration`). Your OpenAI account needs access to `gpt-realtime-2.1`, `gpt-6.3-astra` and `gpt-6-luna`.
 3. Run `make app`. It installs the configuration to `~/.config/glide/glide.conf` (mode 600), then builds and opens `/Applications/Glide.app`.
 4. The first launch asks for permissions. In **System Settings → Privacy & Security**, turn on **Accessibility**, **Screen & System Audio Recording** and **Microphone** for Glide. Then quit Glide from the ◉ menu bar icon and open it again.
 5. Run `make check` to test the configuration, models, speech recognition and permissions. When every line shows ✓, you are ready.
@@ -119,9 +126,9 @@ A set is a group of models that work together. Choose one under **模型组合**
 
 | Set | Listens | Works from the screen | Fast hands | Needs |
 | --- | --- | --- | --- | --- |
-| `openai` (default) | GPT realtime | GPT-6.3 Astra | Qwen3.7 Flash | the company gateway |
-| `volcano` | Doubao speech recognition | Doubao Seed 2.1 Pro | Doubao Seed 2.0 Lite | Volcano Engine only |
-| `mixed` | GPT realtime | Doubao Seed 2.1 Pro | Qwen3.7 Flash | both |
+| `openai` (default) | GPT realtime | GPT-6.3 Astra | Qwen3.7 Flash | OpenAI, Alibaba Cloud, Doubao speech recognition |
+| `volcano` | Doubao speech recognition | Doubao Seed 2.1 Pro | Doubao Seed 2.0 Lite | Volcano Engine only (Ark and speech recognition) |
+| `mixed` | GPT realtime | Doubao Seed 2.1 Pro | Qwen3.7 Flash | all of the above |
 
 In a quick check on December 28, 2026, each set tried the same 24 MiniWoB++ tasks once, chosen at random from tasks we had not used while adapting Glide to Doubao: `openai`, then with GPT-6.1 Terra, solved 21, `volcano` 18 and `mixed` 17. The median task took 10.0 s, 5.7 s and 5.7 s. This is far too small to be a benchmark result. The sets with Doubao failed mostly on dragging, on tasks with many conditions, and on moving targets.
 
@@ -131,12 +138,12 @@ How `volcano` differs from the default:
 - **Thinking is off** until Glide is stuck or the task needs it. Leaving it on made each look about three times slower without solving more tasks.
 - **It is weak at fast games.** Doubao hits the target reliably but takes about 1.9 s per look, against 0.7 s for the default fast hands.
 
-To use your own Volcano Engine account, put the Ark key in `glide.conf` as `ARK_API_KEY` under `[keys]`, along with the two `DOUBAO_ASR_…` entries. To reach the models through another gateway, or to define a set of your own:
+By default each model is called at its own provider. To reach the models through another gateway, or to define a set of your own:
 
 ```toml
 models = "mine"
 
-[providers.volcano]            # another address or key for the same models
+[providers.volcano]            # or openai, qwen: another address or key for the same models
 base_url = "https://my-gateway.example/v1"
 key = "MY_KEY"                 # a name under [keys]
 
@@ -151,7 +158,7 @@ think_extra = { thinking = { type = "enabled" } }
 
 ### Models of the default set
 
-These models go through the gateway in `glide.conf` (OpenAI-compatible API). We recommend the defaults. To change one, put only that setting in `~/.config/glide/config.json`, for example:
+We recommend the defaults. To change one, put only that setting in `~/.config/glide/config.json`, for example:
 
 ```json
 {"precise": {"model": "gpt-6-luna"}, "realtime": {"model": "gpt-realtime-2.1-mini"}}
@@ -189,7 +196,7 @@ Speech recognition hotwords are generated automatically:
 
 `scripts/package.sh` builds a disk image in `dist/` that runs on any Apple silicon Mac with macOS 14 or later. It contains its own Python, so nothing else has to be installed.
 
-- `make package` puts your `glide.conf` inside, so the app works as soon as its permissions are granted. **Anyone who has this image can read the API keys in it.** It is named `Internal`; share it with colleagues only and never publish it. Models on the company gateway also need the company network or VPN.
+- `make package` puts your `glide.conf` inside, so the app works as soon as its permissions are granted. **Anyone who has this image can read the API keys in it.** It is named `Internal`; share it with colleagues only and never publish it. If the conf uses a gateway on a private network, so does the app.
 - `scripts/package.sh --trial trial.conf` is for people outside: it is named `Trial` and is refused if any model in it needs a private network. The keys can be read here too, so use only keys with a spending limit.
 - `scripts/package.sh` without options leaves the keys out. The user puts a `glide.conf` in `~/.config/glide/`.
 
@@ -197,7 +204,7 @@ The image is signed with your local certificate, not notarized by Apple. On anot
 
 ## Troubleshooting
 
-- **Glide says it cannot reach the model service (连不上模型服务)**: check the company network or VPN, then turn Glide on under **System Settings → Privacy & Security → Local Network**. macOS asks for this once, when Glide first starts.
+- **Glide says it cannot reach the model service (连不上模型服务)**: check the network (and the VPN, if your `glide.conf` uses a private gateway), then turn Glide on under **System Settings → Privacy & Security → Local Network**. macOS asks for this once, when Glide first starts.
 - **Glide does not respond to speech and the bar shows no text**: look at `~/Library/Logs/Glide/brain.log`. The line `mic: default input gives only silence` means that the default microphone (often a Bluetooth headset) records silence. Glide has already switched to the Mac's built-in microphone, so speak towards the computer. It does not switch when the default input is a virtual audio device.
 - **A permission is missing, or is on but has no effect**: turn Glide's switch off and on again in System Settings, then reopen Glide.
 - **Planning or recognition errors**: `make check` tells you which key or service is at fault.

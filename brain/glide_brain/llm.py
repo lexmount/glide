@@ -28,7 +28,9 @@ class LLM:
 
     async def json(self, messages: list[dict], max_tokens: int = 1200) -> dict:
         t0 = time.perf_counter()
-        body = {"model": self.spec["model"], "messages": messages, "max_tokens": max_tokens, **self.spec.get("extra", {})}
+        # OpenAI's own service refuses max_tokens for models that reason.
+        limit = "max_completion_tokens" if self.spec["model"].startswith("gpt-") else "max_tokens"
+        body = {"model": self.spec["model"], "messages": messages, limit: max_tokens, **self.spec.get("extra", {})}
         last_err = ""
         for _ in range(2):  # one retry for an empty or unreadable reply
             r = await self.http.post(self.spec["base_url"].rstrip("/") + "/chat/completions", json=body,
