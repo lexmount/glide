@@ -572,7 +572,7 @@ class RealtimeFront:
                 + (f"\n正在做，这次看完之前就会做完：{json.dumps([places.as_told(x, self.shot, self.precise.spec) for x in coming], ensure_ascii=False)[:600]}\n给出这些做完之后接着的动作。"
                    if coming else "")
                 + (f"\n快手/控制器正在做：{self.hands_free.do}\n它{self.hands_free.report()}\n你看的这会儿它还在继续做。"
-                   + ("若控制器正常运行中（无报错且正在追踪/监听/操作），请直接回复 [{\"type\": \"wait\", \"ms\": 4000}] 让它继续跑（保留追踪状态，切勿在关卡切换或短暂静音时轻易 replace 浪费 20 秒重写！）；只有确认它崩溃、狂按错键或整整一轮 0 动作卡死时，才发 {\"type\": \"controller\", \"replace\": true, \"goal\": \"说明具体问题与修正办法\"} 替换它，或改发其他动作。\n"
+                   + ("若控制器正常运行且在推进（无报错、近期动作合理、日志正常），请直接回复 [{\"type\": \"wait\", \"ms\": 4000}] 让它继续跑（保留追踪状态，切勿在关卡切换或短暂静音时 replace！）；但如果运行超过 18 秒在活跃界面仍持续 0 动作、日志反复显示 target=None/未检测到目标，或明显狂按错键（如 8 秒内 >35 次误触），请立刻发 {\"type\": \"controller\", \"replace\": true, \"goal\": \"明确指出具体 bug 和修复办法\"} 让代码大脑针对性修补！\n"
                       if isinstance(self.hands_free, VisionController) else "\n")
                    if self.hands_free else "")
                 + ("\n你上一次想的时候，画面一直在自己动。\n" if self.stirs and not self.hands_free else "")
@@ -1086,13 +1086,18 @@ class RealtimeFront:
                 try:
                     import cv2
 
-                    f1 = ring.latest()
-                    await asyncio.sleep(0.18)
-                    f2 = ring.latest()
-                    if f1 is not None and f2 is not None:
-                        rgb_frames = [f1.rgb, f2.rgb] if f2.seq != f1.seq else [f1.rgb]
-                    elif f1 is not None:
-                        rgb_frames = [f1.rgb]
+                    f_now = ring.latest()
+                    await asyncio.sleep(0.16)
+                    f_after = ring.latest()
+                    # Pull a buffered frame from ~1.0s earlier if available (zero extra wall time)
+                    f_prev = ring.frame_at(f_now.mono_t - 0.9) if f_now is not None else None
+                    picked = []
+                    seen_seq = set()
+                    for bf in (f_prev, f_now, f_after):
+                        if bf is not None and bf.seq not in seen_seq:
+                            seen_seq.add(bf.seq)
+                            picked.append(bf.rgb)
+                    rgb_frames = picked
                     for rgb in rgb_frames[-1:]:
                         ruled = code_brain.annotate_ruler(rgb)
                         bgr = cv2.cvtColor(ruled, cv2.COLOR_RGB2BGR)

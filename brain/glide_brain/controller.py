@@ -59,6 +59,7 @@ class VisionController:
         self._pump_task: asyncio.Task | None = None
         self.process: asyncio.subprocess.Process | None = None
         self.logs: collections.deque[str] = collections.deque(maxlen=40)
+        self._recent_acts: collections.deque[tuple[float, str]] = collections.deque(maxlen=200)
         self.acts = 0
         self.looks = 0
         self.gone = 0
@@ -218,6 +219,7 @@ class VisionController:
                         # HTTP fallback: click at last cursor if available
                         await self.hands.act({"op": "click", "x": cmd.get("x", 0), "y": cmd.get("y", 0), "quick": True})
                     self.acts += 1
+                    self._recent_acts.append((time.perf_counter(), "click"))
                     self.front.t_last_act = time.perf_counter()
                 elif op == "up":
                     btn = int(cmd.get("button", 1))
@@ -236,6 +238,7 @@ class VisionController:
                         await self.hands.act({"op": "hold", "keys": sorted(self.held_keys)})
                     self.held_keys.add(k)
                     self.acts += 1
+                    self._recent_acts.append((time.perf_counter(), f"key({k})"))
                     self.front.t_last_act = time.perf_counter()
                 elif op == "key_up":
                     k = str(cmd["key"])
@@ -313,10 +316,14 @@ class VisionController:
             pass
 
     def report(self) -> str:
-        dt = max(0.1, time.perf_counter() - self.started_at) if self.started_at else 0.1
+        now = time.perf_counter()
+        dt = max(0.1, now - self.started_at) if self.started_at else 0.1
+        recent = [op for t, op in self._recent_acts if now - t <= 8.0]
+        last_ops = ", ".join(recent[-4:]) if recent else "none"
         tail = " | ".join(list(self.logs)[-5:]) or "(no logs)"
         status = f"exited({self.exit_code})" if self.exit_code is not None else "running"
         return (
-            f"controller [{status}, {dt:.1f}s]: {self.acts} actions, {self.gone} stale dropped. "
+            f"controller [{status}, {dt:.1f}s]: {self.acts} total actions "
+            f"({len(recent)} in last 8s, last: {last_ops}), {self.gone} stale dropped. "
             f"Recent logs: {tail}"
         )

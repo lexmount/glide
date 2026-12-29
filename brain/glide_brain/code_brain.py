@@ -170,6 +170,33 @@ def visual_diagnostics(frames: list[np.ndarray]) -> str:
         lines.append("Top salient foreground objects in playfield (area, center, box, median RGB, HSV):")
         for area, cx, cy, lx, ty, bw, bh, rgb, hsv in objs[:12]:
             lines.append(f"  area={area} center=({cx},{cy}) box=({lx},{ty},{lx+bw},{ty+bh}) rgb={rgb} hsv={hsv}")
+    # Distinct saturated color bands present in playfield (exact OpenCV HSV H:0..179, S, V ranges)
+    hsv_field = cv2.cvtColor(field[::2, ::2], cv2.COLOR_RGB2HSV)
+    sat_mask = (hsv_field[:, :, 1] >= 75) & (hsv_field[:, :, 2] >= 65)
+    if int(sat_mask.sum()) >= 25:
+        hs = hsv_field[:, :, 0][sat_mask]
+        ss = hsv_field[:, :, 1][sat_mask]
+        vs = hsv_field[:, :, 2][sat_mask]
+        bins: dict[int, list[int]] = {}
+        for idx in range(len(hs)):
+            b = int(hs[idx]) // 15  # 12 hue buckets of 15 deg
+            bins.setdefault(b, []).append(idx)
+        top_bins = sorted(bins.items(), key=lambda kv: -len(kv[1]))[:6]
+        pal = []
+        for b, idxs in top_bins:
+            if len(idxs) < 20:
+                continue
+            arr_i = np.array(idxs)
+            bh = hs[arr_i]
+            bs = ss[arr_i]
+            bv = vs[arr_i]
+            pal.append(
+                f"H={int(np.percentile(bh,10))}..{int(np.percentile(bh,90))} "
+                f"S={int(np.percentile(bs,10))}..{int(np.percentile(bs,90))} "
+                f"V={int(np.percentile(bv,10))}..{int(np.percentile(bv,90))} (px~{len(idxs)*4})"
+            )
+        if pal:
+            lines.append("Playfield saturated HSV color clusters: " + "; ".join(pal))
     return "\n".join(lines)
 
 
