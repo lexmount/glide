@@ -487,6 +487,14 @@ class Voice(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((len(ops), len(more)), (typed, 1), text)
 
 
+class English(unittest.TestCase):
+    def test_the_home_page_is_in_english(self):
+        root = Path(__file__).resolve().parent.parent
+        for f in ("README.md", "glide.conf.example"):
+            for n, text in enumerate((root / f).read_text().splitlines(), 1):
+                self.assertNotRegex(text, "[\u3000-\u30ff\u4e00-\u9fff\uff00-\uffef]", f"{f}:{n}")
+
+
 class Aloud(unittest.TestCase):
     def test_answers_are_read_not_only_announced(self):
         two = "机器学习就是让计算机通过数据自己“学规律”的方法，而不是把所有规则都手写出来。\n\n简单说，就是给它很多例子，它会找出模式。"
