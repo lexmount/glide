@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import re
 import struct
 import uuid
 from collections.abc import Callable
@@ -20,6 +21,13 @@ from collections.abc import Callable
 import websockets
 
 from . import config
+
+REFUSED = "语音识别服务拒绝了请求：额度用完了，或同时用的人太多，或 key 无效。可以照常打字"
+
+
+def refused(error: str | None) -> bool:
+    """The service was reached and will not serve us, unlike a network that is down."""
+    return bool(re.search(r"HTTP 4\d\d|quota", error or "", re.I))
 
 _FULL_REQUEST, _AUDIO, _RESPONSE, _ERROR = 0b0001, 0b0010, 0b1001, 0b1111
 _LAST = 0b0010
@@ -190,12 +198,14 @@ class Listener:
     MAX_SESSION_S = 600
     BYTES_PER_MS = 32  # 16 kHz, 16 bit
     KEPT = 20_000 * BYTES_PER_MS  # sound kept for the next session
+    TRIES = 3  # refusals in a row before giving up
 
-    def __init__(self, cfg: dict, corpus: Callable[[], dict], on_speech, on_partial, on_final, log=print):
+    def __init__(self, cfg: dict, corpus: Callable[[], dict], on_speech, on_partial, on_final, log=print, on_refused=lambda: None):
         self.cfg = cfg
         self.corpus = corpus
         self.on_speech, self.on_partial, self.on_final = on_speech, on_partial, on_final
-        self.log = log
+        self.log, self.on_refused = log, on_refused
+        self.refusals = 0
         self.stream: Stream | None = None
         self.started = 0.0
         self.talking = False
@@ -224,12 +234,19 @@ class Listener:
     async def _watch_stream(self, s: Stream) -> None:
         await s.wait(timeout=10 ** 6)
         if not self.closed and s is self.stream:  # died on its own: reconnect
+            self.refusals = self.refusals + 1 if refused(s.error) else 0
+            if self.refusals >= self.TRIES:
+                self.log(f"listener: session ended ({s.error}), giving up")
+                self.closed = True
+                self.on_refused()
+                return
             self.log(f"listener: session ended ({s.error or 'closed'}), reconnecting")
             await asyncio.sleep(1)
             if not self.closed and s is self.stream:
                 self._new()
 
     def _partial(self, text: str) -> None:
+        self.refusals = 0
         if not self.talking:
             self.talking = True
             self.on_speech()
