@@ -297,7 +297,7 @@ class IO:
         blobs: list[dict],
         *,
         max_dist: float = 160.0,
-        max_missed: int = 6,
+        max_missed: int = 14,
     ) -> list[dict]:
         """Constant-velocity multi-object tracker with optimal minimum-cost assignment across swaps/crossings."""
         if not tracks:
@@ -385,12 +385,12 @@ class IO:
                     "missed": 0, "blob": b,
                 })
             elif tr.get("missed", 0) + 1 <= max_missed:
-                nx = max(0.0, min(float(self.W - 1), tr["x"] + tr.get("vx", 0.0) * 0.90))
-                ny = max(0.0, min(float(self.H - 1), tr["y"] + tr.get("vy", 0.0) * 0.90))
+                nx = max(0.0, min(float(self.W - 1), tr["x"] + tr.get("vx", 0.0) * 0.92))
+                ny = max(0.0, min(float(self.H - 1), tr["y"] + tr.get("vy", 0.0) * 0.92))
                 next_tracks.append({
                     **tr, "x": nx, "y": ny,
-                    "vx": tr.get("vx", 0.0) * 0.90, "vy": tr.get("vy", 0.0) * 0.90,
-                    "speed": math.hypot(tr.get("vx", 0.0), tr.get("vy", 0.0)) * 0.90,
+                    "vx": tr.get("vx", 0.0) * 0.92, "vy": tr.get("vy", 0.0) * 0.92,
+                    "speed": math.hypot(tr.get("vx", 0.0), tr.get("vy", 0.0)) * 0.92,
                     "missed": tr.get("missed", 0) + 1,
                 })
 

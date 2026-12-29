@@ -34,7 +34,7 @@ _REPORTED_SPEECH = re.compile(
 )
 _NOUN_STOP = re.compile(
     r"\b(?:next|last|bus|train|metro|subway|pit|first|final|one\s+more|the\s+words?[,\s]+)\s*stop\b|"
-    r"\bstop\s+(?:sign|light|watch|gap|button)\b",
+    r"\bstop\s+(?:sign|light|watch|gap|button|central|park|station|street|avenue|square|plaza|mall)\b",
     re.I,
 )
 _OTHER_ADDRESSEE = re.compile(

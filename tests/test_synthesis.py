@@ -529,6 +529,7 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(interruption.classify_utterance("Please stop now.", agent_names=names), "stop")
         self.assertEqual(interruption.classify_utterance("He said, the words stop.", agent_names=names), "ignore")
         self.assertEqual(interruption.classify_utterance("Next stop, Central Park.", agent_names=names), "ignore")
+        self.assertEqual(interruption.classify_utterance("Stop Central.", agent_names=names), "ignore")
 
     def test_v14_occlusion_coasting_actuator_check_and_decay_note_filter(self):
         # 1) Passive stub rejected by has_actuator_calls; real controller accepted

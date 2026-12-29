@@ -1150,9 +1150,16 @@ class RealtimeFront:
                 await self.hands.status("thinking", "编写实时视觉控制程序…", self.steps)
                 effort = (self.system2_cfg.get("extra") or {}).get("reasoning_effort", "low")
                 use_prior = bool(repair_try > 0 or act.get("replace"))
+                gen_goal = ctrl_goal
+                if repair_try == 0 and isinstance(act.get("start_click"), (list, tuple)) and len(act["start_click"]) == 2:
+                    gen_goal = (
+                        ctrl_goal
+                        + "\nNOTE: The system will automatically click Start right after your controller launches. "
+                        "Do NOT click Start inside control(io), and begin monitoring immediately from t=0!"
+                    )
                 code, status = await code_brain.generate_controller(
                     self.code_brain,
-                    ctrl_goal,
+                    gen_goal,
                     b64_frames,
                     diagnostics=diag,
                     audio_summary=aud_sum,
