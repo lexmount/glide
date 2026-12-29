@@ -185,14 +185,14 @@ async def generate_controller(
 
     if use_chat:
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-        for img in images_b64[-2:]:
+        for img in images_b64[-1:]:
             content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + img}})
         url = llm.spec["base_url"].rstrip("/") + "/chat/completions"
         extra = {k: v for k, v in (llm.spec.get("extra") or {}).items() if k != "reasoning_effort"}
         body = {
             "model": model_name,
             "stream": True,
-            "max_tokens": 2400,
+            "max_tokens": 2200,
             "messages": [
                 {"role": "system", "content": CONTROLLER_SYSTEM},
                 {"role": "user", "content": content},
@@ -201,13 +201,13 @@ async def generate_controller(
         }
     else:
         content = [{"type": "input_text", "text": prompt}]
-        for img in images_b64[-2:]:
+        for img in images_b64[-1:]:
             content.append({"type": "input_image", "image_url": "data:image/jpeg;base64," + img})
         url = llm.spec["base_url"].rstrip("/") + "/responses"
         body = {
             "model": model_name,
             "stream": True,
-            "max_output_tokens": 2400,
+            "max_output_tokens": 2200,
             "reasoning": {"effort": effort},
             "instructions": CONTROLLER_SYSTEM,
             "input": [{"role": "user", "content": content}],

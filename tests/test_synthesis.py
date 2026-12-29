@@ -122,6 +122,19 @@ class TestAudioDSP(unittest.TestCase):
         self.assertEqual(nd.intervals(), [3, 4, 5])
         self.assertAlmostEqual(nd.bpm(), 120.0, delta=2.0)
 
+        # Legato melody (constant RMS, 35 ms hop, pitch jumps without silent gap)
+        nd2 = audio_dsp.NoteDetector()
+        legato = [
+            {"kind": "sound", "t": 1.00, "hz": 659.25, "rms": 0.12},
+            {"kind": "sound", "t": 1.035, "hz": 659.25, "rms": 0.12},
+            {"kind": "sound", "t": 1.14, "hz": 493.88, "rms": 0.12},
+            {"kind": "sound", "t": 1.175, "hz": 493.88, "rms": 0.12},
+            {"kind": "sound", "t": 1.28, "hz": 415.30, "rms": 0.12},
+            {"kind": "sound", "t": 1.315, "hz": 415.30, "rms": 0.12},
+        ]
+        got = nd2.read(legato)
+        self.assertEqual([n["note"] for n in got], ["E5", "B4", "G#4"])
+
     def test_audio_feed_reader_live_jsonl(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "events.jsonl"
@@ -292,9 +305,12 @@ class TestVisionAndControllerSubprocess(unittest.IsolatedAsyncioTestCase):
             front = FakeFront()
             code = (
                 "def control(io):\n"
+                "    import math\n"
+                "    from collections import deque\n"
+                "    q = deque([math.hypot(3, 4)])\n"
                 "    rgb = io.frame(timeout=1.0)\n"
                 "    reds = io.color_blobs(rgb, (255, 20, 20), tolerance=30, min_area=50)\n"
-                "    if reds:\n"
+                "    if reds and q[0] == 5.0:\n"
                 "        io.click(reds[0]['x'], reds[0]['y'])\n"
                 "    # Also attempt clicking the off-limits green box:\n"
                 "    io.click(285, 20)\n"

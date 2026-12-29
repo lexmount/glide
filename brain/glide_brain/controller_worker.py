@@ -373,17 +373,43 @@ def main() -> int:
     if restrict:
         _apply_seccomp()
 
+    import functools
+    import itertools
+    import re
+    import statistics
+
+    allowed_mods = {
+        "math": math,
+        "time": time,
+        "collections": collections,
+        "heapq": heapq,
+        "itertools": itertools,
+        "functools": functools,
+        "re": re,
+        "json": json,
+        "statistics": statistics,
+        **({"numpy": np, "np": np} if np is not None else {}),
+        **({"cv2": cv2} if cv2 is not None else {}),
+    }
+
+    def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+        root = str(name).split(".")[0]
+        if root not in allowed_mods:
+            raise ImportError(f"controller forbids import {name!r}")
+        return allowed_mods[root]
+
     safe_builtins = {
         k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k)
         for k in (
-            "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
+            "abs", "all", "any", "bool", "dict", "divmod", "enumerate", "filter", "float",
             "frozenset", "int", "isinstance", "len", "list", "map", "max", "min",
             "pow", "range", "reversed", "round", "set", "slice", "sorted", "str",
             "sum", "tuple", "zip", "Exception", "ValueError", "KeyError", "IndexError",
-            "RuntimeError", "StopIteration", "SystemExit", "print",
+            "RuntimeError", "StopIteration", "SystemExit", "TypeError", "ZeroDivisionError", "print",
         )
     }
     safe_builtins["print"] = io.log
+    safe_builtins["__import__"] = _safe_import
     space = {
         "__builtins__": safe_builtins,
         "__name__": "controller",
@@ -393,6 +419,9 @@ def main() -> int:
         "time": time,
         "collections": collections,
         "heapq": heapq,
+        "itertools": itertools,
+        "re": re,
+        "json": json,
     }
     try:
         exec(compile(source, "<controller>", "exec"), space, space)

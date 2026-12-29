@@ -61,10 +61,10 @@ def pcm16_spectrum(pcm: bytes, rate: int = 16_000) -> dict[str, Any] | None:
 
 
 class NoteDetector:
-    """Causal note onset + MIDI pitch + interval + BPM estimator."""
+    """Causal note onset + MIDI pitch + interval + BPM estimator (staccato & legato)."""
 
     def __init__(self) -> None:
-        self.last: tuple[float, float] | None = None
+        self.last: tuple[float, float, float] | None = None  # (t, rms, pitch)
         self.candidate: tuple[float, float, float] | None = None
         self.onset = -math.inf
         self.peak = 0.0
@@ -91,7 +91,7 @@ class NoteDetector:
             self.peak = max(rms, self.peak * 0.91)
             if self.candidate and not gap:
                 start, p, level = self.candidate
-                if abs(pitch - p) < 0.65 and max(level, rms) >= self.peak * 0.35:
+                if abs(pitch - p) < 0.65 and max(level, rms) >= max(0.008, self.peak * 0.25):
                     self.onset = start
                     midi = round((pitch * rms + p * level) / (rms + level))
                     prev_midi = self.recent_notes[-1]["midi"] if self.recent_notes else None
@@ -106,10 +106,15 @@ class NoteDetector:
                     }
                     notes.append(note)
                     self.recent_notes.append(note)
+                    self.candidate = None
+                    self.last = (t, rms, pitch)
+                    continue
             self.candidate = None
-            if t - self.onset >= 0.095 and (gap or rms >= self.last[1] * 1.65):
+            pitch_jump = self.last is not None and abs(pitch - self.last[2]) >= 0.75 and rms >= max(0.012, self.peak * 0.20)
+            amp_attack = self.last is not None and rms >= self.last[1] * 1.45 and rms >= 0.012
+            if t - self.onset >= 0.09 and (gap or amp_attack or pitch_jump):
                 self.candidate = (t, pitch, rms)
-            self.last = (t, rms)
+            self.last = (t, rms, pitch)
         return notes
 
     def bpm(self, window: int = 8) -> float | None:

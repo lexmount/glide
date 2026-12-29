@@ -192,6 +192,9 @@ class RealtimeFront:
         self.audio_feed = AudioFeedReader(feed_p, live=True) if feed_p else None
         self.zoom_region: ZoomRegion | None = None
         self.recall_context: tuple[str, list[tuple[str, str]]] | None = None
+        self.out_dir = Path(out_dir) if out_dir else None
+        self._ctrl_seq = 0
+        self.continuous = bool(cfg.get("continuous", False))
         self.last_ctrl_feedback = ""
         self._last_hist_sig: tuple = ()
         self._last_hist_t = 0.0
@@ -411,7 +414,7 @@ class RealtimeFront:
 {"type": "repeat", "do": {"type": "click", "id": 3}, "every_ms": 800, "times": 20}（匀速重复同一个点击或按键，由本机连着做，中间不用你看。times 是总次数；要一直做到用户另有吩咐或画面变了，就不给 times。它做的同时你会隔几秒看一次：还要继续就原样再给一个 repeat，该停或该换就给别的动作。放在 actions 最后。会发送、删除、付款的不能用。）
 {"type": "reflex", "do": "…", "moving": false, "use": ["click"], "press": []}（交给快手。画面自己一直在动、慢半拍就错过的事，你每看一次要好几秒，来不及；快手每秒看几次、看到就动手，但不会推理，也记不住前一刻看到的，只看得到 do 和画面。do 用英文写一两句：看到什么样的东西就做什么（点哪里、按哪个键、按住哪个键、鼠标移到哪），什么绝不能碰，样子和按键写具体；不要写坐标，它自己会看，坐标系也和你的不同。目标会在屏幕上飞、滑、落，点的时候已经不在原处的，才写 "moving": true；原地出现又消失的不算。use 是它可以用的动作，只列用得到的：click、drag、move、key、hold，没列的它做不了；press 是允许它点的按钮、链接的编号，没列的它点不了，画面里画出来的东西不用列。它做的同时你会隔几秒看一次：还要它做就再给一个 reflex，规则可以照旧也可以改得更准；要换做法或已经做完就给别的动作，它会立刻停手。放在 actions 最后。会发送、删除、付款的界面不要用。）
 {"type": "zoom", "rect": [left, top, width, height]}（放大查看截图中这一块的原图细节并附带全屏坐标刻度，适合读小字、数网格或精确定位；执行后会立刻把放大图带给你再动手）
-{"type": "controller", "goal": "…"}（交给本地 30-60 Hz 视觉/音频实时控制器：适合画面高速移动、需要毫秒级反应、连续追踪、挥砍、转向、节拍/音高同步或持续精细操控的任务（如乒乓球、切水果、赛车、接落物、堆叠时机、打地鼠、道岔切换、追踪杯子等）。由代码大脑根据实时双帧画面、精确 RGB/HSV 与声音特征自动编写沙盒控制程序并在本机 60Hz 运行，你每几秒巡检一次；还要继续就再给 controller 或 wait，要修正策略就在 goal 里写清问题，要换回自己操作就给别的动作。切记：先点完 Start/进入具体界面并看清规则后再发 controller，不要在还没看到实际画面时和点击 Start 混在同一次回复里。放在 actions 最后）
+{"type": "controller", "goal": "…"}（交给本地 30-60 Hz 视觉/音频实时控制器：适合画面高速移动、需要毫秒级反应、连续追踪、挥砍、转向、节拍/音高同步或持续精细操控的任务（如乒乓球、切水果、赛车、接落物、堆叠时机、打地鼠、道岔切换、追踪杯子等）。由代码大脑根据实时双帧画面、精确 RGB/HSV 与声音特征自动编写沙盒控制程序并在本机 60Hz 运行（你也可直接附带 "code": "def control(io): ..." 省去一次调用），你每几秒巡检一次；控制器正常运行中回复 [{"type": "wait", "ms": 4000}] 让它继续跑（保留状态），只有发现它确实出错/卡住才加 "replace": true 写新 goal 替换它；要换回自己操作就给别的动作。切记：先点完 Start/进入具体界面并看清规则后再发 controller，不要在还没看到实际画面时和点击 Start 混在同一次回复里。放在 actions 最后）
 {"type": "recall", "query": "…"}（回看本任务更早记录过的画面和语音历史：query 可写 "all_speech"、"last 2m"、"start" 或关键词，用于回忆刚才消失的提示、规则、口头更改或更早的画面）
 {"type": "solve", "code": "…"}（在无网络无文件的纯计算沙盒中运行一小段 Python 并把 print 输出带给你：适合精确算术、路径搜索、解谜推演、排布规划或几何弹道计算）
 {"type": "done", "say": "告诉用户的话"}
@@ -464,6 +467,7 @@ class RealtimeFront:
             if cls == "stop":
                 self.log(f"realtime: audio_feed direct STOP: {txt!r}")
                 self._audio_stopped = True
+                self.notes.append(f"（实时语音直接喊停：「{txt}」，已立刻停手等待下一指示或下一轮）")
                 return "stop"
             if cls in ("redirect", "command") and is_final:
                 self.said = txt
@@ -474,19 +478,20 @@ class RealtimeFront:
                     try:
                         import cv2
 
-                        near = ring.frames_around(float(onset_t), offsets=(-0.25, 0.0))
-                        if near:
-                            _, bf = near[-1]
+                        near = ring.frames_around(float(onset_t), offsets=(-1.5, 0.0))
+                        for dt, bf in near:
                             bgr = cv2.cvtColor(bf.rgb, cv2.COLOR_RGB2BGR)
                             h, w = bgr.shape[:2]
                             if w > 960:
                                 bgr = cv2.resize(bgr, (960, max(1, round(h * 960 / w))), interpolation=cv2.INTER_AREA)
                             ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
                             if ok:
-                                self._pending_onset_images.append(
-                                    (f"说话「{txt[:36]}」发生时刻（t={onset_t:.2f}s）的画面", base64.b64encode(buf.tobytes()).decode("ascii"))
-                                )
-                                self._pending_onset_images = self._pending_onset_images[-2:]
+                                b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+                                tag = "说话前一张" if dt < -0.5 else "说话开始时刻"
+                                lbl = f"「{txt[:32]}」{tag}（{dt:+.1f}s）的画面"
+                                self._pending_onset_images.append((lbl, b64))
+                                self.history_store.add("obs", lbl, image_b64=b64, mono_t=bf.mono_t)
+                        self._pending_onset_images = self._pending_onset_images[-3:]
                     except Exception:
                         pass
                 verdict = "redirect"
@@ -558,7 +563,10 @@ class RealtimeFront:
                 + (f"\n（最后这个动作连着做了 {again} 次，每次都是这个结果：要是没有离目标更近，就说明它不对，换一种做法）" if again else "")
                 + (f"\n正在做，这次看完之前就会做完：{json.dumps([places.as_told(x, self.shot, self.precise.spec) for x in coming], ensure_ascii=False)[:600]}\n给出这些做完之后接着的动作。"
                    if coming else "")
-                + (f"\n快手/控制器正在做：{self.hands_free.do}\n它{self.hands_free.report()}\n你看的这会儿它还在继续做。\n" if self.hands_free else "")
+                + (f"\n快手/控制器正在做：{self.hands_free.do}\n它{self.hands_free.report()}\n你看的这会儿它还在继续做。"
+                   + ("若控制器正常运行中，请直接回复 [{\"type\": \"wait\", \"ms\": 4000}] 让它继续跑（保留追踪状态）；只有发现它卡死、0动作或策略明显错误时，才发 {\"type\": \"controller\", \"replace\": true, \"goal\": \"说明问题与修正办法\"} 替换它，或改发其他动作。\n"
+                      if isinstance(self.hands_free, VisionController) else "\n")
+                   if self.hands_free else "")
                 + ("\n你上一次想的时候，画面一直在自己动。\n" if self.stirs and not self.hands_free else "")
                 + (f"\n有两张图：第一张是快手停手前最后看到的画面（{time.perf_counter() - self.parting[0]:.0f} 秒前，之后画面换了；结果可能只在那一刻显示过），"
                    "第二张是当前屏幕，动作只按第二张给。\n" if self.parting and shot else "")
@@ -796,8 +804,14 @@ class RealtimeFront:
                 if self.held:
                     await self.hands.act({"op": "release"})
                     self.held = None
-                return "已停止", False
-            if idle >= 8:
+                if not self.continuous:
+                    return "已停止", False
+                self._audio_stopped = False
+                idle = 0
+                await asyncio.sleep(0.4)
+            if idle >= 8 and not self.continuous:
+                return "试了很多次都没有进展，先停下", False
+            if idle >= 24:
                 return "试了很多次都没有进展，先停下", False
             if time.perf_counter() - t0 > 60 * float(self.rt.get("max_task_min", 180)):
                 break
@@ -853,7 +867,11 @@ class RealtimeFront:
                     if self.held:
                         await self.hands.act({"op": "release"})
                         self.held = None
-                    return "已停止", False
+                    if not self.continuous:
+                        return "已停止", False
+                    self._audio_stopped = False
+                    idle = 0
+                    break
                 if aud == "redirect":
                     break
                 kind = act.get("type")
@@ -871,10 +889,15 @@ class RealtimeFront:
                         idle = 0
                     break
                 if kind == "done" and not self.steps and look < 3 and CLAIM.search(str(act.get("say") or "")) \
-                        and not ENOUGH.search(self.said) and not re.search(r"停|取消|stopped|cancell?ed", str(act.get("say")), re.I):
+                        and not ENOUGH.search(self.said) and not re.search(r"^(?:已停止|停止了|已取消|stopped|cancell?ed)", str(act.get("say") or "").strip(), re.I):
                     # It planned the work so well that it takes it for done.
                     self.log(f"realtime: {str(act.get('say'))[:60]!r} without a single action, looking again")
                     self.notes.append("（你说做完了，但为这个要求还一个动作都没执行过。看当前屏幕：没做就现在做；原本就已经是这样，就在 done 里说明原本如此）")
+                    break
+                if kind == "fail" and self.continuous and look < 4:
+                    self.log(f"realtime: continuous mode ignored early fail: {str(act.get('say'))[:60]!r}")
+                    self.notes.append("（这是连续多轮实时任务：若当前只是等待下一轮/倒计时/听声音阶段，请 wait 等待并观察，不要轻易 fail 退出）")
+                    await asyncio.sleep(0.8)
                     break
                 if kind == "done" and self.unmet and not self.doubted and not ENOUGH.search(self.said):
                     # It takes what it tried for what it got: a drawing that left no
@@ -1057,9 +1080,12 @@ class RealtimeFront:
                         rgb_frames = [f1.rgb, f2.rgb] if f2.seq != f1.seq else [f1.rgb]
                     elif f1 is not None:
                         rgb_frames = [f1.rgb]
-                    for rgb in rgb_frames:
+                    for rgb in rgb_frames[-1:]:
                         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                        h, w = bgr.shape[:2]
+                        if w > 960:
+                            bgr = cv2.resize(bgr, (960, max(1, round(h * 960 / w))), interpolation=cv2.INTER_AREA)
+                        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
                         if ok:
                             b64_frames.append(base64.b64encode(buf.tobytes()).decode("ascii"))
                 except Exception:
@@ -1111,6 +1137,14 @@ class RealtimeFront:
                 if not code:
                     self.notes.append(f"controller 生成失败（{status}），请改用 reflex 或直接操作")
                     return total_acts > 0, None
+                if self.out_dir:
+                    try:
+                        cdir = self.out_dir / "controllers"
+                        cdir.mkdir(parents=True, exist_ok=True)
+                        self._ctrl_seq += 1
+                        (cdir / f"ctrl_{self._ctrl_seq:03d}.py").write_text(f"# goal: {ctrl_goal}\n\n{code}\n", encoding="utf-8")
+                    except Exception:
+                        pass
             try:
                 ctrl = VisionController(
                     self,
@@ -1161,7 +1195,8 @@ class RealtimeFront:
                     if self.news != self.seen_news:
                         continue
                     nxt = acts[0] if acts else {}
-                    if nxt.get("type") == "controller" and not nxt.get("code") and (not nxt.get("goal") or nxt.get("goal") == ctrl_goal):
+                    wants_replace = bool(nxt.get("replace")) or bool(nxt.get("code")) or str(nxt.get("goal") or "").lstrip().upper().startswith("REPLACE")
+                    if nxt.get("type") == "controller" and not wants_replace:
                         continue
                     if acts and all(x.get("type") == "wait" for x in acts):
                         continue

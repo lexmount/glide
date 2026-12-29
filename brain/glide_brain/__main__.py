@@ -353,9 +353,11 @@ async def run_headless(argv: list[str]) -> None:
     p.add_argument("--no-reflex", action="store_true", help="Disable fast reflex vision model")
     p.add_argument("--no-controller", action="store_true", help="Disable 60Hz sandboxed VisionController")
     p.add_argument("--no-verify", action="store_true", help="Skip post-done visual verification")
+    p.add_argument("--continuous", action="store_true", help="Multi-round continuous session (spoken stop halts current action without exiting)")
     args = p.parse_args(argv)
 
     cfg = config.load_file(args.config, args.models or None) if args.config else config.load(args.models or None)
+    cfg["continuous"] = bool(args.continuous)
     cfg["realtime"]["model"] = ""  # Headless text-driven mode uses CaptionFront + Precise/Reflex/Controller directly
     cfg["realtime"]["speak"] = False
     cfg["realtime"]["stream"] = False

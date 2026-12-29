@@ -155,6 +155,8 @@ class HistoryStore:
             secs = val * 60.0 if m.group(2).lower().startswith("m") else val
             cutoff = time.monotonic() - secs
             matched = [e for e in all_entries if e.mono_t >= cutoff]
+            if not matched:
+                matched = all_entries[-8:]
         elif m := re.match(r"^(?:seq|turns?)\s*(\d+)\s*[-–:]\s*(\d+)$", q, re.I):
             lo, hi = int(m.group(1)), int(m.group(2))
             matched = [e for e in all_entries if lo <= e.seq <= hi]
