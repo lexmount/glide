@@ -75,6 +75,54 @@ class LLM:
         raise RuntimeError(f"{self.spec['model']}: {last_err}")
 
 
+    async def quick_vision(self, prompt: str, image_b64: str, *, max_tokens: int = 80, timeout: float = 4.5) -> str:
+        """Sub-second single-turn multimodal query returning plain text (used by 60Hz controller semantic eye)."""
+        model = self.spec["model"]
+        use_resp = model.startswith("gpt-") and self.spec.get("api") != "chat"
+        base = self.spec["base_url"].rstrip("/")
+        if use_resp:
+            url = base + "/responses"
+            body = {
+                "model": model,
+                "max_output_tokens": max(128, max_tokens + 64),
+                "reasoning": {"effort": (self.spec.get("extra") or {}).get("reasoning_effort", "low")},
+                "input": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": prompt},
+                        {"type": "input_image", "image_url": "data:image/jpeg;base64," + image_b64},
+                    ],
+                }],
+            }
+        else:
+            url = base + "/chat/completions"
+            extra = {k: v for k, v in (self.spec.get("extra") or {}).items()}
+            body = {
+                "model": model,
+                "max_tokens": max_tokens,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image_b64}},
+                    ],
+                }],
+                **extra,
+            }
+        r = await self.http.post(url, json=body, headers={"Authorization": f"Bearer {self.key}"}, timeout=timeout)
+        if r.status_code != 200:
+            raise RuntimeError(f"{model}: HTTP {r.status_code}: {r.text[:140]}")
+        data = r.json()
+        if use_resp:
+            parts = []
+            for o in data.get("output") or []:
+                for c in o.get("content") or []:
+                    if c.get("text"):
+                        parts.append(str(c["text"]))
+            return "".join(parts).strip()
+        choices = data.get("choices") or []
+        return ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+
     async def act(self, system: str, text: str, image: str | None, max_tokens: int = 1500,
                   effort: str | None = None, late_s: float = 7, before: str | None = None,
                   extra_images: list[str] | None = None) -> dict:

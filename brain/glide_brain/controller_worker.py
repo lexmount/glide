@@ -19,6 +19,7 @@ Includes general, zero-task-specific vision/audio primitives on `io`:
 from __future__ import annotations
 
 import ast
+import base64
 import collections
 import heapq
 import itertools
@@ -27,6 +28,7 @@ import math
 import operator
 import os
 import sys
+import threading
 import time
 import traceback
 
@@ -141,7 +143,12 @@ class IO:
         self._melody_last_midi = -1
         self._melody_last_rms = 0.0
         self._track_next_id = 1
-        self._text_tmpl_cache: dict[str, list[tuple[np.ndarray, np.ndarray, float]]] = {}
+        self._text_tmpl_cache: dict[str, list[tuple[np.ndarray, float]]] = {}
+        self._vlm_lock = threading.Lock()
+        self._vlm_results: dict[str, dict] = {}
+        self._vlm_last_ask: dict[str, float] = {}
+        self._vlm_seq = 0
+        self._vlm_reader_started = False
 
     # -- Sensors -----------------------------------------------------------
 
@@ -547,6 +554,77 @@ class IO:
                     })
         hits.sort(key=lambda d: -d["score"])
         return hits
+
+    def _ensure_vlm_reader(self) -> None:
+        if self._vlm_reader_started:
+            return
+        self._vlm_reader_started = True
+
+        def _loop() -> None:
+            try:
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(msg, dict) and "tag" in msg:
+                        with self._vlm_lock:
+                            self._vlm_results[str(msg["tag"])] = {
+                                "id": msg.get("id", 0),
+                                "tag": str(msg["tag"]),
+                                "text": str(msg.get("text") or "").strip(),
+                                "t": time.monotonic(),
+                            }
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_loop, daemon=True)
+        t.start()
+
+    def ask_vlm(self, rgb: np.ndarray, prompt: str, *, box=None, tag: str = "default", min_interval_s: float = 0.30) -> int:
+        """Non-blocking (~1ms) async fast-VLM visual query! Poll result via `io.vlm_result(tag)`."""
+        if cv2 is None or np is None:
+            return 0
+        self._ensure_vlm_reader()
+        tag_s = str(tag or "default")
+        now = time.monotonic()
+        if now - self._vlm_last_ask.get(tag_s, -1e9) < float(min_interval_s):
+            return 0
+        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        crop = rgb[top:bottom, left:right]
+        if crop.size == 0:
+            return 0
+        h, w = crop.shape[:2]
+        if w > 640:
+            scale = 640.0 / float(w)
+            crop = cv2.resize(crop, (640, max(16, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", cv2.cvtColor(crop, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 75])
+        if not ok:
+            return 0
+        self._vlm_seq += 1
+        self._vlm_last_ask[tag_s] = now
+        self._send(
+            "vlm_ask",
+            id=self._vlm_seq,
+            tag=tag_s,
+            prompt=str(prompt)[:600],
+            image=base64.b64encode(buf.tobytes()).decode("ascii"),
+        )
+        return self._vlm_seq
+
+    def vlm_result(self, tag: str = "default", *, max_age_s: float = 12.0) -> dict | None:
+        """Return latest async fast-VLM reply `{id, tag, text, t, age}` for `tag`, or None."""
+        with self._vlm_lock:
+            res = self._vlm_results.get(str(tag or "default"))
+        if not res:
+            return None
+        age = time.monotonic() - res["t"]
+        if age > float(max_age_s):
+            return None
+        return {**res, "age": round(age, 3)}
 
     def sample_rgb(self, rgb: np.ndarray, x: float, y: float) -> tuple[int, int, int]:
         h, w = rgb.shape[:2]

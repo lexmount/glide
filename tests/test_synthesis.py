@@ -618,6 +618,54 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             rd.close()
             w.close()
 
+    async def test_v18_controller_nonblocking_ask_vlm_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            fpath = str(Path(d) / "frames.bin")
+            writer = ring.SharedFrameWriter(fpath, 320, 200)
+            rgb = np.full((200, 320, 3), 40, dtype=np.uint8)
+            rgb[50:120, 100:220] = (230, 80, 30)
+            writer.write(rgb, 1.0)
+
+            class FakeInput:
+                def __init__(self):
+                    self.keys = []
+                    self.cursor = (0.0, 0.0)
+                def move(self, x, y): self.cursor = (x, y)
+                def button(self, down, b): pass
+                def key_down(self, k): self.keys.append(k)
+                def key_up(self, k): pass
+                def release_all(self): pass
+
+            class FakeChecker:
+                async def quick_vision(self, prompt, image_b64, **kwargs):
+                    return "3"
+
+            class FakeFront:
+                def __init__(self):
+                    self.hands = type("H", (), {"input": FakeInput()})()
+                    self.checker = FakeChecker()
+                    self.vision = None
+                    self.t_last_act = 0.0
+
+            front = FakeFront()
+            code = (
+                "def control(io):\n"
+                "    rgb = io.frame(timeout=1.0)\n"
+                "    io.ask_vlm(rgb, 'which action?', box=(80, 40, 240, 140), tag='cue1')\n"
+                "    deadline = time.monotonic() + 3.0\n"
+                "    while time.monotonic() < deadline:\n"
+                "        res = io.vlm_result('cue1')\n"
+                "        if res and '3' in res['text']:\n"
+                "            io.key_tap('3')\n"
+                "            io.done('vlm ok')\n"
+                "            return\n"
+                "        io.sleep(0.02)\n"
+            )
+            ctrl = controller.VisionController(front, code, "vlm semantic eye test", shared_frames_path=fpath, log=lambda m: None)
+            await asyncio.wait_for(ctrl.run(), timeout=6.0)
+            writer.close()
+            self.assertIn("3", front.hands.input.keys)
+
     async def test_focused_cell_click_no_change_proceeds_to_type(self):
         f = self._make_front()
         typed = []

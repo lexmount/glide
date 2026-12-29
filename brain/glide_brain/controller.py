@@ -73,6 +73,9 @@ class VisionController:
         self.kept_off: collections.Counter = collections.Counter()
         self.act: dict[str, Any] = {"type": "controller", "do": self.do}
         self._stop = asyncio.Event()
+        self._vlm_sem = asyncio.Semaphore(4)
+        self._vlm_tasks: set[asyncio.Task] = set()
+        self._stdin_lock = asyncio.Lock()
 
     def set_off_limits(self, off_limits: dict[tuple, list[float]]) -> None:
         self.off_limits = dict(off_limits)
@@ -143,7 +146,7 @@ class VisionController:
 
         self.process = await asyncio.create_subprocess_exec(
             *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env={"PATH": "/usr/bin:/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
@@ -258,6 +261,10 @@ class VisionController:
                             await self.hands.act({"op": "type", "text": text, "keys": True})
                         self.acts += 1
                         self.front.t_last_act = time.perf_counter()
+                elif op == "vlm_ask":
+                    t = asyncio.create_task(self._handle_vlm_ask(cmd))
+                    self._vlm_tasks.add(t)
+                    t.add_done_callback(self._vlm_tasks.discard)
                 elif op == "scroll":
                     dy = int(cmd.get("dy") or -3)
                     if x11_in is not None:
@@ -268,7 +275,39 @@ class VisionController:
             except Exception as exc:
                 self.logs.append(f"dispatch err: {exc}"[:120])
 
+    async def _handle_vlm_ask(self, cmd: dict) -> None:
+        req_id = int(cmd.get("id") or 0)
+        tag = str(cmd.get("tag") or "default")
+        prompt = str(cmd.get("prompt") or "")
+        image = str(cmd.get("image") or "")
+        if not prompt or not image:
+            return
+        async with self._vlm_sem:
+            if self._stop.is_set():
+                return
+            text = ""
+            # Prefer ultra-fast non-reasoning VLM (checker/reflex ~350-500ms), falling back to vision LLM.
+            models = [m for m in (getattr(self.front, "checker", None), getattr(self.front, "vision", None)) if m is not None]
+            for llm in models:
+                try:
+                    text = await llm.quick_vision(prompt, image, max_tokens=64, timeout=4.5)
+                    if text:
+                        break
+                except Exception as exc:
+                    self.logs.append(f"vlm_ask err: {str(exc)[:80]}")
+            if not self._stop.is_set() and self.process and self.process.stdin and not self.process.stdin.is_closing():
+                try:
+                    payload = (json.dumps({"id": req_id, "tag": tag, "text": text}, ensure_ascii=False) + "\n").encode("utf-8")
+                    async with self._stdin_lock:
+                        self.process.stdin.write(payload)
+                        await self.process.stdin.drain()
+                except Exception:
+                    pass
+
     async def _shutdown(self) -> None:
+        for t in list(self._vlm_tasks):
+            t.cancel()
+        self._vlm_tasks.clear()
         if self.process and self.process.returncode is None:
             try:
                 self.process.terminate()
