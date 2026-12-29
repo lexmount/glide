@@ -296,10 +296,11 @@ def run_solve(code: str, *, timeout_s: float = 2.0) -> str:
     safe_builtins = {
         k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k)
         for k in (
-            "abs", "all", "any", "bool", "dict", "divmod", "enumerate", "filter", "float",
-            "frozenset", "int", "isinstance", "len", "list", "map", "max", "min", "pow",
-            "print", "range", "reversed", "round", "set", "slice", "sorted", "str", "sum",
-            "tuple", "zip",
+            "abs", "all", "any", "bin", "bool", "chr", "complex", "dict", "divmod",
+            "enumerate", "filter", "float", "format", "frozenset", "hash", "hex",
+            "int", "isinstance", "iter", "len", "list", "map", "max", "min", "next",
+            "oct", "ord", "pow", "print", "range", "repr", "reversed", "round",
+            "set", "slice", "sorted", "str", "sum", "tuple", "zip",
         )
     }
     safe_builtins["__import__"] = _safe_import

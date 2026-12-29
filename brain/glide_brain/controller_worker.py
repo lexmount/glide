@@ -429,11 +429,16 @@ def main() -> int:
     safe_builtins = {
         k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k)
         for k in (
-            "abs", "all", "any", "bool", "dict", "divmod", "enumerate", "filter", "float",
-            "frozenset", "int", "isinstance", "len", "list", "map", "max", "min",
-            "pow", "range", "reversed", "round", "set", "slice", "sorted", "str",
-            "sum", "tuple", "zip", "Exception", "ValueError", "KeyError", "IndexError",
-            "RuntimeError", "StopIteration", "SystemExit", "TypeError", "ZeroDivisionError", "print",
+            "abs", "all", "any", "bin", "bool", "bytearray", "bytes", "callable", "chr",
+            "classmethod", "complex", "dict", "divmod", "enumerate", "filter", "float",
+            "format", "frozenset", "getattr", "hasattr", "hash", "hex", "id", "int",
+            "isinstance", "issubclass", "iter", "len", "list", "map", "max", "min",
+            "next", "object", "oct", "ord", "pow", "property", "range", "repr",
+            "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod",
+            "str", "sum", "super", "tuple", "type", "zip",
+            "AssertionError", "AttributeError", "Exception", "IndexError", "KeyError",
+            "LookupError", "OverflowError", "RuntimeError", "StopIteration",
+            "SystemExit", "TypeError", "ValueError", "ZeroDivisionError", "print",
         )
     }
     safe_builtins["print"] = io.log

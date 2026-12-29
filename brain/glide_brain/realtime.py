@@ -894,6 +894,10 @@ class RealtimeFront:
                     self.log(f"realtime: {str(act.get('say'))[:60]!r} without a single action, looking again")
                     self.notes.append("（你说做完了，但为这个要求还一个动作都没执行过。看当前屏幕：没做就现在做；原本就已经是这样，就在 done 里说明原本如此）")
                     break
+                if kind == "done" and self.continuous and (look < 4 or (time.perf_counter() - t0) < 30.0):
+                    self.log(f"realtime: continuous mode rejected early done (look={look}, t={time.perf_counter()-t0:.1f}s)")
+                    self.notes.append("（当前仍是连续多轮实时任务且刚开始不久，不能提前 done！请仔细看当前屏幕：若还在关卡/倒计时/进行中，请继续操作；如果还没点 Start，先点击 Start）")
+                    break
                 if kind == "fail" and self.continuous and look < 4:
                     self.log(f"realtime: continuous mode ignored early fail: {str(act.get('say'))[:60]!r}")
                     self.notes.append("（这是连续多轮实时任务：若当前只是等待下一轮/倒计时/听声音阶段，请 wait 等待并观察，不要轻易 fail 退出）")

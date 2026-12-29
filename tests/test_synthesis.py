@@ -437,6 +437,15 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
         act = places.to_pixels({"type": "zoom", "rect": [250, 500, 500, 250]}, shot)
         self.assertEqual(act["rect"], [320.0, 360.0, 640.0, 180.0])
 
+    def test_parse_json_picks_first_real_plan_over_simulated_done(self):
+        from glide_brain.llm import parse_json
+
+        sim = '{"actions": [{"type": "click", "x": 100, "y": 200}]}\n{"actions": [{"type": "done", "say": "done"}]}'
+        self.assertEqual(parse_json(sim), {"actions": [{"type": "click", "x": 100, "y": 200}]})
+        # Still keeps upstream behavior when first object has empty actions.
+        empty_first = '{"actions": []}{"actions": [{"type": "click", "id": 19}]}'
+        self.assertEqual(parse_json(empty_first), {"actions": [{"type": "click", "id": 19}]})
+
 
 if __name__ == "__main__":
     unittest.main()

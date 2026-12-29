@@ -216,7 +216,9 @@ def parse_json(text: str) -> dict | None:
             found.append(obj)
         at = text.find("{", end)
     if found:
-        return next((o for o in reversed(found) if o.get("actions")), found[-1])
+        # Take the FIRST non-empty action plan so a multi-turn self-simulation
+        # ending in a premature {"type": "done"} never skips step 1.
+        return next((o for o in found if o.get("actions")), found[-1])
     # A note to itself with quotation marks in it, or one action written wrongly,
     # spoils the whole: the actions up to the first unreadable one still hold.
     if text.startswith("{") and (m := re.search(r'"actions"\s*:\s*\[', text)):
