@@ -12,6 +12,7 @@ struct Setup {
     struct Models { let name: String; let missing: [String] }
     var known = false
     var managed = false  // packaged with its keys: nothing about them is shown
+    var duplex = false  // the model hears while it talks
     var models = ""
     var sets: [Models] = []
     var features: [Feature] = []
@@ -25,6 +26,7 @@ struct Setup {
         let list = { (k: String) in j[k] as? [[String: Any]] ?? [] }
         known = true
         managed = j["managed"] as? Bool ?? false
+        duplex = j["duplex"] as? Bool ?? false
         models = text(j, "models")
         sets = list("sets").map { Models(name: text($0, "name"), missing: $0["missing"] as? [String] ?? []) }
         features = list("features").map { Feature(name: text($0, "name"), state: text($0, "state"), note: text($0, "note")) }
@@ -32,7 +34,8 @@ struct Setup {
         (tasksOff, voiceOff, error, conf) = (text(j, "tasks_off"), text(j, "voice_off"), text(j, "error"), text(j, "conf"))
     }
 
-    static let titles = ["openai": "GPT（默认）", "volcano": "火山引擎（豆包）", "mixed": "GPT 听，豆包操作"]
+    static let titles = ["openai": "GPT（默认）", "volcano": "火山引擎（豆包）", "mixed": "GPT 听，豆包操作",
+                         "doubao": "豆包全双工", "doubao-gpt": "豆包全双工，GPT 操作"]
 
     static func title(_ s: Models) -> String {
         (titles[s.name] ?? s.name) + (s.missing.isEmpty ? "" : "（缺 key）")

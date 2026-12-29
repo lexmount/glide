@@ -149,4 +149,7 @@ class CaptionFront(RealtimeFront):
 
 
 def front(cfg: dict, *a, **k) -> RealtimeFront:
+    if cfg["realtime"].get("model") and cfg["realtime"].get("kind") == "seed":
+        from .duplex import DuplexFront
+        return DuplexFront(cfg, *a, **k)
     return (RealtimeFront if cfg["realtime"].get("model") else CaptionFront)(cfg, *a, **k)

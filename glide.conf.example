@@ -9,6 +9,8 @@
 #   openai   what we use ourselves: GPT listens and works, Qwen reacts fast
 #   volcano  one provider only, cheaper, weaker at dragging and complex tasks
 #   mixed    GPT listens, Doubao works
+#   doubao      full duplex: Doubao listens and talks at the same time, and works
+#   doubao-gpt  full duplex: Doubao listens and talks, GPT works
 models = "openai"
 
 [keys]
@@ -25,6 +27,9 @@ ARK_API_KEY = ""
 # (volc.seedasr.sauc.duration), https://console.volcengine.com/speech
 DOUBAO_ASR_APP_ID = ""
 DOUBAO_ASR_ACCESS_TOKEN = ""
+# doubao, doubao-gpt: voice, instead of the two above. Doubao Seed-Realtime 1.0, billed by
+# the minute, https://console.volcengine.com/speech (an API key of the new console)
+DOUBAO_VOICE_API_KEY = ""
 
 # To reach the same models through a gateway of your own:
 # [providers.openai]                 # or qwen, volcano

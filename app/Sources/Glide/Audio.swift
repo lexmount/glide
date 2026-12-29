@@ -18,6 +18,15 @@ final class Mic {
     private var zeroChunks = 0
     private var restarts = 0
     private var observer: NSObjectProtocol?
+    let speaker = Speaker()
+    /// The model hears while it talks, so Glide's voice has to be taken out.
+    var duplex = false { didSet { if duplex != oldValue { restart() } } }
+    private var echoFails = false
+    /// `defaults write dev.glide.app glide.echo -bool false` turns it off, `true` on for every set of models.
+    private var wantsEchoGone: Bool { !echoFails && (UserDefaults.standard.object(forKey: "glide.echo") as? Bool ?? duplex) }
+    /// Whether macOS takes Glide's own voice out of the sound: then it can be
+    /// interrupted while it talks, also through the speakers.
+    private(set) var echoGone = false
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
     func start() {
@@ -43,9 +52,26 @@ final class Mic {
                                  &id, UInt32(MemoryLayout<AudioDeviceID>.size))
             name = "built-in microphone"
         }
+        echoGone = false
+        _ = engine.mainMixerNode  // must be there before voice processing, or the engine does not start (-10875)
+        if wantsEchoGone && !useBuiltIn && !Self.virtualInput() {
+            do {
+                try input.setVoiceProcessingEnabled(true)
+                // Leave the volume of everything else alone.
+                input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
+                echoGone = true
+            } catch {
+                onInfo("mic: no echo cancellation: \(error.localizedDescription)")
+            }
+        } else if input.isVoiceProcessingEnabled {
+            try? input.setVoiceProcessingEnabled(false)
+        }
+        speaker.join(engine)
         let fmt = input.outputFormat(forBus: 0)
-        onInfo("mic: \(name), \(Int(fmt.sampleRate)) Hz, \(fmt.channelCount) ch")
-        guard fmt.sampleRate > 0, let conv = AVAudioConverter(from: fmt, to: target) else {
+        onInfo("mic: \(name), \(Int(fmt.sampleRate)) Hz, \(fmt.channelCount) ch\(echoGone ? ", echo cancelled" : "")")
+        // With voice processing the first channel is the clean one, the others are raw.
+        guard fmt.sampleRate > 0, let mono = AVAudioFormat(standardFormatWithSampleRate: fmt.sampleRate, channels: 1),
+              let conv = AVAudioConverter(from: echoGone ? mono : fmt, to: target) else {
             onInfo("mic: no usable input format")
             return
         }
@@ -53,7 +79,14 @@ final class Mic {
         zeroChunks = 0
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 2048, format: fmt) { [weak self] buf, _ in
-            self?.convert(buf, conv, fmt.sampleRate)
+            guard let self else { return }
+            if self.echoGone, let first = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buf.frameLength), let from = buf.floatChannelData {
+                first.frameLength = buf.frameLength
+                memcpy(first.floatChannelData![0], from[0], Int(buf.frameLength) * MemoryLayout<Float>.size)
+                self.convert(first, conv, fmt.sampleRate)
+            } else {
+                self.convert(buf, conv, fmt.sampleRate)
+            }
         }
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
                                                           queue: .main) { [weak self] _ in
@@ -64,6 +97,12 @@ final class Mic {
             try engine.start()
         } catch {
             onInfo("mic: \(error)")
+            if echoGone {  // some devices cannot do it: then without
+                end()
+                echoFails = true
+                engine = AVAudioEngine()
+                begin()
+            }
         }
     }
 
@@ -71,6 +110,7 @@ final class Mic {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         engine.inputNode.removeTap(onBus: 0)
+        speaker.leave()
         engine.stop()
     }
 

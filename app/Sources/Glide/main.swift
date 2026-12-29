@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var brain: Process?
     var brainIn: FileHandle?
     var talking = false
+    var heardLevel = 0.0  // of the last 100 ms from the microphone
     var listening = false
     var optionDown = false
     var optionDownAt = Date.distantPast
@@ -88,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for v in raw.bindMemory(to: Int16.self) { let f = Double(v) / 32768; sum += f * f }
             }
             let level = n > 0 ? min(1, sqrt(sum / Double(n)) * 9) : 0
+            self?.heardLevel = n > 0 ? sqrt(sum / Double(n)) : 0
             DispatchQueue.main.async { self?.overlay.setLevel(CGFloat(level)) }
         }
         mic.onInfo = { [weak self] s in self?.toBrain(["type": "log", "text": s]) }
@@ -387,6 +389,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let steps = b["steps"] as? [String]
             await MainActor.run { overlay.show(state: b["state"] as? String ?? "idle", text: b["text"] as? String, steps: steps) }
             return ["ok": true]
+        case "/play":  // Glide's voice, in pieces as they come
+            if let s = b["pcm"] as? String, let d = Data(base64Encoded: s) { await MainActor.run { mic.speaker.play(d) } }
+            return ["ok": true, "echo_gone": mic.echoGone]
+        case "/quiet":
+            await MainActor.run { mic.speaker.stop() }
+            return ["ok": true]
+        case "/playing":
+            return ["ok": true, "playing": mic.speaker.playing, "echo_gone": mic.echoGone, "level": heardLevel]
         case "/note":  // why it takes long
             await MainActor.run { overlay.setNote(b["text"] as? String ?? "") }
             return ["ok": true]
@@ -721,6 +731,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let first = !setup.known
         setup = s
         settings.model.setup = s
+        mic.duplex = s.duplex
         overlay.setVoice(s.voiceOff.isEmpty)
         if !s.voiceOff.isEmpty && listening { stopListening() }
         let bad = s.error.isEmpty ? s.tasksOff : s.error
