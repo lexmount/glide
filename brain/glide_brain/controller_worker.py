@@ -744,28 +744,9 @@ class IO:
                     movers.append((area, lx, ty, lx + bw, ty + bh))
                 if movers:
                     movers.sort(reverse=True)
-                    orig_crop = crop
                     crop = crop.copy()
                     for _, lx, ty, rx, by in movers[:3]:
-                        cv2.rectangle(crop, (max(0, lx - 4), max(0, ty - 4)), (min(cw - 1, rx + 4), min(ch - 1, by + 4)), (255, 0, 255), 3)
-                    # For small local movers in a wide scene, paste a crisp 2x zoomed inset in the
-                    # top-right corner so fast non-reasoning VLMs immediately see fine details.
-                    _, lx0, ty0, rx0, by0 = movers[0]
-                    bw0, bh0 = rx0 - lx0, by0 - ty0
-                    if max(bw0, bh0) <= 180 and cw >= 420 and ch >= 200:
-                        pad = 14
-                        zx1, zy1 = max(0, lx0 - pad), max(0, ty0 - pad)
-                        zx2, zy2 = min(cw, rx0 + pad), min(ch, by0 + pad)
-                        zpatch = orig_crop[zy1:zy2, zx1:zx2]
-                        if zpatch.size:
-                            zh, zw = zpatch.shape[:2]
-                            zscale = min(2.2, 200.0 / float(max(zw, zh)), (cw * 0.28) / float(zw), (ch * 0.55) / float(zh))
-                            if zscale > 1.15:
-                                nw, nh = max(24, int(round(zw * zscale))), max(24, int(round(zh * zscale)))
-                                zoomed = cv2.resize(zpatch, (nw, nh), interpolation=cv2.INTER_CUBIC)
-                                ix1, iy1 = max(0, cw - nw - 6), 6
-                                crop[iy1 : iy1 + nh, ix1 : ix1 + nw] = zoomed
-                                cv2.rectangle(crop, (ix1, iy1), (min(cw - 1, ix1 + nw), min(ch - 1, iy1 + nh)), (255, 0, 255), 3)
+                        cv2.rectangle(crop, (max(0, lx - 4), max(0, ty - 4)), (min(cw - 1, rx + 4), min(ch - 1, by + 4)), (255, 0, 255), 2)
         h, w = crop.shape[:2]
         if max(w, h) > 896:
             scale = 896.0 / float(max(w, h))
@@ -818,13 +799,13 @@ class IO:
         bright_v: int = 175,
         ice_lo=(80, 35, 145),
         ice_hi=(120, 255, 255),
-        bridge_v: int = 200,
+        bridge_v: int = 185,
     ) -> list[dict]:
         """General 2D side-scrolling bright/icy terrain bank & sloped-gap detector (bottom-up surface scan)."""
         if cv2 is None or np is None:
             return []
         x0, y0, x1, y1 = (
-            (30, int(self.H * 0.54), max(60, self.W - 30), int(self.H * 0.87))
+            (30, int(self.H * 0.42), max(60, self.W - 30), int(self.H * 0.87))
             if box is None
             else tuple(map(operator.index, box))
         )
@@ -836,7 +817,7 @@ class IO:
         ice = cv2.inRange(hsv, tuple(map(int, ice_lo)), tuple(map(int, ice_hi))) > 0
         snow = (hsv[:, :, 1] <= 55) & (hsv[:, :, 2] >= int(bright_v))
         ground = ice | snow
-        bot_start = int(rh * 0.55)
+        bot_start = int(rh * 0.65)
         cols = np.mean(ground[bot_start:, :], axis=0) > 0.35
         cols = cv2.morphologyEx(cols.astype(np.uint8)[None, :], cv2.MORPH_CLOSE, np.ones((1, 11), np.uint8))[0] > 0
         edges = np.diff(np.r_[False, cols, False].astype(np.int8))
@@ -852,7 +833,7 @@ class IO:
             row_solid = np.mean(ground[:, lo_u:hi_u], axis=1) > 0.45
             solid_rows = np.flatnonzero(row_solid)
             if not len(solid_rows):
-                return int(y0 + rh * 0.55)
+                return int(y0 + rh * 0.60)
             r = int(solid_rows[-1])
             last_solid = r
             air = 0
@@ -879,13 +860,20 @@ class IO:
             xs = np.arange(a + 14, b - 13, dtype=int)
             if len(xs) >= 6:
                 ys = np.interp(xs, [a, b], [ya, yb]).astype(int)
-                yy = np.clip(ys[None, :] + np.arange(-18, 19)[:, None], 0, self.H - 1)
-                cov = float(np.mean(np.any(np.max(rgb[yy, xs[None, :]], axis=2) > int(bridge_v), axis=0)))
+                yy = np.clip(ys[None, :] + np.arange(-42, 43)[:, None], 0, self.H - 1)
+                band_hsv = cv2.cvtColor(rgb[yy, xs[None, :]], cv2.COLOR_RGB2HSV)
+                ink = (
+                    (band_hsv[:, :, 0] >= 82)
+                    & (band_hsv[:, :, 0] <= 115)
+                    & (band_hsv[:, :, 1] >= 12)
+                    & (band_hsv[:, :, 2] >= int(bridge_v))
+                )
+                cov = float(np.mean(np.any(ink, axis=0)))
             else:
                 cov = 1.0
             out.append({
                 "x1": int(a), "y1": int(ya), "x2": int(b), "y2": int(yb),
-                "w": int(gap_w), "covered": bool(cov > 0.55), "coverage": round(cov, 3),
+                "w": int(gap_w), "covered": bool(cov > 0.38), "coverage": round(cov, 3),
                 "banks": len(banks),
             })
         return out
@@ -925,10 +913,10 @@ class IO:
         hsv_hi=(108, 255, 255),
         close_k: int = 7,
         min_area: int = 90,
-        max_dim: int = 48,
+        max_dim: int = 42,
         lock_box=None,
     ) -> dict | None:
-        """General hollow-crosshair/reticle tracker with MORPH_CLOSE + cyan-to-green lock ratio check."""
+        """General hollow-crosshair/reticle tracker with MORPH_CLOSE + cyan->green lock + gold/amber holding detection."""
         if cv2 is None or np is None:
             return None
         x1, y1, x2, y2 = map(operator.index, box)
@@ -936,35 +924,49 @@ class IO:
         if crop.size == 0:
             return None
         hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
-        mask = cv2.inRange(hsv, tuple(map(int, hsv_lo)), tuple(map(int, hsv_hi)))
         k = max(3, int(close_k))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
-        cands = [
-            b for b in self._regions(mask, int(min_area), x1, y1)
-            if 10 <= b["w"] <= int(max_dim)
-            and 10 <= b["h"] <= int(max_dim)
-            and 0.45 <= (b["w"] / float(max(1, b["h"]))) <= 2.2
-        ]
+        kernel = np.ones((k, k), np.uint8)
+
+        def _find(lo, hi, area_min):
+            m = cv2.morphologyEx(cv2.inRange(hsv, lo, hi), cv2.MORPH_CLOSE, kernel)
+            return [
+                b for b in self._regions(m, int(area_min), x1, y1)
+                if 10 <= b["w"] <= int(max_dim)
+                and 10 <= b["h"] <= int(max_dim)
+                and 0.45 <= (b["w"] / float(max(1, b["h"]))) <= 2.2
+            ]
+
+        cands = _find(tuple(map(int, hsv_lo)), tuple(map(int, hsv_hi)), min_area)
+        found_gold = False
+        if not cands:
+            # Also detect gold/yellow held-item crosshair reticles (anti-aliased rings on light floors have S~50..90).
+            cands = _find((14, 45, 130), (37, 255, 255), max(70, int(min_area) - 15))
+            found_gold = bool(cands)
         if not cands:
             return None
         c = cands[0]
         if lock_box is not None:
             lx1, ly1, lx2, ly2 = map(operator.index, lock_box)
-            min_green = 90
+            min_px = 90
+            min_gold = 50
         else:
             cx, cy = int(round(c["x"])), int(round(c["y"]))
             lx1, ly1 = max(0, cx - 18), max(0, cy - 18)
             lx2, ly2 = min(self.W, cx + 19), min(self.H, cy + 19)
-            min_green = 25
+            min_px = 25
+            min_gold = 20
         patch = rgb[ly1:ly2, lx1:lx2]
         if patch.size:
             phsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+            # Keep cyan strictly <=100 so royal-blue objects (H=104..122) never block lock!
             green_px = int(np.count_nonzero(cv2.inRange(phsv, (42, 80, 130), (80, 255, 255))))
-            cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (84, 70, 130), (110, 255, 255))))
+            cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (84, 70, 130), (100, 255, 255))))
+            gold_px = int(np.count_nonzero(cv2.inRange(phsv, (14, 60, 130), (38, 255, 255))))
         else:
-            green_px, cyan_px = 0, 0
-        locked = (green_px >= min_green) and (green_px > cyan_px * 1.5)
-        return {**c, "green_px": green_px, "cyan_px": cyan_px, "locked": bool(locked)}
+            green_px, cyan_px, gold_px = 0, 0, 0
+        locked = (green_px >= min_px) and (green_px > cyan_px * 1.5)
+        holding = found_gold or ((gold_px >= min_gold) and (gold_px > cyan_px * 1.5))
+        return {**c, "green_px": green_px, "cyan_px": cyan_px, "gold_px": gold_px, "locked": bool(locked), "holding": bool(holding)}
 
     def horizontal_bars(
         self,

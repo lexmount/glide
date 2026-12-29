@@ -919,12 +919,21 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(c1["x"], 1040, delta=4)
             self.assertAlmostEqual(c1["y"], 465, delta=4)
             self.assertFalse(c1["locked"])
-            # Now wrist crosshair turns solid green (cyan disappears!) -> locked=True!
-            rc_img[180:232, 1050:1110] = 50
+            # Now wrist crosshair turns solid green on top of a royal-blue cube (H=110) -> locked=True!
+            rc_img[180:232, 1050:1110] = (30, 80, 220)  # royal-blue cube background!
             cv2.circle(rc_img, (1080, 205), 16, (40, 235, 70), 3)
             c2 = io_obj.ring_cursor(rc_img, (925, 435, 1235, 575), lock_box=(1050, 180, 1110, 232))
             self.assertIsNotNone(c2)
             self.assertTrue(c2["locked"])
+            self.assertFalse(c2["holding"])
+            # Gold/yellow held-item crosshair -> tracked cleanly with holding=True!
+            rc_gold = np.full((800, 1280, 3), 50, dtype=np.uint8)
+            cv2.circle(rc_gold, (1122, 483), 11, (245, 205, 40), 2)
+            cv2.circle(rc_gold, (1080, 205), 16, (245, 205, 40), 3)
+            c3 = io_obj.ring_cursor(rc_gold, (915, 415, 1245, 575), lock_box=(1050, 180, 1110, 232))
+            self.assertIsNotNone(c3)
+            self.assertAlmostEqual(c3["x"], 1122, delta=4)
+            self.assertTrue(c3["holding"])
 
             # 4) io.horizontal_bars: single centered progress bar growing past W//2 MUST stay slot=0!
             hb = np.full((800, 1280, 3), 24, dtype=np.uint8)
@@ -958,9 +967,8 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             dec = cv2.imdecode(np.frombuffer(base64.b64decode(sent[0][1]["image"]), np.uint8), cv2.IMREAD_COLOR)
             mag = (dec[:, :, 0] > 180) & (dec[:, :, 2] > 180) & (dec[:, :, 1] < 80)
             self.assertGreater(int(mag.sum()), 20)
-            # Ensure magenta stays localized (focus box + top-right 2x zoom inset border, never whole-scene!)
-            self.assertLess(int(mag.sum()), 8000)
-            self.assertGreater(int(mag[:180, -200:].sum()), 20)
+            # Ensure magenta stays localized (never plastered over scrolled buildings!)
+            self.assertLess(int(mag.sum()), 4000)
 
             rd.close()
             w.close()
