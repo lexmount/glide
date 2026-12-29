@@ -61,6 +61,7 @@ class VisionController:
         self.logs: collections.deque[str] = collections.deque(maxlen=40)
         self._recent_acts: collections.deque[tuple[float, str]] = collections.deque(maxlen=200)
         self.acts = 0
+        self.last_act_t = 0.0
         self.looks = 0
         self.gone = 0
         self.stuck = 0
@@ -128,6 +129,7 @@ class VisionController:
 
     async def run(self) -> None:
         self.started_at = time.perf_counter()
+        self.last_act_t = self.started_at
         self.code_path.write_text(self.code, encoding="utf-8")
         self.code_path.chmod(0o644)
         await self._ensure_frame_stream()
@@ -223,8 +225,9 @@ class VisionController:
                         else:
                             await self.hands.act({"op": "click", "x": cmd.get("x", 0), "y": cmd.get("y", 0), "quick": True})
                         self.acts += 1
-                        self._recent_acts.append((time.perf_counter(), "click"))
-                        self.front.t_last_act = time.perf_counter()
+                        self.last_act_t = time.perf_counter()
+                        self._recent_acts.append((self.last_act_t, "click"))
+                        self.front.t_last_act = self.last_act_t
                     elif op == "up":
                         btn = int(cmd.get("button", 1))
                         if x11_in is not None:
@@ -242,8 +245,9 @@ class VisionController:
                             await self.hands.act({"op": "hold", "keys": sorted(self.held_keys)})
                         self.held_keys.add(k)
                         self.acts += 1
-                        self._recent_acts.append((time.perf_counter(), f"key({k})"))
-                        self.front.t_last_act = time.perf_counter()
+                        self.last_act_t = time.perf_counter()
+                        self._recent_acts.append((self.last_act_t, f"key({k})"))
+                        self.front.t_last_act = self.last_act_t
                     elif op == "key_up":
                         k = str(cmd["key"])
                         if k not in self.held_keys:
@@ -261,7 +265,8 @@ class VisionController:
                             else:
                                 await self.hands.act({"op": "type", "text": text, "keys": True})
                             self.acts += 1
-                            self.front.t_last_act = time.perf_counter()
+                            self.last_act_t = time.perf_counter()
+                            self.front.t_last_act = self.last_act_t
                     elif op == "vlm_ask":
                         t = asyncio.create_task(self._handle_vlm_ask(cmd))
                         self._vlm_tasks.add(t)
@@ -361,12 +366,13 @@ class VisionController:
     def report(self) -> str:
         now = time.perf_counter()
         dt = max(0.1, now - self.started_at) if self.started_at else 0.1
+        idle_s = max(0.0, now - (self.last_act_t or self.started_at or now))
         recent = [op for t, op in self._recent_acts if now - t <= 8.0]
         last_ops = ", ".join(recent[-4:]) if recent else "none"
         tail = " | ".join(list(self.logs)[-5:]) or "(no logs)"
         status = f"exited({self.exit_code})" if self.exit_code is not None else "running"
         return (
-            f"controller [{status}, {dt:.1f}s]: {self.acts} total actions "
+            f"controller [{status}, {dt:.1f}s, idle {idle_s:.1f}s]: {self.acts} total actions "
             f"({len(recent)} in last 8s, last: {last_ops}), {self.gone} stale dropped. "
             f"Recent logs: {tail}"
         )
