@@ -704,30 +704,33 @@ class IO:
         if prev_rgb is not None and prev_rgb.shape == rgb.shape:
             prev_crop = prev_rgb[top:bottom, left:right]
             diff = np.abs(crop.astype(np.int16) - prev_crop.astype(np.int16)).max(axis=2)
-            mmask = (diff > 24).astype(np.uint8) * 255
-            k = np.ones((7, 7), np.uint8)
-            mmask = cv2.morphologyEx(mmask, cv2.MORPH_CLOSE, k)
-            n_cc, _, stats_cc, _ = cv2.connectedComponentsWithStats(mmask, connectivity=8)
-            movers = []
-            ch, cw = crop.shape[:2]
-            for i in range(1, n_cc):
-                lx, ty, bw, bh, area = stats_cc[i].tolist()
-                if area < 60 or area > ch * cw * 0.45:
-                    continue
-                # Skip thin UI progress bars, timeline scrubbers, or 1D border slivers.
-                if bw < 16 or bh < 16 or (bw > bh * 6 and bh < 24):
-                    continue
-                movers.append((area, lx, ty, lx + bw, ty + bh))
-            if movers:
-                movers.sort(reverse=True)
-                crop = crop.copy()
-                for _, lx, ty, rx, by in movers[:3]:
-                    cv2.rectangle(crop, (max(0, lx - 4), max(0, ty - 4)), (min(cw - 1, rx + 4), min(ch - 1, by + 4)), (255, 0, 255), 3)
+            # Only annotate local motion boxes on static-camera scenes (<8% pixels changed);
+            # panning/scrolling cameras shift the entire background and would create false boxes.
+            if float(np.mean(diff > 20)) < 0.08:
+                mmask = (diff > 24).astype(np.uint8) * 255
+                k = np.ones((7, 7), np.uint8)
+                mmask = cv2.morphologyEx(mmask, cv2.MORPH_CLOSE, k)
+                n_cc, _, stats_cc, _ = cv2.connectedComponentsWithStats(mmask, connectivity=8)
+                movers = []
+                ch, cw = crop.shape[:2]
+                for i in range(1, n_cc):
+                    lx, ty, bw, bh, area = stats_cc[i].tolist()
+                    if area < 60 or area > ch * cw * 0.45:
+                        continue
+                    # Skip thin UI progress bars, timeline scrubbers, or 1D border slivers.
+                    if bw < 16 or bh < 16 or (bw > bh * 6 and bh < 24):
+                        continue
+                    movers.append((area, lx, ty, lx + bw, ty + bh))
+                if movers:
+                    movers.sort(reverse=True)
+                    crop = crop.copy()
+                    for _, lx, ty, rx, by in movers[:3]:
+                        cv2.rectangle(crop, (max(0, lx - 4), max(0, ty - 4)), (min(cw - 1, rx + 4), min(ch - 1, by + 4)), (255, 0, 255), 3)
         h, w = crop.shape[:2]
-        if max(w, h) > 512:
-            scale = 512.0 / float(max(w, h))
+        if max(w, h) > 896:
+            scale = 896.0 / float(max(w, h))
             crop = cv2.resize(crop, (max(16, int(round(w * scale))), max(16, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", cv2.cvtColor(crop, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 70])
+        ok, buf = cv2.imencode(".jpg", cv2.cvtColor(crop, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 78])
         if not ok:
             return 0
         self._vlm_seq += 1
