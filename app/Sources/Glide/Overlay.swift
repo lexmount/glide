@@ -434,7 +434,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
 
     @objc private func showMenu() {
         let m = NSMenu()
-        for (title, sel) in [("设置…", #selector(menuSettings)), ("检查权限", #selector(menuPerms)), ("隐藏浮条（菜单栏 ◉ 可再打开）", #selector(menuHide))] {
+        for (title, sel) in [("设置…", #selector(menuSettings)), ("权限…", #selector(menuPerms)), ("隐藏浮条（菜单栏 ◉ 可再打开）", #selector(menuHide))] {
             let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
             i.target = self
             m.addItem(i)
