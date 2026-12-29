@@ -48,9 +48,13 @@ final class SettingsModel: ObservableObject {
     var onOpenConf: () -> Void = {}
     var onReload: () -> Void = {}
     var onResetPerms: () -> Void = {}
+    var onPermissions: () -> Void = {}
+    var onAsk: (Permission) -> Void = { _ in }
+    var screenTurnedOn = false  // since this process started, which itself is not told
+    @Published var reopening = false
 
     func look() {
-        let now = (AXIsProcessTrusted(), CGPreflightScreenCaptureAccess(), AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+        let now = (AXIsProcessTrusted(), screenTurnedOn || CGPreflightScreenCaptureAccess(), AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
         if now != (ax, screen, mic) { (ax, screen, mic) = now }
     }
 }
@@ -91,16 +95,11 @@ struct SettingsView: View {
                 }
             }
             Section("权限") {
-                permission("辅助功能", "读取界面、点击和输入", model.ax, "Privacy_Accessibility")
-                permission("录屏与系统录音", "看屏幕", model.screen, "Privacy_ScreenCapture")
-                if s.voiceOff.isEmpty { permission("麦克风", "听你说话", model.mic, "Privacy_Microphone") }
-                if !model.ax || !model.screen {
-                    LabeledContent {
-                        Button("重新授权") { model.onResetPerms() }
-                    } label: {
-                        Text("开关已打开却不生效？")
-                        Text("清掉旧版 Glide 留下的授权，再重新打开开关")
-                    }
+                let missing = [model.ax ? nil : "辅助功能", model.screen ? nil : "录屏", model.mic || !s.voiceOff.isEmpty ? nil : "麦克风"].compactMap { $0 }
+                LabeledContent {
+                    Button("查看…") { model.onPermissions() }
+                } label: {
+                    Text(missing.isEmpty ? "需要的都已开启" : "未开启：" + missing.joined(separator: "、"))
                 }
             }
             if !s.managed && !s.conf.isEmpty {
@@ -128,21 +127,6 @@ struct SettingsView: View {
         } label: {
             Text(name).font(code ? .system(.body, design: .monospaced) : .body)
             if !note.isEmpty { Text(note) }
-        }
-    }
-
-    private func permission(_ name: String, _ note: String, _ on: Bool, _ pane: String) -> some View {
-        LabeledContent {
-            if on {
-                HStack(spacing: 5) { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green); Text("已允许") }
-            } else {
-                Button("去打开…") {
-                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
-                }
-            }
-        } label: {
-            Text(name)
-            Text(note)
         }
     }
 }

@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let listenItem = NSMenuItem(title: "常听模式（连按两下右 Option）", action: #selector(toggleListening), keyEquivalent: "")
     let modelMenu = NSMenu()
     let settings = SettingsWindow()
+    lazy var permissions = PermissionsWindow(model: settings.model)
     var setup = Setup()
     var news: String?  // to say once the brain is back
     var lastEsc = Date.distantPast
@@ -51,7 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         listenItem.target = self
         menu.addItem(listenItem)
         menu.addItem(withTitle: "显示浮条", action: #selector(showBar), keyEquivalent: "")
-        menu.addItem(withTitle: "检查权限", action: #selector(checkPerms), keyEquivalent: "")
+        menu.addItem(withTitle: "权限…", action: #selector(openPermissions), keyEquivalent: "")
         let models = NSMenuItem(title: "模型组合", action: nil, keyEquivalent: "")
         modelMenu.delegate = self
         models.submenu = modelMenu
@@ -67,13 +68,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         writeSession()
         startBrain()
         installKeys()
-        overlay.onSubmit = { [weak self] t in self?.toBrain(["type": "task", "text": t]) }
+        overlay.onSubmit = { [weak self] t in self?.give(t) }
         overlay.onToggleListen = { [weak self] in self?.toggleListening() }
-        overlay.onCheckPerms = { [weak self] in self?.checkPerms() }
+        overlay.onCheckPerms = { [weak self] in self?.openPermissions() }
         overlay.onSettings = { [weak self] in self?.openSettings() }
         overlay.onQuit = { [weak self] in self?.quit() }
         settings.model.onPick = { [weak self] name in self?.useModels(name) }
         settings.model.onOpenConf = { [weak self] in self?.openConf() }
+        settings.model.onPermissions = { [weak self] in self?.openPermissions() }
+        settings.model.onAsk = { [weak self] p in self?.permissions.ask(p) }
         settings.model.onResetPerms = { [weak self] in self?.resetPerms() }
         settings.model.onReload = { [weak self] in self?.restartBrain(then: "配置已重新载入") }
         mic.onChunk = { [weak self] d in
@@ -88,9 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { self?.overlay.setLevel(CGFloat(level)) }
         }
         mic.onInfo = { [weak self] s in self?.toBrain(["type": "log", "text": s]) }
-        Permissions.forgetOtherSigner(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess())
-        checkPerms()
-        awaitScreen()
+        startPermissions()
     }
 
     // MARK: brain
@@ -250,7 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if down && !optionDown {
             optionDown = true
             optionDownAt = Date()
-            if !listening && setup.voiceOff.isEmpty {
+            if !listening && setup.voiceOff.isEmpty && micReady() {
                 talking = true
                 toBrain(["type": "ptt_down"])
                 mic.start()
@@ -297,6 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             overlay.show(state: "error", text: setup.voiceOff, steps: [])
             return
         }
+        if on && !micReady() { return }
         listening = on
         toBrain(["type": "listen", "on": on])
         if on { mic.start() } else { mic.stop() }
@@ -670,7 +672,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let r = a.runModal()
         prev?.activate()
         if r == .alertFirstButtonReturn, !f.stringValue.isEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.toBrain(["type": "task", "text": f.stringValue]) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.give(f.stringValue) }
         }
     }
 
@@ -721,7 +723,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.model.setup = s
         overlay.setVoice(s.voiceOff.isEmpty)
         if !s.voiceOff.isEmpty && listening { stopListening() }
-        if s.voiceOff.isEmpty && s.error.isEmpty { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
         let bad = s.error.isEmpty ? s.tasksOff : s.error
         if !bad.isEmpty {
             overlay.show(state: "error", text: bad, steps: [])
@@ -753,22 +754,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startBrain()
     }
 
-    /// Until the screen may be recorded: see when the user turns it on, and open
-    /// Glide again, which is the only way for it to take effect.
-    func awaitScreen() {
-        guard !CGPreflightScreenCaptureAccess() else { return }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { [weak self] in
-            let on = Permissions.screenAllowedNow()
-            DispatchQueue.main.async { if on { self?.reopen() } else { self?.awaitScreen() } }
+    // MARK: permissions
+
+    var mayWork: Bool { AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() }
+
+    @objc func openPermissions() { permissions.show() }
+
+    /// At the start: the card if something is missing, or if it was open before
+    /// Glide opened itself again.
+    func startPermissions() {
+        let d = UserDefaults.standard, again = Date().timeIntervalSince1970 - d.double(forKey: "glide.reopened") < 20
+        Permissions.forgetOtherSigner(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess())
+        if !mayWork || again { openPermissions() }
+        if !mayWork && !again { awaitPermissions() }  // (opening once more did not help: not in circles)
+    }
+
+    /// Both permissions only work fully in a process started with them: when the
+    /// user has turned them on, open Glide again.
+    func awaitPermissions() {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in
+            let screen = Permissions.screenAllowedNow()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.settings.model.screenTurnedOn = screen
+                self.settings.model.look()
+                if screen && AXIsProcessTrusted() { self.reopen() } else { self.awaitPermissions() }
+            }
         }
     }
 
     func reopen() {
-        let d = UserDefaults.standard, key = "glide.reopened", now = Date().timeIntervalSince1970
-        guard now - d.double(forKey: key) > 300 else { return }  // it did not help the last time
-        d.set(now, forKey: key)
-        d.synchronize()
-        overlay.show(state: "done", text: "录屏权限已打开，正在重新打开 Glide", steps: [])
+        settings.model.reopening = true
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "glide.reopened")
+        UserDefaults.standard.synchronize()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$0\"", Bundle.main.bundlePath]
@@ -777,21 +795,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func resetPerms() {
         Permissions.forgetStale(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess())
-        checkPerms()
+        permissions.forget()
+        for p in [Permission.ax, .screen] where p == .ax ? !AXIsProcessTrusted() : !CGPreflightScreenCaptureAccess() { permissions.ask(p) }
     }
 
-    @objc func checkPerms() {
-        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        let axOK = AXIsProcessTrustedWithOptions(opts)
-        let scOK = CGPreflightScreenCaptureAccess()
-        if !scOK { CGRequestScreenCaptureAccess() }
-        if setup.known && setup.voiceOff.isEmpty { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
-        var missing: [String] = []
-        if !axOK { missing.append("辅助功能") }
-        if !scOK { missing.append("屏幕录制") }
-        overlay.show(state: missing.isEmpty ? "done" : "error",
-                     text: missing.isEmpty ? "权限正常，可以开始了" : "缺少权限：" + missing.joined(separator: "、"),
-                     steps: nil)
+    /// Whether the microphone may be used; if not, ask for it or show where to.
+    func micReady() -> Bool {
+        let now = AVCaptureDevice.authorizationStatus(for: .audio)
+        if now == .authorized { return true }
+        overlay.show(state: "error", text: "先允许 Glide 使用麦克风，再说一次", steps: [])
+        if now == .notDetermined { permissions.ask(.mic) } else { openPermissions() }
+        return false
+    }
+
+    func give(_ task: String) {
+        guard mayWork else {
+            overlay.show(state: "error", text: "先打开辅助功能和录屏权限，才能做任务", steps: [])
+            openPermissions()
+            return
+        }
+        toBrain(["type": "task", "text": task])
     }
 
     @objc func quit() {
