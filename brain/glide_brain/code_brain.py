@@ -49,6 +49,7 @@ Available imports/modules ALREADY in scope (do NOT import os/sys/subprocess/sock
   notes = io.notes(events)              # raw {t, midi, note, hz, rms, interval} onsets from events
   mel = io.melody_notes(events_or_notes, min_midi=55, max_midi=96, min_gap_s=0.06, rms_ratio=0.32)  # clean lead melody notes (filters bass/decay ghosts, keeps fast notes!)
   ok = io.match_melody(window, reference, transpose=True, tol=0)  # True if tail of window matches reference (exact or semitone intervals)
+  mm = io.melody_matcher(length=5, transpose=False, gap_s=1.2, cooldown_s=0.9)  # stateful streaming melody reference + matcher! Call `mm.update(events)` -> True on match; `mm.reset(length=7, transpose=True)` on level/tune change!
   all_notes = io.recent_notes(60.0)     # ALL detected notes in last 60s (INCLUDES notes played before controller started!)
   all_speech = io.recent_speech(60.0)   # ALL speech transcripts in last 60s (INCLUDES speech before controller started!)
   verdict = io.classify_speech(text)    # 'stop' | 'redirect' | 'ignore' | 'command' (ignores "don't stop", quotes, other addressees)
@@ -59,7 +60,7 @@ Available imports/modules ALREADY in scope (do NOT import os/sys/subprocess/sock
   blobs = io.hsv_blobs(rgb, (Hlo,Slo,Vlo), (Hhi,Shi,Vhi), min_area=25, box=None)  # OpenCV HSV: H=0..179, S=0..255, V=0..255 (wraps if Hlo>Hhi)
   blobs = io.blobs(binary_mask, min_area=25, dx=0, dy=0)
     # Each blob dict has keys: x, y (centroid), left, top, right, bottom, w, h, area (sorted largest first)
-  tracks = io.track_blobs(tracks, blobs, max_dist=160.0)  # optimal 1-to-1 constant-velocity tracker -> [{id, x, y, vx, vy, speed, area, missed, blob}, ...]
+  tracks = io.track_blobs(tracks, blobs, max_dist=160.0)  # optimal 1-to-1 constant-velocity occlusion-safe tracker -> [{id, x, y, vx, vy, speed (px/frame), vx_s, vy_s, speed_s (px/sec), area, missed, blob}, ...]
   r, g, b = io.sample_rgb(rgb, x, y)    # exact RGB tuple at (x, y)
   h, s, v = io.sample_hsv(rgb, x, y)    # exact OpenCV HSV tuple at (x, y)
   hits = io.find_text(rgb, ["Ready", "Play", "Pick", "Listen"], box=(x1,y1,x2,y2), threshold=0.56)  # fast (<3ms) NCC pixel word finder -> [{word, x, y, w, h, score}, ...] (use ONLY on tight status/badge boxes!)
@@ -81,21 +82,20 @@ CRITICAL RULES:
 3. Wrap main loop in `try: ... finally: io.hold([]); io.up()` so keys/buttons never stick.
 4. Keep the code concise (35-75 lines — NEVER bloat code with "final results" / `io.done()` detection!) and fast (<15 ms per frame). Prefer direct `io.hsv_blobs` / `io.color_blobs` / `io.changes` / `io.track_blobs` / `io.melody_notes` / `io.match_melody` over re-implementing them manually. Call `rgb = io.frame()` ONCE per iteration and derive grayscale via `io.gray(rgb)`.
 5. Robustness:
-   (a) NEVER hardcode level-1 object counts or a single narrow hue when targets can change color across phases/levels (detect ALL matching objects `>= 2` dynamically; on dark/uniform playfields with multiple colored targets, detect ALL bright saturated foreground blobs `S >= 55, V >= 130` or take the union of colors — and when patching `prior_code`, EXTEND working detectors rather than deleting a working color/phase!).
-   (b) Multi-object tracking across swaps/motion: use `tracks = io.track_blobs(tracks, blobs)` (it automatically coasts crossing tracks through overlaps up to 14 frames!). On reveal-then-shuffle-then-pick tasks: once the target is identified during `REVEAL`, **LOCK `target`** (NEVER overwrite `target` once any cup moves `speed > 4`!), enter `SHUFFLING` on the first frame `target is not None and max_speed > 5`, then enter `SETTLED` once `max_speed < 2.0` for `0.55s` and **CLICK the tracked target IMMEDIATELY on settle** — NEVER gate clicking on `find_text` or fragile header diffs, and reset cleanly to `REVEAL` after picking!
-   (c) Visual event / cue triggering: for one-shot cue transitions (e.g., `Ready -> Play now` cue bars/panels), fire immediately (`< 50 ms`, NO artificial `0.15s` delay!) on the rising edge with a per-channel cooldown (`>= 0.35s`) using the semantic action classified during `Ready` via `io.ask_vlm(...)`! In contrast, for a repeating `"press whenever ready/lit"` action button, keep pressing at a safe cadence (`~0.35-0.45s`) while it stays lit/active so you NEVER stall if a brief reset flicker is missed!
+   (a) NEVER hardcode level-1 object counts or a single narrow hue when targets can change color across phases/levels (detect ALL matching objects `>= 2` dynamically; on dark/uniform playfields with multiple colored targets, detect ALL bright saturated foreground blobs `S >= 55, V >= 130` or take the union of colors — and when patching `prior_code`, EXTEND working detectors rather than deleting a working color/phase!). For moving cards/fields that have distinct tinted borders or pastel hues (e.g. cyan/lavender/peach tints reported in diagnostics), ALWAYS track them directly with `io.hsv_blobs` (`< 1 ms`, zero stale drops) — NEVER run `io.find_text` or `io.ask_vlm` inside moving cards!
+   (b) Multi-object tracking across swaps/motion: use `tracks = io.track_blobs(tracks, blobs)` (it automatically coasts crossing tracks through partial AND 1.0x full overlaps!). **CRITICAL**: `tr["speed"]` is in px/frame while `tr["speed_s"]` is in **px/sec** — at 60 FPS smooth shuffles are `2.5–6 px/frame` (`150–360 px/sec`), so detect motion onset with `max_speed_s > 65.0` (or `max_speed > 1.8`), NEVER `speed > 5`! On reveal-then-shuffle-then-pick tasks: once the target is identified during `REVEAL`, **LOCK `target`** (NEVER overwrite `target` once any object moves!), enter `SHUFFLING` on the first frame `target is not None and max_speed_s > 65.0`, then enter `SETTLED` once `max_speed_s < 22.0` for `0.55s` and **CLICK the tracked target IMMEDIATELY on settle** — NEVER gate clicking on `find_text` or fragile header diffs, and reset cleanly to `REVEAL` after picking!
+   (c) Visual event / cue triggering: for one-shot cue transitions (e.g., `Ready -> Play now` cue bars/panels), inspect the FULL screen (including lower strips `y > 550` reported in diagnostics!), trigger `io.ask_vlm` on each channel's scene box as soon as its cue bar turns amber/yellow (or every ~0.8s while waiting) so the semantic action digit is ready BEFORE trigger time, and fire the key immediately (`< 50 ms`) on the rising edge when that channel's cue bar transitions to bright green (`H=35..90, S>=65, V>=130`) with a per-channel cooldown (`>= 0.35s`) — NEVER gate firing solely on fragile `io.find_text` matching `"Ready"`/`"Play"`! In contrast, for a repeating `"press whenever ready/lit"` action button, keep pressing at a safe cadence (`~0.35-0.45s`) while it stays lit/active.
    (d) When background shares colors with moving objects, intersect color mask with frame-difference `io.changes(rgb, bg)`.
    (e) For audio/melody & voice-onset matching:
-       - At startup (`t~0-7s`), NEVER assume you are still in an initial Listen/Sample phase and snapshot the first frame as `"listen"` (if started mid-level, the first sample may already be in `io.melody_notes(io.recent_notes(60.0))`!). Split startup notes by silence gaps (`> 1.2s`) so the first burst of `>= 4` notes is recovered as the reference sample. **CRITICAL**: The EXACT instant `ref` reaches `needed` notes (5 or 7), **ARM matching IMMEDIATELY** (`armed = True`, `window = []`) — NEVER wait for a future `gap > 1.2s` or VLM `phase == "active"` string to arm (a `1.1s` pause or VLM flicker would trap you unarmed for the entire level!!). Only reset `ref` when level increments by `+1` (`new_level == level + 1`, ignore erratic jumps!) OR on an explicit tune-switch cue from EITHER `io.speech(events)` (`"switch"`/`"new"`/`"change"`) OR VLM `STATE=CHANGE`!
-       - Trust `io.match_melody(window, ref, transpose=...)` directly — do NOT add brittle inter-note timing (`np.diff(t)`) rejection thresholds that drop valid matches on slight onset jitter or tempo shifts! NEVER latch a single-use `fired = True` flag for an entire level — a level contains MULTIPLE matching occurrences, so only enforce a short cooldown (~0.9s) and clear/advance the window after each match!
-       - For call-and-response / rhythm piano tasks: prefer `io.key_tap(key, hold_s=0.015)` over mouse clicks when keyboard shortcuts are labeled; treat BOTH `"Play"` AND `"Echo"` as active player-input turns (ALWAYS include `"Echo"` in any phase detector — only `"Listen"`/`"Partner"`/`"Watch"` is passive!), and ignore audio notes within `0.25s` of your own `key_tap` so you never echo yourself! During Echo turns, if wide horizontal timing lines (`w > 300`) descend toward the hit line, trigger the next queued note from your memorized partner phrase each time a horizontal line reaches the hit line!
+       - Use `mm = io.melody_matcher(length=5, transpose=False)`! Seed it once at startup with `mm.update(io.melody_notes(io.recent_notes(60.0)))`, then call `if mm.update(events): io.key_tap("space", hold_s=0.015)` every frame — it automatically deduplicates notes, acquires `ref`, **arms immediately** on the exact `length`-th note, matches exact or transposed intervals, handles multiple matches per level, and enforces cooldown!
+       - To detect level increments (`+1` only!) and tune-switch banners with `io.ask_vlm`, ALWAYS crop tightly to the **top header/banner strip `box=(0, 0, io.W, 170)`** (NEVER pass the full playfield `y >= 70` where beat counters or timers cause false level jumps!) and ask specifically: `"Read ONLY the 'Level X/5' text in the top bar and whether a tune-change/new-sample banner is shown. Reply L=<1-5> CHANGE=<yes|no>."` Also check `io.speech(events)` for `"switch"`/`"new"`/`"change"` and call `mm.reset(length=7, transpose=(level >= 3))`!
        - Every audio event's `event["t"]` is the exact onset timestamp on the same monotonic clock (`time.monotonic()`) as frame timestamps; when parsing spoken numeric offsets from ASR, handle common ASR homophones (`"to"/"too" -> 2` before plural nouns like `"pictures"/"items"`) and directional synonyms (`back/before/previous/earlier` vs `next/after/forward/ahead`).
    (f) For speech interruption: ALWAYS trust `io.classify_speech(text) == "stop"` directly on BOTH streaming partials (`final=False`) AND final events (it already handles persona names, other addressees, partial prefixes, negations like `"don't stop"`, quotes, and clipped place-name nouns — NEVER skip `final=False` or write custom `"stop" in text` checks, so stop latency stays `< 500 ms` with zero extra actions!).
-   (g) Continuous physical/drawing/3D control: always detect an on-screen cursor/gripper's live pixel position from the current frame. If a screen shows BOTH a 3D main view and a 2D orthographic top-down view, restrict object/cursor/bin tracking strictly to the 2D top-down view `box` (NEVER mix both views into one tracker!). When keyboard movement keys (`left/right/up/down/w/s`) exist alongside mouse dragging, prefer non-blocking 60Hz `io.hold([...])` combinations over blocking `io.drag(...)` every frame (and throttle any `io.drag` to `>= 0.2s` intervals). When drawing bridges/paths across terrain gaps, detect ground banks using broad contrast/luminance vs sky/water (NOT a single narrow cyan HSV hue!), draw ONE **straight flat line flush with the bank surface** (`y1 -> y2`, ZERO upward arch/bump that blocks walking!), handle gaps up to 500 px wide, and NEVER redraw over an already-bridged gap (keep a cooldown `>= 1.5s` and skip any gap within `120 px` of a recent bridge so ink is conserved!).
+   (g) Continuous physical/drawing/3D control: always detect an on-screen cursor/gripper's live pixel position from the current frame. If a screen shows BOTH a 3D main view and a 2D orthographic top-down view, restrict object/cursor/bin tracking strictly to the 2D top-down view `box` (NEVER mix both views into one tracker!). **NEVER** write zero-sleep `io.down(); io.move(); io.up()` (browser canvases ignore 0ms drags — always use `io.drag([(x1,y1),(x2,y2)], seconds=0.14)` for mouse drags!). Better yet, whenever keyboard movement keys (`left/right/up/down/w/s`) exist alongside mouse dragging, steer smoothly at 60Hz with `io.hold([...])` (zero blocking!). When drawing bridges/paths across terrain gaps, detect ground banks using broad contrast/luminance vs sky/water (NOT a single narrow cyan HSV hue!), draw ONE **straight flat line flush with the bank surface** (`y1 -> y2`, ZERO upward arch/bump that blocks walking!), handle gaps up to 500 px wide, and NEVER redraw over an already-bridged gap (keep a cooldown `>= 1.5s` and skip any gap within `120 px` of a recent bridge so ink is conserved!).
    (h) Fast Semantic Eye (`io.ask_vlm`) & UI word detection (`io.find_text`):
-       - **NEVER** use `io.ask_vlm` (~400 ms latency) when targets/cards have distinct pixel colors, headers, or geometry that pure OpenCV (`hsv_blobs`, `color_blobs`, `template_match`) can track at `< 10 ms`! Reserve `io.ask_vlm` strictly for semantic content pixels cannot distinguish (e.g., classifying cartoon animations during `"Ready"` before `"Play now"`, or reading a level number/tune-change banner). Ask ONLY for **short categorical labels or a single digit** — NEVER pixel bounding boxes!
-       - Use `io.find_text(rgb, [...], box=...)` ONLY on small, tight badge/header boxes — NEVER scan the full playfield or block audio note collection on text matches!
-   (i) Falling-note / rhythm lane tasks: detect ALL bright saturated foreground rectangles moving downward in the playfield regardless of hue (`S >= 50, V >= 120`, NOT a single narrow hue!) so cyan/blue, orange/yellow, and phase-shifted notes are all caught by one unified detector!
+       - **NEVER** use `io.ask_vlm` (~400 ms) or `io.find_text` when targets/cards have distinct pixel colors, tints, or geometry that `io.hsv_blobs` / `io.color_blobs` can track at `< 1 ms`! Reserve `io.ask_vlm` strictly for semantic content pixels cannot distinguish (e.g., classifying cartoon animations during preparation, or reading top-bar `"Level X/5"` / tune-change text in `(0, 0, io.W, 170)`). Ask ONLY for **short categorical labels or a single digit** — NEVER pixel bounding boxes!
+       - Use `io.find_text(rgb, [...], box=...)` ONLY on small, tight static badge/header boxes — NEVER scan the full playfield or moving cards, and NEVER block audio or falling-note loops on text matches!
+   (i) Falling-note / piano rhythm tasks: detect ALL bright saturated falling note rectangles in the playfield regardless of hue (`S >= 50, V >= 120`, NEVER gate falling colored notes on fragile `find_text` phase labels!). When mapping note `x` to piano keys, assign a narrow black key ONLY if `abs(x - black_x) <= 18` (otherwise nearest white key!), tap via `io.key_tap(key, hold_s=0.012)` the instant `b["bottom"] + max(2.0, tr["vy"]) >= hit_y`! During Echo/call-and-response turns, remember partner keys lit on the keyboard (ignoring keys within `0.25s` of your own `key_tap`) and detect descending wide horizontal timing bars using **low-saturation brightness** `io.hsv_blobs(rgb, (0, 0, 165), (179, 255, 255), ...)` (`w > 280, h <= 20`, `Slo=0` so white/gray bars are caught!).
 6. Keep running seamlessly across rounds, level transitions, listening phases, and brief pauses — **NEVER** write `"final results"` detection or call `io.done(...)` inside `control(io)`! The parent supervisor inspects the screen every 4 seconds and cleanly stops you when the task is truly finished. Keeping your loop running without termination boilerplate makes your code shorter, faster to generate, and immune to premature exits!
 7. Log brief progress every ~1.5 seconds with `io.log(...)`.
 8. Output ONLY raw Python code starting with `def control(io):` (inside one ```python block or plain code). No extra prose."""
@@ -179,23 +179,61 @@ def visual_diagnostics(frames: list[np.ndarray]) -> str:
     objs.sort(reverse=True)
     if objs:
         lines.append("Top salient foreground objects in playfield (area, center, box, median RGB, HSV):")
-        for area, cx, cy, lx, ty, bw, bh, rgb, hsv in objs[:12]:
+        shown = objs[:14]
+        lower_y = int(h * 0.72)
+        seen_ids = {id(o) for o in shown}
+        for o in objs[14:]:
+            if o[2] >= lower_y and id(o) not in seen_ids:
+                shown.append(o)
+                seen_ids.add(id(o))
+                if len(shown) >= 18:
+                    break
+        for area, cx, cy, lx, ty, bw, bh, rgb, hsv in shown:
             lines.append(f"  area={area} center=({cx},{cy}) box=({lx},{ty},{lx+bw},{ty+bh}) rgb={rgb} hsv={hsv}")
-    # Distinct saturated color bands present in playfield (exact OpenCV HSV H:0..179, S, V ranges)
+    # Also summarize salient pills/badges in top header strip (y < 85) so level/status crops stay tight
+    hdr_h = min(85, h // 4)
+    if hdr_h >= 24:
+        hdr = cur[:hdr_h, :]
+        hdr_bg = tuple(int(v) for v in np.median(hdr[::2, ::4].reshape(-1, 3), axis=0))
+        hdr_diff = np.abs(hdr.astype(np.int16) - np.array(hdr_bg, dtype=np.int16)).max(axis=2)
+        hdr_mask = (hdr_diff > 32).astype(np.uint8) * 255
+        nh, _, sh, ch = cv2.connectedComponentsWithStats(hdr_mask, connectivity=8)
+        hpills = []
+        for i in range(1, nh):
+            area = int(sh[i, cv2.CC_STAT_AREA])
+            if area < 40 or area > (w * hdr_h) * 0.5:
+                continue
+            lx, ty, bw, bh, _ = sh[i].tolist()
+            patch = hdr[ty : ty + bh, lx : lx + bw]
+            pmask = hdr_mask[ty : ty + bh, lx : lx + bw] > 0
+            fg_px = patch[pmask]
+            med_rgb = tuple(int(v) for v in np.median(fg_px, axis=0)) if fg_px.size else hdr_bg
+            hpills.append((area, lx, ty, lx + bw, ty + bh, med_rgb, _rgb_to_hsv_tuple(med_rgb)))
+        hpills.sort(reverse=True)
+        if hpills:
+            lines.append(
+                "Top header bar (y<85) salient badges: "
+                + "; ".join(f"box=({lx},{ty},{rx},{by}) rgb={rgb} hsv={hsv}" for _, lx, ty, rx, by, rgb, hsv in hpills[:6])
+            )
+    # Distinct colored HSV bands in playfield (both vivid S>=75 and pastel/tinted cards S=20..74, V>=120)
     hsv_field = cv2.cvtColor(field[::2, ::2], cv2.COLOR_RGB2HSV)
-    sat_mask = (hsv_field[:, :, 1] >= 75) & (hsv_field[:, :, 2] >= 65)
-    if int(sat_mask.sum()) >= 25:
-        hs = hsv_field[:, :, 0][sat_mask]
-        ss = hsv_field[:, :, 1][sat_mask]
-        vs = hsv_field[:, :, 2][sat_mask]
+    for label, smask in (
+        ("Playfield vivid HSV clusters", (hsv_field[:, :, 1] >= 75) & (hsv_field[:, :, 2] >= 65)),
+        ("Playfield pastel/tinted HSV clusters", (hsv_field[:, :, 1] >= 20) & (hsv_field[:, :, 1] < 75) & (hsv_field[:, :, 2] >= 120)),
+    ):
+        if int(smask.sum()) < 25:
+            continue
+        hs = hsv_field[:, :, 0][smask]
+        ss = hsv_field[:, :, 1][smask]
+        vs = hsv_field[:, :, 2][smask]
         bins: dict[int, list[int]] = {}
         for idx in range(len(hs)):
-            b = int(hs[idx]) // 15  # 12 hue buckets of 15 deg
+            b = int(hs[idx]) // 15
             bins.setdefault(b, []).append(idx)
         top_bins = sorted(bins.items(), key=lambda kv: -len(kv[1]))[:6]
         pal = []
         for b, idxs in top_bins:
-            if len(idxs) < 20:
+            if len(idxs) < 25:
                 continue
             arr_i = np.array(idxs)
             bh = hs[arr_i]
@@ -207,7 +245,7 @@ def visual_diagnostics(frames: list[np.ndarray]) -> str:
                 f"V={int(np.percentile(bv,10))}..{int(np.percentile(bv,90))} (px~{len(idxs)*4})"
             )
         if pal:
-            lines.append("Playfield saturated HSV color clusters: " + "; ".join(pal))
+            lines.append(f"{label}: " + "; ".join(pal))
     return "\n".join(lines)
 
 

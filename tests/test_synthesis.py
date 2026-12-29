@@ -694,6 +694,107 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res, "filled")
         self.assertEqual(typed, ["6492\t229"])
 
+    def test_v23_full_occlusion_tracking_melody_matcher_and_pastel_diag(self):
+        with tempfile.TemporaryDirectory() as d:
+            fpath = str(Path(d) / "frames.bin")
+            w = ring.SharedFrameWriter(fpath, 1280, 720)
+            rgb = np.full((720, 1280, 3), 24, dtype=np.uint8)
+            # Top header badge + pastel lavender card (S~35, V~235)
+            rgb[15:55, 30:170] = (230, 230, 240)
+            rgb[240:340, 200:460] = (210, 200, 240)
+            w.write(rgb, 1.0)
+            diag = code_brain.visual_diagnostics([rgb])
+            self.assertIn("Top header bar (y<85)", diag)
+            self.assertIn("pastel/tinted HSV clusters", diag)
+
+            rd = ring.SharedFrameReader(fpath)
+            io_obj = controller_worker.IO(rd)
+
+            # 1) 7 objects performing 6 curved swaps WITH 1.0x full occlusion (NOT oversized!)
+            xs = [220.0 + i * 130.0 for i in range(7)]
+            ys = [400.0] * 7
+            blobs0 = [{"x": xs[i], "y": ys[i], "w": 60, "h": 80, "area": 4200} for i in range(7)]
+            tracks = io_obj.track_blobs([], blobs0)
+            target_idx = 2
+            target_id = tracks[target_idx]["id"]
+            order = list(range(7))  # tracks[slot] -> original object index
+            swaps = [(2, 3), (3, 1), (1, 5), (5, 0), (0, 6), (6, 4)]
+            for a, b in swaps:
+                xa, xb = xs[a], xs[b]
+                steps = 16
+                for s in range(1, steps + 1):
+                    frac = s / float(steps)
+                    cur_x_a = xa + (xb - xa) * frac
+                    cur_x_b = xb + (xa - xb) * frac
+                    cur_y_a = 400.0 - 40.0 * math.sin(math.pi * frac)
+                    cur_y_b = 400.0 + 40.0 * math.sin(math.pi * frac)
+                    cur_blobs = []
+                    # Simulate 1.0x complete 2D occlusion around midpoint (steps 7..9): only ONE 1.05x blob!
+                    occluded = abs(cur_x_a - cur_x_b) < 42.0
+                    for idx in range(7):
+                        if idx == a:
+                            cur_blobs.append({
+                                "x": (cur_x_a + cur_x_b) / 2.0 if occluded else cur_x_a,
+                                "y": 400.0 if occluded else cur_y_a,
+                                "w": 64 if occluded else 60,
+                                "h": 82 if occluded else 80,
+                                "area": 4400 if occluded else 4200,
+                            })
+                        elif idx == b:
+                            if not occluded:
+                                cur_blobs.append({"x": cur_x_b, "y": cur_y_b, "w": 60, "h": 80, "area": 4200})
+                        else:
+                            cur_blobs.append({"x": xs[idx], "y": ys[idx], "w": 60, "h": 80, "area": 4200})
+                    tracks = io_obj.track_blobs(tracks, cur_blobs, max_dist=160.0)
+                    if s == 4:
+                        self.assertGreater(max(tr["speed_s"] for tr in tracks), 65.0)
+                order[a], order[b] = order[b], order[a]
+            final_slot = order.index(target_idx)
+            matched = min(tracks, key=lambda tr: abs(tr["x"] - xs[final_slot]))
+            self.assertEqual(matched["id"], target_id)
+
+            # 2) MelodyMatcher: instant arming on 5th note without waiting for silence gap,
+            # multiple matches with cooldown, transposition after reset(length=7, transpose=True)!
+            mm = io_obj.melody_matcher(length=5, transpose=False, gap_s=1.2, cooldown_s=0.9)
+            ref5 = [64, 67, 69, 67, 71]
+            t = 1.0
+            for m in ref5:
+                self.assertFalse(mm.update([{"t": t, "midi": m, "rms": 0.15}], now=t))
+                t += 0.30
+            self.assertTrue(mm.armed)
+            # Immediate matching burst only 0.6s later (NO 1.2s pause needed!)
+            t += 0.60
+            fired = False
+            for m in ref5:
+                fired = mm.update([{"t": t, "midi": m, "rms": 0.15}], now=t) or fired
+                t += 0.25
+            self.assertTrue(fired)
+            # Non-matching burst -> False
+            t += 1.5
+            fired2 = False
+            for m in [64, 67, 70, 67, 71]:
+                fired2 = mm.update([{"t": t, "midi": m, "rms": 0.15}], now=t) or fired2
+                t += 0.25
+            self.assertFalse(fired2)
+            # Reset to 7-note transposed level
+            mm.reset(length=7, transpose=True)
+            self.assertFalse(mm.armed)
+            ref7 = [60, 62, 64, 65, 67, 65, 64]
+            t += 2.0
+            for m in ref7:
+                self.assertFalse(mm.update([{"t": t, "midi": m, "rms": 0.15}], now=t))
+                t += 0.20
+            self.assertTrue(mm.armed)
+            # Transposed up by +3 semitones -> True!
+            t += 1.1
+            fired3 = False
+            for m in [x + 3 for x in ref7]:
+                fired3 = mm.update([{"t": t, "midi": m, "rms": 0.15}], now=t) or fired3
+                t += 0.12
+            self.assertTrue(fired3)
+            rd.close()
+            w.close()
+
 
 if __name__ == "__main__":
     unittest.main()

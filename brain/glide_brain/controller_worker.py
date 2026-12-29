@@ -150,6 +150,17 @@ class IO:
         self._vlm_seq = 0
         self._vlm_reader_started = False
 
+    def melody_matcher(
+        self,
+        length: int = 5,
+        *,
+        transpose: bool = False,
+        gap_s: float = 1.2,
+        cooldown_s: float = 0.9,
+    ) -> "MelodyMatcher":
+        """Create a stateful streaming melody reference + live matcher (exact or transposition-invariant)."""
+        return MelodyMatcher(self, length=length, transpose=transpose, gap_s=gap_s, cooldown_s=cooldown_s)
+
     # -- Sensors -----------------------------------------------------------
 
     def audio(self) -> list[dict]:
@@ -299,7 +310,8 @@ class IO:
         max_dist: float = 160.0,
         max_missed: int = 14,
     ) -> list[dict]:
-        """Constant-velocity multi-object tracker with optimal minimum-cost assignment across swaps/crossings."""
+        """Constant-velocity multi-object tracker with optimal minimum-cost assignment and occlusion coasting."""
+        now = time.monotonic()
         if not tracks:
             out = []
             for b in sorted(blobs, key=lambda q: (q["x"], q["y"])):
@@ -308,14 +320,15 @@ class IO:
                 out.append({
                     "id": tid, "x": float(b["x"]), "y": float(b["y"]),
                     "vx": 0.0, "vy": 0.0, "speed": 0.0,
+                    "vx_s": 0.0, "vy_s": 0.0, "speed_s": 0.0, "t": now,
                     "area": int(b.get("area", 0)), "missed": 0, "blob": b,
                 })
             return out
 
         preds = [(tr["x"] + tr.get("vx", 0.0), tr["y"] + tr.get("vy", 0.0)) for tr in tracks]
-        # When fewer blobs are detected than active tracks, omit abnormally large merged blobs
-        # (two crossing objects temporarily overlapping into one contour) so both tracks coast
-        # smoothly by constant velocity through the 2-3 frame overlap without flipping IDs.
+        # When fewer blobs are detected than active tracks, omit merged/occluded blobs (either
+        # oversized OR lying within overlap range of >=2 predicted tracks, which catches 1.0x
+        # full 2D occlusion!) so crossing tracks coast smoothly by constant velocity without flipping IDs.
         active_areas = sorted(tr.get("area", 0) for tr in tracks if tr.get("missed", 0) == 0 and tr.get("area", 0) > 0)
         active_ws = sorted(
             int((tr.get("blob") or {}).get("w", 0))
@@ -324,12 +337,18 @@ class IO:
         )
         med_area = active_areas[len(active_areas) // 2] if len(active_areas) >= 2 else 0
         med_w = active_ws[len(active_ws) // 2] if len(active_ws) >= 2 else 0
+        ambig_r = max(med_w * 1.15, 55.0) if med_w > 0 else 55.0
         match_blobs = blobs
-        if len(blobs) < len(tracks) and med_area > 0:
-            filtered = [
-                b for b in blobs
-                if not (int(b.get("area", 0)) > med_area * 1.55 or (med_w > 0 and int(b.get("w", 0)) > med_w * 1.48))
-            ]
+        if len(blobs) < len(tracks) and (med_area > 0 or len(tracks) >= 2):
+            filtered = []
+            for b in blobs:
+                oversized = (med_area > 0 and int(b.get("area", 0)) > med_area * 1.38) or (
+                    med_w > 0 and int(b.get("w", 0)) > med_w * 1.35
+                )
+                near_preds = sum(1 for px, py in preds if math.hypot(b["x"] - px, b["y"] - py) <= ambig_r)
+                if oversized or near_preds >= 2:
+                    continue
+                filtered.append(b)
             if filtered or len(blobs) <= 2:
                 match_blobs = filtered
         nt, nb = len(tracks), len(match_blobs)
@@ -337,6 +356,7 @@ class IO:
         matched_b: set[int] = set()
 
         if nt > 0 and nb > 0:
+            gates = [max_dist * (1.0 + 0.12 * min(int(tr.get("missed", 0)), 6)) for tr in tracks]
             cost = [
                 [math.hypot(match_blobs[j]["x"] - preds[i][0], match_blobs[j]["y"] - preds[i][1]) for j in range(nb)]
                 for i in range(nt)
@@ -347,13 +367,13 @@ class IO:
                 best_pairs: list[tuple[int, int]] = []
                 if nt <= nb:
                     for perm in itertools.permutations(range(nb), nt):
-                        pairs = [(i, perm[i]) for i in range(nt) if cost[i][perm[i]] <= max_dist]
+                        pairs = [(i, perm[i]) for i in range(nt) if cost[i][perm[i]] <= gates[i]]
                         sc = (len(pairs), -sum(cost[i][j] for i, j in pairs))
                         if sc > best_score:
                             best_score, best_pairs = sc, pairs
                 else:
                     for perm in itertools.permutations(range(nt), nb):
-                        pairs = [(perm[j], j) for j in range(nb) if cost[perm[j]][j] <= max_dist]
+                        pairs = [(perm[j], j) for j in range(nb) if cost[perm[j]][j] <= gates[perm[j]]]
                         sc = (len(pairs), -sum(cost[i][j] for i, j in pairs))
                         if sc > best_score:
                             best_score, best_pairs = sc, pairs
@@ -361,7 +381,7 @@ class IO:
                     matched_t[i] = j
                     matched_b.add(j)
             else:
-                edges = sorted((cost[i][j], i, j) for i in range(nt) for j in range(nb) if cost[i][j] <= max_dist)
+                edges = sorted((cost[i][j], i, j) for i in range(nt) for j in range(nb) if cost[i][j] <= gates[i])
                 for _, i, j in edges:
                     if i not in matched_t and j not in matched_b:
                         matched_t[i] = j
@@ -369,6 +389,7 @@ class IO:
 
         next_tracks: list[dict] = []
         for i, tr in enumerate(tracks):
+            dt = max(0.008, min(0.25, now - float(tr.get("t", now))))
             if i in matched_t:
                 b = match_blobs[matched_t[i]]
                 nx, ny = float(b["x"]), float(b["y"])
@@ -379,19 +400,25 @@ class IO:
                 else:
                     vx = 0.75 * dx + 0.25 * pvx
                     vy = 0.75 * dy + 0.25 * pvy
+                vx_s, vy_s = vx / dt, vy / dt
                 next_tracks.append({
                     "id": tr["id"], "x": nx, "y": ny, "vx": vx, "vy": vy,
-                    "speed": math.hypot(vx, vy), "area": int(b.get("area", 0)),
-                    "missed": 0, "blob": b,
+                    "speed": math.hypot(vx, vy),
+                    "vx_s": vx_s, "vy_s": vy_s, "speed_s": math.hypot(vx_s, vy_s), "t": now,
+                    "area": int(b.get("area", 0)), "missed": 0, "blob": b,
                 })
             elif tr.get("missed", 0) + 1 <= max_missed:
-                nx = max(0.0, min(float(self.W - 1), tr["x"] + tr.get("vx", 0.0) * 0.92))
-                ny = max(0.0, min(float(self.H - 1), tr["y"] + tr.get("vy", 0.0) * 0.92))
+                m_next = tr.get("missed", 0) + 1
+                damp = 0.98 if m_next <= 6 else 0.88
+                nvx, nvy = tr.get("vx", 0.0) * damp, tr.get("vy", 0.0) * damp
+                nx = max(0.0, min(float(self.W - 1), tr["x"] + tr.get("vx", 0.0)))
+                ny = max(0.0, min(float(self.H - 1), tr["y"] + tr.get("vy", 0.0)))
+                vx_s, vy_s = nvx / dt, nvy / dt
                 next_tracks.append({
-                    **tr, "x": nx, "y": ny,
-                    "vx": tr.get("vx", 0.0) * 0.92, "vy": tr.get("vy", 0.0) * 0.92,
-                    "speed": math.hypot(tr.get("vx", 0.0), tr.get("vy", 0.0)) * 0.92,
-                    "missed": tr.get("missed", 0) + 1,
+                    **tr, "x": nx, "y": ny, "vx": nvx, "vy": nvy,
+                    "speed": math.hypot(nvx, nvy),
+                    "vx_s": vx_s, "vy_s": vy_s, "speed_s": math.hypot(vx_s, vy_s), "t": now,
+                    "missed": m_next,
                 })
 
         for j, b in enumerate(match_blobs):
@@ -401,6 +428,7 @@ class IO:
                 next_tracks.append({
                     "id": tid, "x": float(b["x"]), "y": float(b["y"]),
                     "vx": 0.0, "vy": 0.0, "speed": 0.0,
+                    "vx_s": 0.0, "vy_s": 0.0, "speed_s": 0.0, "t": now,
                     "area": int(b.get("area", 0)), "missed": 0, "blob": b,
                 })
         return next_tracks
@@ -783,6 +811,83 @@ class IO:
     def done(self, reason: str = "completed") -> None:
         self.log(f"DONE: {reason}")
         raise SystemExit(0)
+
+
+class MelodyMatcher:
+    """General streaming melody reference acquirer and live exact/transposed matcher."""
+
+    def __init__(
+        self,
+        io_obj: IO,
+        *,
+        length: int = 5,
+        transpose: bool = False,
+        gap_s: float = 1.2,
+        cooldown_s: float = 0.9,
+    ) -> None:
+        self._io = io_obj
+        self.length = max(2, int(length))
+        self.transpose = bool(transpose)
+        self.gap_s = float(gap_s)
+        self.cooldown_s = float(cooldown_s)
+        self.ref: list[dict] = []
+        self.window: list[dict] = []
+        self.armed = False
+        self.matches = 0
+        self._last_t = -1e9
+        self._last_fire = -1e9
+
+    def reset(self, *, length: int | None = None, transpose: bool | None = None) -> None:
+        if length is not None:
+            self.length = max(2, int(length))
+        if transpose is not None:
+            self.transpose = bool(transpose)
+        self.ref = []
+        self.window = []
+        self.armed = False
+
+    def update(self, events_or_notes: list[dict], *, now: float | None = None) -> bool:
+        """Feed live audio events or filtered notes; returns True on the exact tick a match completes."""
+        if not events_or_notes:
+            return False
+        notes = (
+            self._io.melody_notes(events_or_notes)
+            if isinstance(events_or_notes[0], dict) and "kind" in events_or_notes[0]
+            else list(events_or_notes)
+        )
+        if not notes:
+            return False
+        notes.sort(key=lambda n: float(n.get("t", 0.0)))
+        cur_now = time.monotonic() if now is None else float(now)
+        matched = False
+        for n in notes:
+            t = float(n.get("t", 0.0))
+            if t <= self._last_t + 1e-6:
+                continue
+            gap = t - self._last_t if self._last_t > -1e8 else 0.0
+            self._last_t = t
+            if not self.armed:
+                if gap > self.gap_s and 0 < len(self.ref) < self.length:
+                    self.ref = []
+                self.ref.append(n)
+                if len(self.ref) >= self.length:
+                    self.ref = self.ref[: self.length]
+                    self.armed = True
+                    self.window = []
+                continue
+            self.window.append(n)
+            if len(self.window) > self.length:
+                self.window = self.window[-self.length :]
+            if (
+                len(self.window) == self.length
+                and (cur_now - self._last_fire) >= self.cooldown_s
+                and self._io.match_melody(self.window, self.ref, transpose=self.transpose)
+            ):
+                self._last_fire = cur_now
+                self.matches += 1
+                self.window = []
+                matched = True
+        return matched
 
 
 def _apply_seccomp() -> None:
