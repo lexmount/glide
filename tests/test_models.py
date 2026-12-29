@@ -1,0 +1,425 @@
+"""Settings, places and turns, without a Mac or a model.
+
+    brain/.venv/bin/python -m unittest discover -s tests"""
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "brain"))
+from glide_brain import asr, captions, config, llm, places, realtime  # noqa: E402
+from glide_brain.agent import fmt_obs  # noqa: E402
+from glide_brain.llm import LLM, parse_json  # noqa: E402
+from glide_brain.realtime import UNREACHABLE, RealtimeFront  # noqa: E402
+
+SHOT = {"width": 1280, "height": 800, "pt_per_px": 1.0, "origin_x": 0, "origin_y": 0, "image": ""}
+
+
+class Settings(unittest.TestCase):
+    def load(self, conf="", personal=None, packaged=None):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "glide.conf").write_text(conf)
+            (d / "config.json").write_text(json.dumps(personal or {}))
+            env = {}
+            if packaged is not None:
+                (d / "packaged.conf").write_text(packaged)
+                env["GLIDE_BUNDLED_CONF"] = str(d / "packaged.conf")
+            with mock.patch.object(config, "CONF_PATH", d / "glide.conf"), mock.patch.object(config, "CONFIG_PATH", d / "config.json"), \
+                    mock.patch.dict(os.environ, env):
+                return config.load(), config.conf()
+
+    def test_default_is_unchanged(self):
+        cfg, _ = self.load()
+        for role, spec in config.DEFAULTS.items():
+            self.assertEqual(cfg[role], spec)
+
+    def test_volcano_needs_no_other_provider(self):
+        # The team conf names the usual models one by one; the set replaces them.
+        cfg, _ = self.load('models = "volcano"\n[planner]\nmodel = "qwen3.8-flash"\nbase_url = "https://x/v1"\nkey = "K"\n')
+        for role in config.ROLES:
+            self.assertTrue(cfg[role]["model"].startswith("doubao-"), role)
+            self.assertEqual(cfg[role]["key"], "ARK_API_KEY")
+            self.assertIn("volces.com", cfg[role]["base_url"])
+        self.assertEqual(cfg["realtime"]["model"], "")
+        self.assertEqual(cfg["reflex"]["check_s"], 4)
+
+    def test_provider_set_and_personal_settings(self):
+        conf = 'models = "volcano"\n[providers.volcano]\nbase_url = "https://gw/v1"\n[sets.mine.precise]\nprovider = "volcano"\nmodel = "m1"\n'
+        cfg, _ = self.load(conf)
+        self.assertEqual((cfg["precise"]["base_url"], cfg["precise"]["key"]), ("https://gw/v1", "ARK_API_KEY"))
+        # What was set for another model does not leak into the set; a set is adjusted in its own table.
+        cfg, _ = self.load(conf, {"models": "mine", "precise": {"extra": {"a": 1}}, "vision": {"model": "v"}})
+        self.assertEqual((cfg["precise"]["model"], cfg["precise"].get("extra"), cfg["vision"]["model"]), ("m1", None, "v"))
+        cfg, _ = self.load(conf, {"sets": {"volcano": {"precise": {"model": "m2"}}}})
+        self.assertEqual((cfg["precise"]["model"], cfg["precise"]["coords"]), ("m2", "point"))
+        with self.assertRaises(ValueError):
+            self.load('models = "nope"')
+
+    def test_own_conf_wins_over_the_packaged_one(self):
+        _, c = self.load('[keys]\nA = "mine"\n', packaged='[keys]\nA = "theirs"\nB = "theirs"\n')
+        self.assertEqual(c["keys"], {"A": "mine", "B": "theirs"})
+
+
+class Places(unittest.TestCase):
+    POINT = {"coords": "point"}
+
+    def test_every_rewording_finds_its_place(self):
+        for a, _ in places.POINT:
+            self.assertEqual(RealtimeFront.DRIVE_PROMPT.count(a), 1, a)
+        said = places.reword(RealtimeFront.DRIVE_PROMPT, self.POINT)
+        self.assertNotIn("x,y", said)
+        self.assertNotIn('"x"', said)
+        self.assertNotIn("像素坐标", said)
+        self.assertEqual(places.reword(RealtimeFront.DRIVE_PROMPT, {}), RealtimeFront.DRIVE_PROMPT)
+
+    def test_to_pixels(self):
+        f = lambda a: places.to_pixels(a, SHOT)  # noqa: E731
+        self.assertEqual(f({"type": "click", "at": "<point>250 500</point>"}), {"type": "click", "x": 320, "y": 400})
+        self.assertEqual(f({"type": "click", "at": [250, 500]}), {"type": "click", "x": 320, "y": 400})
+        self.assertEqual(f({"type": "click", "x": 250, "y": 500}), {"type": "click", "x": 320, "y": 400})
+        self.assertEqual(f({"type": "click", "id": 3, "at": "<point>1 1</point>"}), {"type": "click", "id": 3})
+        self.assertEqual(f({"type": "drag", "path": ["<point>0 0</point>", [1000, 1000]]})["path"], [[0, 0], [1280, 800]])
+        self.assertEqual(f({"type": "draw", "strokes": [{"ellipse": ["<point>0 0</point>", "<point>500 500</point>"]}]})["strokes"],
+                         [{"ellipse": [320, 200, 320, 200]}])
+        self.assertEqual(f({"type": "repeat", "do": {"type": "click", "at": "<point>500 500</point>"}})["do"], {"type": "click", "x": 640, "y": 400})
+        self.assertEqual(f({"type": "scroll", "id": 2, "dir": "down", "lines": 5}), {"type": "scroll", "id": 2, "dy": -5})
+        self.assertEqual(f({"type": "scroll", "dir": "up"}), {"type": "scroll", "dy": 5})
+        self.assertEqual(f({"type": "scroll", "dy": -5}), {"type": "scroll", "dy": -5})
+        self.assertEqual(f({"type": "key", "combo": "esc"}), {"type": "key", "combo": "esc"})
+        for a in ({"type": "click", "at": "<point>250 500</point>"}, {"type": "drag", "path": ["<point>0 0</point>", "<point>1000 1000</point>"]}):
+            self.assertEqual(places.as_told(f(a), SHOT, self.POINT), a)
+
+    def test_list_is_on_the_same_scale(self):
+        obs = {"elements": [{"id": 1, "role": "按钮", "name": "好", "x": 640, "y": 400}]}
+        self.assertIn("@640,400", fmt_obs(obs, SHOT))
+        self.assertIn("@500,500", fmt_obs(obs, SHOT, scaled=True))
+
+
+class Replies(unittest.TestCase):
+    def test_actions_survive_a_slip(self):
+        acts = {"actions": [{"type": "click", "id": 19}]}
+        self.assertEqual(parse_json('{"memo": "click the ">" button", "actions": [{"type": "click", "id": 19}]}'), acts)
+        self.assertEqual(parse_json('{"memo": "a\nb", "actions": []}'), {"memo": "a\nb", "actions": []})
+        self.assertEqual(parse_json('{"actions": [{"type": "click", "id": 19}]'), acts)  # a bracket short
+        self.assertEqual(parse_json('{"actions": []}{"actions": [{"type": "click", "id": 19}]}'), acts)  # said twice
+        self.assertIsNone(parse_json('{"actions": [{"type": "click", "x": 245 295}]}'))
+        self.assertEqual(parse_json('{"actions": [{"type": "click", "id": 19}, {"wait": "ms": 300}, {"type": "click", "id": 2}]}'), acts)
+
+
+class Looks(unittest.IsolatedAsyncioTestCase):
+    async def test_slips_in_the_list_of_actions(self):
+        cfg = json.loads(json.dumps(config.DEFAULTS))
+        f = RealtimeFront(cfg, Hands(), lambda m: None)
+
+        async def act(*a, **k):
+            return {"actions": [{"memo": "note", "think": True}, {"type": "click", "id": "3"}, {"type": "type", "id": 3, "text": "x"},
+                                {"wait": 300}, "?", {"type": "click", "id": 5}]}
+        f.precise.act = act
+        self.assertEqual(await f._think("g"), [{"type": "type", "id": 3, "text": "x"}, {"type": "wait", "ms": 300}, {"type": "click", "id": 5}])
+        self.assertEqual((f.memo, f.think), ("note", True))
+
+
+class Listening(unittest.IsolatedAsyncioTestCase):
+    async def test_a_word_said_before_the_last_text_came_is_not_lost(self):
+        made, heard = [], []
+
+        class Fake:
+            error, ended_ms = None, 0
+
+            def __init__(self, cfg, corpus, on_partial, on_final):
+                self.on_partial, self.on_final, self.got = on_partial, on_final, b""
+                made.append(self)
+
+            def start(self):
+                return self
+
+            def feed(self, pcm):
+                self.got += pcm
+
+            def end(self):
+                pass
+
+            async def wait(self, timeout=0):
+                await asyncio.sleep(10)
+        with mock.patch.object(asr, "Stream", Fake):
+            li = asr.Listener({}, dict, lambda: None, lambda t: None, heard.append)
+            li.start()
+            li.feed(b"\1" * 32 * 1000)  # a sentence of one second
+            li.feed(b"\0" * 32 * 700)
+            li.feed(b"\2" * 32 * 300)  # and a word right after it
+            made[0].ended_ms = 1000
+            made[0].on_final("one")
+            made[0].on_final("two")  # the old session finds the word too: once is enough
+            li.feed(b"\3" * 32)
+            made[1].on_final("two")
+            self.assertEqual(heard, ["one", "two"])
+            self.assertEqual(made[1].got, b"\0" * 32 * 500 + b"\2" * 32 * 300 + b"\3" * 32)
+            self.assertEqual(made[2].got, b"")  # no end known: nothing is heard twice
+            li.stop()
+
+
+class Typed(unittest.IsolatedAsyncioTestCase):
+    async def test_goes_straight_to_the_strong_model(self):
+        cfg = json.loads(json.dumps(config.DEFAULTS))
+        cfg["realtime"].update(speak=False)
+        f, goals = RealtimeFront(cfg, Hands(), lambda m: None), []
+
+        async def drive(goal, turn0, first=None):
+            goals.append(goal)
+            return "ok", True
+        f._drive, f.ws = drive, object()
+        f.submit("write a poem")
+        await asyncio.sleep(0.2)
+        self.assertEqual(goals, ["write a poem"])
+        sent = [json.loads(f.outbox.get_nowait())["type"] for _ in range(f.outbox.qsize())]
+        self.assertNotIn("response.create", sent)
+        self.assertIn("conversation.item.create", sent)  # but it knows of it, for what is said next
+
+
+class Claims(unittest.IsolatedAsyncioTestCase):
+    async def test_nothing_done_is_not_done(self):
+        for say, looks in (("已删除 Rosella 的邮件", 2), ("Deleted the email", 2), ("第一条是苹果", 1), ("The first one is red", 1)):
+            f = RealtimeFront(json.loads(json.dumps(config.DEFAULTS)), Hands(), lambda m: None)
+            f.request, n = "x", []
+
+            async def think(goal, *a, **k):
+                n.append(1)
+                return [{"type": "done", "say": say if len(n) == 1 else "原本就没有这封邮件"}]
+            f._think_fresh = think
+            await f._drive("x", 0)
+            self.assertEqual(len(n), looks, say)
+
+
+class Overheard(unittest.IsolatedAsyncioTestCase):
+    async def test_talk_in_the_room_is_not_dictation(self):
+        for kind, acted in (("chat", 0), ("command", 1)):
+            f = RealtimeFront(json.loads(json.dumps(config.DEFAULTS)), Hands(), lambda m: None)
+
+            async def judge(*a):
+                return kind
+
+            async def perform(op, irreversible=False):
+                done.append(op)
+                return True, "ok", False
+            done, f._perform = [], perform
+            f.by_voice, f.said, f.task_open = True, "x", True
+            with mock.patch.object(realtime, "intent", judge):
+                f._judge("x")
+                await f._execute([{"name": "type_text", "call_id": "1", "arguments": '{"text": "x"}'},
+                                  {"name": "done", "call_id": "2", "arguments": '{"say": "好了"}'}], "")
+            self.assertEqual(len(done), acted, kind)
+
+
+class Voice(unittest.IsolatedAsyncioTestCase):
+    def front(self, caption=""):
+        f = RealtimeFront(json.loads(json.dumps(config.DEFAULTS)), Hands(), lambda m: None, caption=lambda: caption)
+        f.by_voice, f.task_open = True, True
+        return f
+
+    async def test_stop_needs_no_model(self):
+        for said, asked in (("停下", 0), ("停一下。", 0), ("停车场在哪", 1)):
+            f, n = self.front(said), []
+
+            async def ask():
+                n.append(1)
+            f._ask_when_free, f.caption_at, f.request = ask, 1.0, "写诗"
+            f._judge = f._head_start = lambda *a: None
+            await f._respond(None)
+            self.assertEqual((len(n), f.task_open), (asked, bool(asked)), said)
+
+    async def test_a_sentence_the_session_missed_is_judged_too(self):
+        for kind, sent in (("chat", 0), ("command", 1)):
+            f, n = self.front(), []
+
+            async def judge(*a):
+                return kind
+
+            async def submit(text, t):
+                n.append(text)
+
+            f._submit_text, f.ws, f.t_connected, f.t_halt = submit, object(), -100.0, -100.0
+            f.t_commit, f.t_speech_start, f.t_stop = -100.0, -1.0, 0.0
+            with mock.patch.object(realtime, "intent", judge):
+                f.heard("今天好累")
+                await asyncio.sleep(1.5)
+            self.assertEqual(len(n), sent, kind)
+
+    async def test_the_request_itself_is_not_typed(self):
+        for text, typed in (("在便签里写一首八行的诗", 0), ("春天来了", 1)):
+            f, ops, more = self.front(), [], []
+
+            async def perform(op, irreversible=False):
+                ops.append(op)
+                return True, "ok", False
+
+            async def take_over(goal, first=None):
+                more.append(goal)
+            f._perform, f._take_over, f.request, f.said, f.hint = perform, take_over, "在便签里写首八行诗。", "在便签里写首八行诗。", "在便签里写一首八行的诗"
+            await f._execute([{"name": "type_text", "call_id": "1", "arguments": json.dumps({"text": text})}], "")
+            self.assertEqual((len(ops), len(more)), (typed, 1), text)
+
+
+class Rambling(unittest.IsolatedAsyncioTestCase):
+    async def test_asked_again_with_thinking(self):
+        m = LLM({"model": "m", "key": "K", "base_url": "http://x", "api": "chat", "think_extra": {"thinking": "on"}})
+        bodies = []
+
+        async def stream(body, started):
+            bodies.append(body)
+            started.set()
+            return (None, {}, "thinks aloud instead of answering", False) if len(bodies) == 1 else ({"actions": []}, {}, "", False)
+        m._stream = stream
+        self.assertEqual(await m.act("s", "t", None), {"actions": []})
+        self.assertNotIn("thinking", bodies[0])
+        self.assertEqual((bodies[1]["thinking"], bodies[1]["max_tokens"]), ("on", 6000))
+
+    async def test_thinking_has_an_end(self):
+        for effort in (None, "medium"):  # after thinking aloud, and when thinking from the start
+            spec = {"model": "m", "key": "K", "base_url": "http://x", "api": "chat", "extra": {"thinking": "off"}, "think_extra": {"thinking": "on"}}
+            llm_, bodies = LLM(spec), []
+
+            async def stream(body, started):
+                bodies.append(body)
+                if body["thinking"] == "on":
+                    started.set()
+                    await asyncio.sleep(60)
+                return (None, {}, "thinks aloud instead of answering", False) if len(bodies) == 1 else ({"actions": []}, {}, "", False)
+            llm_._stream = stream
+            with mock.patch.object(llm, "THINK_S", 0.05):
+                self.assertEqual(await llm_.act("s", "t", None, effort=effort), {"actions": []})
+            self.assertEqual([b["thinking"] for b in bodies], ["on", "off"] if effort else ["off", "on", "off"])
+            self.assertIn("不要再推理了", bodies[-1]["messages"][-1]["content"])
+
+
+class Hands:
+    def __init__(self):
+        self.states = []
+
+    async def observe(self, **k):
+        return {"app": "TextEdit", "window": "w", "pid": 7, "elements": [], "apps": []}
+
+    async def call(self, path, body=None):
+        return {"pid": 7, "apps": ["TextEdit"], "own_pid": 1}
+
+    async def act(self, op):
+        return {"ok": True}
+
+    async def status(self, state, text=None, steps=None):
+        self.states.append(state)
+
+
+class Turns(unittest.IsolatedAsyncioTestCase):
+    """The front without a realtime model: who gets to interrupt, stop and start."""
+
+    async def asyncSetUp(self):
+        cfg = json.loads(json.dumps(config.DEFAULTS))
+        cfg["realtime"].update(model="", speak=False, stream=False, head_start=False)
+        self.said, self.kind, self.drives, self.log = "", "command", [], []
+        self.f = captions.front(cfg, Hands(), self.log.append, caption=lambda: self.said)
+        self.assertIsInstance(self.f, captions.CaptionFront)
+
+        async def judge(*a):
+            return self.kind
+
+        async def drive(goal, turn0, first=None):
+            self.drives.append(goal)
+            await asyncio.sleep(0.3)
+            return "好了", True
+        self.f._drive = drive
+
+        async def reach():
+            pass
+        self.f._reach = reach
+        p = mock.patch.object(captions, "intent", judge)
+        p.start()
+        self.addCleanup(p.stop)
+        self.f.start()
+        await asyncio.sleep(0.05)
+
+    async def asyncTearDown(self):
+        self.f.stop()
+
+    async def say(self, text, kind="command", wait=0.1):
+        self.kind = kind
+        self.said = text[:1]
+        self.f.partial(self.said)
+        await asyncio.sleep(0.02)
+        self.said = text
+        self.f.heard(text)
+        await asyncio.sleep(wait)
+
+    async def test_request(self):
+        await self.say("写一首诗", wait=0.6)
+        self.assertEqual(self.drives, ["写一首诗"])
+        self.assertEqual(self.f.past[-1]["result"], "好了")
+
+    async def test_chat_is_ignored(self):
+        await self.say("今天好累", "chat", 0.3)
+        self.assertEqual((self.drives, self.f.task_open), ([], False))
+
+    async def test_task_survives_chat_and_nods(self):
+        for words, kind in (("我在跟别人说话", "chat"), ("嗯", "command")):
+            self.drives.clear()
+            await self.say("写一首诗")
+            await self.say(words, kind, 0.7)
+            self.assertEqual(self.drives, ["写一首诗", "写一首诗"], words)
+            self.assertEqual(self.f.past[-1]["request"], "写一首诗")
+
+    async def test_correction_knows_the_task(self):
+        await self.say("写一首诗")
+        await self.say("不对，改成写一封信", wait=0.6)
+        self.assertEqual(len(self.drives), 2)
+        self.assertIn("写一首诗", self.drives[1])
+        self.assertIn("改成写一封信", self.drives[1])
+
+    async def test_stop(self):
+        for words, kind in (("停", "command"), ("先这样吧别弄了", "stop")):
+            self.f.past.clear()
+            await self.say("写一首诗")
+            await self.say(words, kind, 0.6)
+            self.assertEqual((self.f.task_open, self.f.past, self.f.set_aside), (False, [], None), words)
+
+    async def test_stop_that_the_final_text_misheard(self):
+        for partial, final, stops in (("停下", "听下。", True), ("停", "停车场在哪", False), ("打开", "打开", False)):
+            self.f.past.clear()
+            self.drives.clear()
+            await self.say("写一首诗")
+            self.f.partial(partial)
+            self.said = final
+            self.f.heard(final)
+            await asyncio.sleep(0.6)
+            self.assertEqual(len(self.drives), 1 if stops else 2, final)
+
+    async def test_sentence_that_never_ends(self):
+        self.f.QUIET_S = 0.1
+        await self.say("写一首诗")
+        self.f.partial("那个")
+        await asyncio.sleep(0.8)
+        self.assertEqual(self.drives, ["写一首诗", "写一首诗"])
+
+    async def test_no_network_is_said_plainly(self):
+        async def drive(*a):
+            raise RuntimeError("m: ConnectError: All connection attempts failed")
+        self.f._drive = drive
+        told = []
+
+        async def status(state, text=None, steps=None):
+            told.append(text)
+        self.f.hands.status = status
+        self.f.submit("write a poem")
+        await asyncio.sleep(0.4)
+        self.assertIn(UNREACHABLE, told)
+
+    async def test_typed(self):
+        self.f.submit("write a poem")
+        await asyncio.sleep(0.6)
+        self.assertEqual(self.drives, ["write a poem"])
+
+
+if __name__ == "__main__":
+    unittest.main()

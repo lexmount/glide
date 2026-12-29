@@ -22,8 +22,8 @@ import time
 
 import websockets
 
-from . import config
-from .agent import describe, fmt_obs
+from . import config, places
+from .agent import STOP_ONLY, describe, fmt_obs, intent
 from .hands import Hands
 from .llm import LLM
 from .reflex import Reflex, Repeat
@@ -71,12 +71,24 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的通用助手。任
 FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好|好的|好吧|行|行吧|可以|对|对对|是|是的|嗯嗯|ok|okay|谢谢|收到|知道了)+$", re.I)
 ENOUGH = re.compile(r"停|算了|别|不用|不要|不做|取消|够了|等等|等一下|stop|cancel|never ?mind|quit|enough|wait|hold on|don'?t|no more", re.I)
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
+# Said of something Glide did, not of what it found ("已删除…", "Deleted the…", "I've added…").
+CLAIM = re.compile(r"^(已|已经|完成|搞定|做好|好了)|已.{0,6}(好|完|成|撤回|发送|删除|关闭|打开)|^(done|all set|i(’|'|)ve |i have |[a-z]+(ed|t) (the|a|an|your|all|it)\b|sent |made |set )", re.I)
 PURE_OPEN = re.compile(r"^(?:请|帮我|给我)?(?:打开|切到|切换到|回到|启动|开一下)(?:一下)?\s*(.{1,16}?)\s*(?:吧|一下)?[。.!！~～]*$")
 # "打开 github.com" / "访问 https://…": a web address alone, no model needed.
 PURE_URL = re.compile(r"^(?:请|帮我|给我)?(?:打开|访问|去|上|进入)(?:一下)?\s*((?:https?://)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*"
                       r"\.(?:com|cn|net|org|io|ai|dev|app|co|edu|gov|tv|me|info|xyz)(?:\.[a-z]{2})?(?:[/?#][^\s]*)?)"
                       r"\s*(?:吧|一下)?[。.!！~～]*$", re.I)
 OPEN_VERB = re.compile(r"(?:打开|切到|切换到|回到|开一下|启动)\s*([^\s，,。！？!?、]{1,16})")
+
+
+UNREACHABLE = "连不上模型服务：先看网络通不通（公司内部版要连公司网络或 VPN），再到 系统设置 → 隐私与安全性 → 本地网络 里打开 Glide"
+
+
+def unreachable(exc: BaseException | str) -> bool:
+    """Not an answer we did not like, but none at all: no network, or macOS
+    keeping Glide off the local one until the user allows it."""
+    return bool(re.search(r"ConnectError|ConnectTimeout|ConnectionRefused|gaierror|OSError|No route to host|Network is unreachable|Connect call failed",
+                          exc if isinstance(exc, str) else f"{type(exc).__name__}: {exc}"))
 
 
 def _tool(name: str, desc: str, props: dict, req: list[str]) -> dict:
@@ -185,6 +197,8 @@ class RealtimeFront:
         self.answered = False  # the last action did work, seen only during the look after it
         self.faint = False  # all that came of the last click was a slight change, after a wait
         self.said = ""  # the last sentence heard
+        self.hint = ""  # the caption the realtime model was given (the final text may differ)
+        self.meant: asyncio.Task | None = None  # was it said to Glide at all? (a small model's view)
         self.verdict: asyncio.Task | None = None  # the strong model's look at that
         self.recheck = False  # something was said in the middle of the task: look at once
         self.untold: tuple[int, str, str] | None = None  # this turn, the task it cut into, the caption it began with
@@ -224,6 +238,7 @@ class RealtimeFront:
         self.early: list[bytes] = []  # audio heard while the session is still connecting
         self.t_commit = 0.0
         self.t_connected = 0.0
+        self.no_line = 0  # tries in a row that did not even reach the service
 
     # -- lifecycle ------------------------------------------------------
 
@@ -292,7 +307,7 @@ class RealtimeFront:
                     if self.early:
                         self.log(f"realtime: sent {len(self.early) / 10:.1f} s of audio heard while connecting")
                     self.early = []
-                    self.t_connected = time.perf_counter()
+                    self.t_connected, self.no_line = time.perf_counter(), 0
                     self.log(f"realtime: connected ({self.rt['model']})")
                     if not self.installed:
                         asyncio.create_task(self._load_apps())
@@ -311,6 +326,9 @@ class RealtimeFront:
                 raise
             except Exception as exc:  # noqa: BLE001 - reconnect after a dropped session
                 self.log(f"realtime: {type(exc).__name__}: {str(exc)[:200]}")
+                self.no_line += unreachable(exc)
+                if self.no_line == 2:  # say so once, not every second
+                    await self.hands.status("error", UNREACHABLE, self.steps)
             if not self.closed:
                 self.log("realtime: session closed, reconnecting")
                 await asyncio.sleep(1)
@@ -370,45 +388,71 @@ class RealtimeFront:
                 pass
         if shot:
             obs["screenshot"] = shot
+        scaled, again = places.scaled(self.precise.spec), self._in_a_rut()
         past = "".join(f"- {p['request']} → {'；'.join(p['steps'][-6:])} → {p['result']}\n" for p in self.past[-3:])
         text = ((f"之前做过的事（供理解“刚才那个”之类的说法）：\n{past}" if past else "")
                 + f"用户的要求{self._heard_as()}：{self.request or '（字幕还没到）'}\n" + (f"（听到的意思是：{goal}）\n" if goal not in self.request else "")
                 + (f"用户已经等了 {time.perf_counter() - self.t_task:.0f} 秒，这是第 {self.looks} 次看屏幕。\n" if self.looks > 2 else "")
                 + (f"你上次记下的（之后屏幕可能已经变了，对不上时以屏幕为准）：{self.memo}\n" if self.memo else "")
                 + "已经做了：\n" + ("\n".join(self.notes[-24:]) or "还没有")
-                + (f"\n正在做，这次看完之前就会做完：{json.dumps(coming, ensure_ascii=False)[:600]}\n给出这些做完之后接着的动作。"
+                + (f"\n（最后这个动作连着做了 {again} 次，每次都是这个结果：要是没有离目标更近，就说明它不对，换一种做法）" if again else "")
+                + (f"\n正在做，这次看完之前就会做完：{json.dumps([places.as_told(x, self.shot, self.precise.spec) for x in coming], ensure_ascii=False)[:600]}\n给出这些做完之后接着的动作。"
                    if coming else "")
                 + (f"\n快手正在做：{self.hands_free.do}\n它{self.hands_free.report()}\n你看的这会儿它还在继续做。\n" if self.hands_free else "")
                 + ("\n你上一次想的时候，画面一直在自己动。\n" if self.stirs and not self.hands_free else "")
                 + (f"\n有两张图：第一张是快手停手前最后看到的画面（{time.perf_counter() - self.parting[0]:.0f} 秒前，之后画面换了；结果可能只在那一刻显示过），"
                    "第二张是当前屏幕，动作只按第二张给。\n" if self.parting and shot else "")
-                + (f"\n当前屏幕（截图 {shot['width']}x{shot['height']} 像素）：\n" if shot else "\n当前屏幕（没有截图）：\n")
-                + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 5000))))
+                + ("\n当前屏幕（没有截图）：\n" if not shot else "\n当前屏幕（位置从 0 到 1000）：\n" if scaled
+                   else f"\n当前屏幕（截图 {shot['width']}x{shot['height']} 像素）：\n")
+                + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 5000)), scaled=scaled))
         parting, self.parting = self.parting if shot else None, None
-        r = await self.precise.act(self.DRIVE_PROMPT, text, shot["image"] if shot else None,
+        r = await self.precise.act(places.reword(self.DRIVE_PROMPT, self.precise.spec), places.reword(text, self.precise.spec, places.CARRY), shot["image"] if shot else None,
                                    before=parting[1]["image"] if parting else None,
-                                   **({"max_tokens": 6000, "effort": self.rt.get("think_effort", "medium"), "late_s": 14} if self.think else {}))
+                                   **({"max_tokens": 6000, "effort": self.rt.get("think_effort", "medium"), "late_s": 14}
+                                      if self.think or self.precise.spec.get("think_extra") and (again or self._repeats() > 2) else {}))
         if into is None:
             self.obs, self.shot = obs, shot
         else:  # a look ahead: the actions under way still go by the screen they were planned on
             into.update(obs=obs, shot=shot)
-        acts = [x for x in r.get("actions") or [] if isinstance(x, dict)][:14]
-        if self.precise.spec.get("coords") == "1000" and shot:  # some models count across the picture from 0 to 1000
-            for x in acts:
-                for k, size in (("x", shot["width"]), ("y", shot["height"])):
-                    if isinstance(x.get(k), (int, float)):
-                        x[k] = round(x[k] * size / 1000)
-                if isinstance(x.get("path"), list):
-                    x["path"] = [[q[0] * shot["width"] / 1000, q[1] * shot["height"] / 1000] for q in x["path"] if len(q) >= 2]
+        acts = []
+        for x in r.get("actions") or []:
+            if not isinstance(x, dict):
+                continue
+            if not x.get("type"):  # {"wait": 300}, or its note put in the wrong place
+                r = {**{k: x[k] for k in ("memo", "think") if k in x}, **r}
+                if not isinstance(x.get("wait"), (int, float)):
+                    continue
+                x = {"type": "wait", "ms": x["wait"]}
+            acts.append({k: int(v) if k in ("id", "to_id") and isinstance(v, str) and v.strip().isdigit() else v for k, v in x.items()})
+        acts = acts[:14]
+        acts = [x for x, then in zip(acts, [*acts[1:], {}])  # typing into a field clicks it first
+                if not (x.get("type") == "click" and then.get("type") == "type" and x.get("id") is not None
+                        and x["id"] == then.get("id") and not x.get("double") and not x.get("right"))]
+        if scaled and shot:
+            acts = [places.to_pixels(x, shot) for x in acts]
         self.memo = str(r.get("memo") or self.memo)[:1200]
         if isinstance(r.get("think"), bool) and r["think"] != self.think:
             self.think = r["think"]
             self.log(f"realtime: thinks {'harder' if self.think else 'as usual'} from here on")
         u = self.precise.last_usage
-        self.log(f"realtime: drive ({self.precise.last_ms:.0f} ms, in {u.get('input_tokens', '?')}, out {u.get('output_tokens', '?')}, "
+        self.log(f"realtime: drive ({self.precise.last_ms:.0f} ms, in {u.get('input_tokens', u.get('prompt_tokens', '?'))}, out {u.get('output_tokens', u.get('completion_tokens', '?'))}, "
                  f"thought {(u.get('output_tokens_details') or {}).get('reasoning_tokens', '?')}) {json.dumps(acts, ensure_ascii=False)[:300]}"
                  + (f" [{self.precise.last_note}]" if self.precise.last_note else ""))
         return acts
+
+    def _in_a_rut(self) -> int:
+        """How many times in a row the last action was done with next to nothing
+        coming of it; 0 for once. A model that does not think may go on like that
+        for long: it is told, and given time to think if that is a setting."""
+        last, n = self.notes[-1] if self.notes else "", self._repeats()
+        return n if n > 1 and any(x in last for x in ("很小的变化", "没有任何变化", "没有效果", "还按着没松手")) else 0
+
+    def _repeats(self) -> int:
+        """How many times in a row the last action was done with the same result."""
+        n = 0
+        while n < len(self.notes) and self.notes[-1 - n] == self.notes[-1]:
+            n += 1
+        return n
 
     async def _think_fresh(self, goal: str) -> list[dict]:
         """Like _think, but when the screen moves on right after the look and
@@ -637,6 +681,12 @@ class RealtimeFront:
                     if did:
                         idle = 0
                     break
+                if kind == "done" and not self.steps and look < 3 and CLAIM.search(str(act.get("say") or "")) \
+                        and not ENOUGH.search(self.said) and not re.search(r"停|取消|stopped|cancell?ed", str(act.get("say")), re.I):
+                    # It planned the work so well that it takes it for done.
+                    self.log(f"realtime: {str(act.get('say'))[:60]!r} without a single action, looking again")
+                    self.notes.append("（你说做完了，但为这个要求还一个动作都没执行过。看当前屏幕：没做就现在做；原本就已经是这样，就在 done 里说明原本如此）")
+                    break
                 if kind in ("done", "fail"):
                     if self.held:
                         await self.hands.act({"op": "release"})
@@ -762,6 +812,8 @@ class RealtimeFront:
 
     async def _drive_act(self, act: dict) -> tuple[str, str, bool]:
         """Run one of the driver's actions: (what it was, what came of it, no use)."""
+        if act.get("type") == "drag" and self.held and len(act.get("path") or []) > 1:
+            act = {"type": "carry", "now": act["path"][0], "to": act["path"][-1]}  # from where it is now to where it should be
         kind, eid = act.get("type"), act.get("id")
         at = self._point({"x": act["x"], "y": act["y"]}) if eid is None and act.get("x") is not None and act.get("y") is not None else {}
         tgt = {"id": eid} if eid is not None else at
@@ -784,7 +836,7 @@ class RealtimeFront:
                 return "点击", "没说点哪里", True
             op = ({"op": "right" if act.get("right") else "press" if not act.get("double") else "double", **tgt} if eid is not None
                   else {"op": "right" if act.get("right") else "double" if act.get("double") else "click", **tgt,
-                        "name_hint": f"位置 ({act['x']}, {act['y']})"})  # its own record of where it has been
+                        "name_hint": f"位置 ({self._told_at(act)})"})  # its own record of where it has been
         elif kind == "type":
             op = {"op": "type", "text": str(act.get("text") or ""), "enter": bool(act.get("enter")), "replace": bool(act.get("replace")),
                   "keys": bool(act.get("keystrokes")), **({"id": eid} if eid is not None else {})}
@@ -823,6 +875,12 @@ class RealtimeFront:
             return str(kind), "没有这种动作", True
         ok, note, dead = await self._perform(op, bool(act.get("irreversible")))
         return describe(op, self.obs), note, dead or not ok
+
+    def _told_at(self, act: dict) -> str:
+        """A place as the driving model writes it: it reads this again in its notes."""
+        if self.shot and places.scaled(self.precise.spec):
+            return f"{act['x'] * 1000 / self.shot['width']:.0f}, {act['y'] * 1000 / self.shot['height']:.0f}"
+        return f"{act['x']}, {act['y']}"
 
     def _carry(self, now: list[float], to: list[float]) -> list[float]:
         """Where the pointer must go for the held thing, seen at `now`, to get
@@ -1065,6 +1123,8 @@ class RealtimeFront:
                 return "没有滚动：画面没有任何变化。可能已经到头，或者要用 id/what 指明在哪个列表里滚", True
             if op.get("op") == "key":
                 return "已按，画面没有变化", False
+            if op.get("op") == "release":
+                return "已松手", False  # nothing more is to be seen when the thing was in place already
             return "已执行，但画面没有任何变化：可能它本来就是这个状态（比如已经在这一页、已经选中），也可能没点中或点了没有作用", True
         return "成功，画面有变化", False
 
@@ -1216,7 +1276,7 @@ class RealtimeFront:
                 "type": "message", "role": "user", "content": [{"type": "input_text", "text":
                     "（用户刚才动了鼠标或键盘，Glide 让开了一下，没执行完的动作已丢弃。看最新屏幕，接着把任务做完。）"}]}))
             await self._observe(after_action=True)
-            await self._ask_when_free()
+            await self._go_on()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - never leave a task hanging silently
@@ -1353,6 +1413,7 @@ class RealtimeFront:
                     self.news += 1
                     self.recheck = bool(late[1])
             if not late[2]:
+                self._judge(text.strip())
                 return
 
         async def check() -> None:
@@ -1365,6 +1426,15 @@ class RealtimeFront:
                 return  # taken as a turn, or still in the audio sent on connecting
             if self.t_halt > t - 3:  # (the text of a sentence comes a moment after it)
                 self.log(f"realtime: {text!r} was said before the stop, dropped")
+                return
+            if STOP_ONLY.match(text.strip()):
+                self.log(f"realtime: {text!r}, stopping")
+                self.halt()
+                await self.hands.status("stopped", "已停止", self.steps)
+                return
+            self._judge(text.strip())  # nobody has asked yet whether it was meant for Glide
+            if await self.meant == "chat":
+                self.log(f"realtime: {text!r} was not meant for Glide, ignored")
                 return
             self.log(f"realtime: no turn for {text!r}, sending it as text")
             await self._submit_text(text, t)
@@ -1392,7 +1462,7 @@ class RealtimeFront:
 
     async def _submit_text(self, text: str, t: float) -> None:
         for _ in range(100):  # first request right after start: wait for the session
-            if self.ws is not None:
+            if self.ws is not None or self.rt.get("typed_direct", True):
                 break
             await asyncio.sleep(0.1)
         self.turn += 1
@@ -1413,6 +1483,10 @@ class RealtimeFront:
         self.outbox.put_nowait(_ev("conversation.item.create", item={
             "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}))
         self.by_voice = False
+        if self.rt.get("typed_direct", True):
+            self.exec_task = asyncio.create_task(self._take_over(self.request))
+            self.t_active = time.perf_counter()
+            return
         self._head_start()
         await self._ask_when_free()
 
@@ -1484,6 +1558,38 @@ class RealtimeFront:
         if self.in_tokens:
             self.in_tokens = saved
 
+    def _speech_started(self) -> None:
+        """The user talks: nothing more happens until we know what they want."""
+        self.log("realtime: speech started")
+        self.t_speech_start = time.perf_counter()
+        busy = (self.exec_task and not self.exec_task.done()) or self.response_active
+        if busy and self.task_open and self.request and not self.set_aside:
+            self.set_aside = {k: getattr(self, k) for k in self.TASK}
+        self.turn += 1
+        self.interrupt()
+        self._trim()
+        if busy:
+            self.log("realtime: paused, user is talking")
+        self.obs_task = asyncio.create_task(self._observe(fresh_s=1.0))
+        asyncio.create_task(self.hands.status("listening", self.caption() or "…"))
+
+    def _speech_stopped(self) -> None:
+        self.t_stop = time.perf_counter()
+        self.log("realtime: speech stopped")
+
+    def _speech_taken(self) -> None:
+        """What was just said is a turn of its own: a new request until we know better."""
+        self.t_commit = time.perf_counter()
+        self.request, self.by_voice = self.caption(), True
+        self.task_open = True
+        self.t_task = time.perf_counter()
+        self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
+        self.steps = [x for x in self.steps if x.endswith("（边听边做）")] if self.early_opened else []
+        self.notes, self.did_risky, self.resumes, self.gain, self.looks, self.memo, self.think, self.going = [], False, 0, [1.0, 1.0], 0, "", False, None
+        self.work_pid, self.last_point, self.held, self.parting = int(self.obs.get("pid") or 0), None, None, None
+        self.t_first_action = 0.0
+        self.respond_task = asyncio.create_task(self._respond(self.obs_task))
+
     async def _on_event(self, e: dict) -> None:
         kind = e.get("type", "")
         if kind in ("conversation.item.added", "conversation.item.created"):
@@ -1496,33 +1602,11 @@ class RealtimeFront:
             self.items = [(i, t) for i, t in self.items if i != iid]
             return
         if kind == "input_audio_buffer.speech_started":
-            # The user talks: nothing more happens until we know what they want.
-            self.log("realtime: speech started")
-            self.t_speech_start = time.perf_counter()
-            busy = (self.exec_task and not self.exec_task.done()) or self.response_active
-            if busy and self.task_open and self.request and not self.set_aside:
-                self.set_aside = {k: getattr(self, k) for k in self.TASK}
-            self.turn += 1
-            self.interrupt()
-            self._trim()
-            if busy:
-                self.log("realtime: paused, user is talking")
-            self.obs_task = asyncio.create_task(self._observe(fresh_s=1.0))
-            asyncio.create_task(self.hands.status("listening", self.caption() or "…"))
+            self._speech_started()
         elif kind == "input_audio_buffer.speech_stopped":
-            self.t_stop = time.perf_counter()
-            self.log("realtime: speech stopped")
+            self._speech_stopped()
         elif kind == "input_audio_buffer.committed":
-            self.t_commit = time.perf_counter()
-            self.request, self.by_voice = self.caption(), True
-            self.task_open = True
-            self.t_task = time.perf_counter()
-            self.before = f"{self.obs.get('app') or '-'}，窗口：{self.obs.get('window') or '-'}"
-            self.steps = [x for x in self.steps if x.endswith("（边听边做）")] if self.early_opened else []
-            self.notes, self.did_risky, self.resumes, self.gain, self.looks, self.memo, self.think, self.going = [], False, 0, [1.0, 1.0], 0, "", False, None
-            self.work_pid, self.last_point, self.held, self.parting = int(self.obs.get("pid") or 0), None, None, None
-            self.t_first_action = 0.0
-            self.respond_task = asyncio.create_task(self._respond(self.obs_task))
+            self._speech_taken()
         elif kind == "response.created":
             self.response_active = True
             self.text = ""
@@ -1726,13 +1810,20 @@ class RealtimeFront:
                 return
             await self.hands.status("idle", "")
             return
+        if mine and STOP_ONLY.match(self.caption().strip()):  # no model is needed, or asked whether it is really over
+            self.log(f"realtime: {self.caption().strip()!r}, stopping")
+            self.halt()
+            self.outbox.put_nowait(_ev("conversation.item.create", item={
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": "（用户喊停，刚才的事已经停下，不要接着做。）"}]}))
+            await self.hands.status("stopped", "已停止", self.steps)
+            return
         app = self.pure_open(self.caption()) if mine else None
         if app:  # "打开飞书" said and (usually) already opened while speaking
             await self._instant_open(app, self.t_stop, already=app in self.early_opened)
             return
         if mine and bare:
             self.log(f"realtime: caption hint {self.caption().strip()!r}")
-            self.request = self.said = self.caption().strip()
+            self.request = self.said = self.hint = self.caption().strip()
             if self.set_aside:
                 self.said = self._told(self.said)
                 # The strong model must know both: what was going on, and what was
@@ -1742,6 +1833,7 @@ class RealtimeFront:
                 self.recheck = True
             self.untold = (self.turn, str((self.set_aside or {}).get("request") or ""), self.caption().strip())
             self.by_voice = True
+            self._judge(self.caption().strip())
             self._head_start()
             # The caption recognizer knows the user's contacts, apps and on-screen
             # names (hotwords); the realtime model only hears the sound. Give it the
@@ -1753,10 +1845,19 @@ class RealtimeFront:
         elif not mine:
             # The caption is late, and the one we hold is of an earlier sentence.
             old, told = str((self.set_aside or {}).get("request") or ""), self._told()
-            self.untold, self.said = (self.turn, old, ""), told
+            self.untold, self.said, self.meant = (self.turn, old, ""), told, None
             self.request, self.recheck = (self._cut_into(old, told), True) if told else (old, False)
         asyncio.create_task(self.hands.status("thinking", (self.caption() if mine else "") or "…", []))
         await self._ask_when_free()
+
+    async def _go_on(self) -> None:
+        """Typed is meant for Glide, and is read as it was written: the realtime
+        model has nothing to add, and now and then calls a task done too early.
+        So the strong model does a typed task from beginning to end."""
+        if self.by_voice or not self.rt.get("typed_direct", True):
+            await self._ask_when_free()
+        else:
+            self.exec_task = asyncio.create_task(self._take_over(self.request))
 
     async def _ask_when_free(self) -> None:
         """The server allows one response at a time: after an interruption the
@@ -1849,6 +1950,13 @@ class RealtimeFront:
         cjk = any("\u4e00" <= c <= "\u9fff" for c in name)
         return name if n >= (3 if cjk else 5) else None
 
+    def _parroted(self, text: str) -> bool:
+        """The realtime model sometimes types the request itself, word for word,
+        instead of doing it. "输入你好" never means to type "输入你好"."""
+        def bare(s: str) -> str:
+            return "".join(c for c in s.lower() if c.isalnum())
+        return len(bare(text)) > 5 and bare(text) in {bare(x) for x in (self.said, self.hint, self.request, self.request.split("\n")[0])}
+
     def _op(self, name: str, a: dict) -> dict | None:
         if name == "press":
             return {"op": "press", "id": a.get("id")}
@@ -1914,15 +2022,43 @@ class RealtimeFront:
             if len(px) < 2:
                 continue
             if safe and not all(safe[0] <= x <= safe[2] and safe[1] <= y <= safe[3] for x, y in px):
-                return [], (f"第 {n} 笔超出了画布（最前面窗口的可画范围约 x {safe[0]:.0f}~{safe[2]:.0f}、"
-                            f"y {safe[1]:.0f}~{safe[3]:.0f}，还要避开工具条），这次一笔都没画，缩小或移动后再画")
+                kx, ky = (1000 / s["width"], 1000 / s["height"]) if places.scaled(self.precise.spec) else (1, 1)
+                return [], (f"第 {n} 笔超出了画布（最前面窗口的可画范围约 x {safe[0] * kx:.0f}~{safe[2] * kx:.0f}、"
+                            f"y {safe[1] * ky:.0f}~{safe[3] * ky:.0f}，还要避开工具条），这次一笔都没画，缩小或移动后再画")
             paths.append([[round(s["origin_x"] + x * k, 1), round(s["origin_y"] + y * k, 1)] for x, y in px])
         return paths, "" if paths else "没有可画的笔画"
+
+    def _judge(self, said: str) -> None:
+        """Have a small model tell whether this was meant for Glide, while the
+        realtime model answers: with a text field in front, that one is prone to
+        take a conversation in the room for dictation."""
+        past = "\n".join(f"- 用户：{p['request']} → {p['result']}" for p in self.past[-3:])
+        self.meant = asyncio.create_task(intent(self.checker, said, (self.set_aside or {}).get("request"), past, self.log))
+
+    async def _overheard(self) -> bool:
+        if not self.by_voice or not self.meant:
+            return False
+        try:
+            return await asyncio.wait_for(asyncio.shield(self.meant), 1.5) == "chat"
+        except (TimeoutError, asyncio.TimeoutError):
+            return False  # no verdict in time: the realtime model's word stands
 
     async def _execute(self, calls: list[dict], text: str) -> None:
         answered: set[str] = set()
         turn0 = self.turn
         try:
+            if (calls or text) and await self._overheard():
+                self.log(f"realtime: {self.said[:60]!r} was not meant for Glide, not acting on it")
+                for c in calls:
+                    self._output(c["call_id"], "这句话不是对你说的，没有执行")
+                    answered.add(c["call_id"])
+                if self.ahead:
+                    self.ahead.cancel()
+                    self.ahead = None
+                if not await self._pick_up():
+                    self.task_open = False
+                    await self.hands.status("idle", "常听中")
+                return
             if not calls and self.steps and self.task_open:
                 # Asked to go on with a task and no action came: not "nothing to do".
                 await self._take_over(self.request)
@@ -1983,6 +2119,9 @@ class RealtimeFront:
                 if meant:
                     self.log(f"realtime: not pressing {describe(op, self.obs)[:40]!r}, the request names {meant[:40]!r}")
                     break  # the strong model, which reads the list better, takes it from here
+                if op["op"] == "type" and self._parroted(op["text"]):
+                    self.log("realtime: not typing the request itself")
+                    break  # likewise
                 ok, note, dead = await self._perform(op, bool(a.get("irreversible")))
                 self.log(f"realtime: {name} {json.dumps(a, ensure_ascii=False)[:120]} "
                          f"[{describe(op, self.obs)}] -> {note[:80]}")
@@ -2036,7 +2175,7 @@ class RealtimeFront:
         except RuntimeError as exc:
             self.log(f"realtime: drive failed: {exc}")
             self.task_open = False
-            await self.hands.status("error", "模型暂时没有响应，请再说一次", self.steps)
+            await self.hands.status("error", UNREACHABLE if unreachable(str(exc)) else "模型暂时没有响应，请再说一次", self.steps)
             return
         except asyncio.CancelledError:
             raise
@@ -2067,7 +2206,7 @@ class RealtimeFront:
         marks = any(x.startswith("圈出") for x in self.steps)  # Glide's own marks are not in screenshots
         # A claim of having done something with no action behind it ("已撤回"
         # after 0 steps) is checked too; plain answers are not.
-        claimed = not self.steps and re.search(r"^(已|已经|完成|搞定|做好|好了)|已.{0,6}(好|完|成|撤回|发送|删除|关闭|打开)", finished)
+        claimed = not self.steps and CLAIM.search(finished)
         # seen_done: the strong model said so while looking at the result.
         if ((self.steps and not only_keys and not all_failed and not marks and not seen_done) or claimed) and self.rt.get("verify", True):
             asyncio.create_task(self._verify(self.request, list(self.steps), finished, self.turn))
@@ -2144,7 +2283,8 @@ class RealtimeFront:
                         f"（核查：{say} 看最新屏幕，把没做完的部分做完；如果其实已经做完了就直接 done。）"}]}))
                 await self._observe()
                 if turn == self.turn:
-                    await self._ask_when_free()
+                    self.notes.append(f"（你说做完了，但核查发现：{say} 看最新屏幕，把没做完的部分做完；如果其实已经做完了就直接 done。）")
+                    await self._go_on()
                 return
             self.outbox.put_nowait(_ev("conversation.item.create", item={
                 "type": "message", "role": "user", "content": [{"type": "input_text", "text": f"（核查：{say}）"}]}))

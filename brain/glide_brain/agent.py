@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 import time
 
@@ -43,17 +44,21 @@ actions 里每一项是下面之一（按顺序执行）：
 10. 用户的话不是给你的指令（在和别人聊天、自言自语、感叹、没说完的半句话）时：actions 为空，done=true，say 为空字符串，不要回应。"""
 
 
+STOP_ONLY = re.compile(r"^(停|停下|停下来|停一下|停止|别做了|别弄了|算了|取消|stop)[。！!.\s]*$", re.I)
+
 INTENT = """你在给语音助手 Glide 做判断。麦克风一直开着，会听到用户对 Glide 下的指令，也会听到用户和别人聊天、打电话、自言自语。
 根据这句话（以及 Glide 正在做的事、最近的任务）判断它属于哪类，只回复 JSON：{"kind": "command" | "stop" | "chat"}
-- command：让 Glide 做事或回答问题，包括纠正/补充正在做的事（"不对，改成…""再长一点""撤回"）。
+- command：让 Glide 做事或回答问题，包括纠正/补充正在做的事（"不对，改成…""再长一点""撤回"）、问屏幕上的东西。以电脑上的动作开头的（输入、写、回复、发、点、打开、搜……）是 command，后面跟着的是要处理的内容，内容本身像聊天也一样。
 - stop：让 Glide 停下（"停""别弄了""等一下"）。
 - chat：不是对 Glide 说的，或者没说完、听不出要做什么。拿不准时选 chat。"""
 
 
-def fmt_obs(obs: dict, shot: dict | None = None, limit_chars: int = 9000) -> str:
-    """With a screenshot, element positions are given in its pixels, so the
-    model reads one coordinate system."""
+def fmt_obs(obs: dict, shot: dict | None = None, limit_chars: int = 9000, scaled: bool = False) -> str:
+    """With a screenshot, element positions are given in its pixels (or, with
+    `scaled`, from 0 to 1000 across and down it), so the model reads one
+    coordinate system."""
     k = shot["pt_per_px"] if shot else 1.0
+    kx, ky = (k * shot["width"] / 1000, k * shot["height"] / 1000) if shot and scaled else (k, k)
     ox, oy = (shot["origin_x"], shot["origin_y"]) if shot else (0, 0)
     lines = [f"最前面的 App：{obs.get('app')}（{obs.get('bundle')}） 窗口：{obs.get('window') or '-'}"]
     lines.append("正在运行：" + "、".join(obs.get("apps", [])[:30]))
@@ -75,7 +80,7 @@ def fmt_obs(obs: dict, shot: dict | None = None, limit_chars: int = 9000) -> str
         if e.get("value"):
             s += f" 值={json.dumps(e['value'], ensure_ascii=False)}"
         if not e.get("off"):
-            s += f" @{round((e['x'] - ox) / k)},{round((e['y'] - oy) / k)}"
+            s += f" @{round((e['x'] - ox) / kx)},{round((e['y'] - oy) / ky)}"
         used += len(s)
         if used > limit_chars:
             lines.append(f"…（还有 {len(obs['elements']) - e['id'] + 1} 个元素未列出）")
@@ -107,11 +112,25 @@ def describe(a: dict, obs: dict) -> str:
         return f"指向 {names.get(a.get('id')) or a.get('name_hint') or ''}"
     if op == "drag":
         return "拖动"
+    if op == "scroll":
+        return f"向{'上' if (a.get('dy') or 0) > 0 else '下'}滚 {abs(int(a.get('dy') or 0))} 行"
     if op == "release":
         return "松手"
     if op == "capture_window":
         return f"截取 {a.get('app')} 窗口"
     return op or "?"
+
+
+async def intent(llm: LLM, text: str, running: str | None, past: str, log) -> str:
+    """command, stop or chat, for speech heard in always-listening mode."""
+    user = f"Glide 正在做：{running or '（空闲）'}\n最近的任务：\n{past or '（无）'}\n\n听到的话：{text}"
+    try:
+        r = await llm.json([{"role": "system", "content": INTENT}, {"role": "user", "content": user}], max_tokens=40)
+    except Exception as exc:  # noqa: BLE001 - fall back to treating it as a command
+        log(f"intent check failed ({exc}); treating as a command")
+        return "command"
+    kind = str(r.get("kind", "chat"))
+    return kind if kind in ("command", "stop", "chat") else "chat"
 
 
 class Agent:
@@ -129,16 +148,7 @@ class Agent:
         self.gate.set()
 
     async def intent(self, text: str, running: str | None) -> str:
-        """command, stop or chat, for speech heard in always-listening mode."""
-        user = (f"Glide 正在做：{running or '（空闲）'}\n最近的任务：\n{self._history_text()}\n\n听到的话：{text}")
-        try:
-            r = await self.planner.json([{"role": "system", "content": INTENT}, {"role": "user", "content": user}],
-                                        max_tokens=40)
-        except Exception as exc:  # noqa: BLE001 - fall back to treating it as a command
-            self.log(f"intent check failed ({exc}); treating as a command")
-            return "command"
-        kind = str(r.get("kind", "chat"))
-        return kind if kind in ("command", "stop", "chat") else "chat"
+        return await intent(self.planner, text, running, self._history_text(), self.log)
 
     def _history_text(self) -> str:
         if not self.history:
