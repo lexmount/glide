@@ -592,18 +592,22 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as d:
             fpath = str(Path(d) / "frames.bin")
             w = ring.SharedFrameWriter(fpath, 400, 200)
-            # Dark UI banner with white words "Ready" and "Play"
+            # Dark UI banner with white words "Ready" and "Play" PLUS distractor solid bar & circle
             dark = np.full((200, 400, 3), 24, dtype=np.uint8)
             cv2.putText(dark, "Ready", (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (245, 245, 245), 2, cv2.LINE_AA)
             cv2.putText(dark, "Play", (230, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (90, 240, 240), 2, cv2.LINE_AA)
+            cv2.rectangle(dark, (20, 130), (140, 155), (245, 245, 245), -1)  # solid bar distractor
+            cv2.circle(dark, (260, 145), 14, (245, 245, 245), -1)  # solid circle distractor
             w.write(dark, 1.0)
             rd = ring.SharedFrameReader(fpath)
             io_obj = controller_worker.IO(rd)
-            hits = io_obj.find_text(dark, ["Ready", "Play", "Jump", "Crash"], box=(0, 30, 400, 120))
+            hits = io_obj.find_text(dark, ["Ready", "Play", "Jump", "Crash", "Final", "Results"], box=(0, 30, 400, 170))
             found = {h["word"].lower(): h for h in hits}
             self.assertIn("ready", found)
             self.assertIn("play", found)
             self.assertNotIn("jump", found)
+            self.assertNotIn("final", found)
+            self.assertNotIn("results", found)
             self.assertAlmostEqual(found["ready"]["x"], 80.0, delta=25.0)
             self.assertAlmostEqual(found["play"]["x"], 260.0, delta=25.0)
             # Light card with dark word "Pick"
