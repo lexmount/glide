@@ -71,6 +71,8 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的通用助手。任
 FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好|好的|好吧|行|行吧|可以|对|对对|是|是的|嗯嗯|ok|okay|谢谢|收到|知道了)+$", re.I)
 ENOUGH = re.compile(r"停|算了|别|不用|不要|不做|取消|够了|等等|等一下|stop|cancel|never ?mind|quit|enough|wait|hold on|don'?t|no more", re.I)
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
+# Said of something Glide did, not of what it found ("已删除…", "Deleted the…", "I've added…").
+CLAIM = re.compile(r"^(已|已经|完成|搞定|做好|好了)|已.{0,6}(好|完|成|撤回|发送|删除|关闭|打开)|^(done|all set|i(’|'|)ve |i have |[a-z]+(ed|t) (the|a|an|your|all|it)\b|sent |made |set )", re.I)
 PURE_OPEN = re.compile(r"^(?:请|帮我|给我)?(?:打开|切到|切换到|回到|启动|开一下)(?:一下)?\s*(.{1,16}?)\s*(?:吧|一下)?[。.!！~～]*$")
 # "打开 github.com" / "访问 https://…": a web address alone, no model needed.
 PURE_URL = re.compile(r"^(?:请|帮我|给我)?(?:打开|访问|去|上|进入)(?:一下)?\s*((?:https?://)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*"
@@ -677,6 +679,11 @@ class RealtimeFront:
                     if did:
                         idle = 0
                     break
+                if kind == "done" and not self.steps and look < 3 and CLAIM.search(str(act.get("say") or "")):
+                    # It planned the work so well that it takes it for done.
+                    self.log(f"realtime: {str(act.get('say'))[:60]!r} without a single action, looking again")
+                    self.notes.append("（你说做完了，但为这个要求还一个动作都没执行过。看当前屏幕：没做就现在做；原本就已经是这样，就在 done 里说明原本如此）")
+                    break
                 if kind in ("done", "fail"):
                     if self.held:
                         await self.hands.act({"op": "release"})
@@ -1266,7 +1273,7 @@ class RealtimeFront:
                 "type": "message", "role": "user", "content": [{"type": "input_text", "text":
                     "（用户刚才动了鼠标或键盘，Glide 让开了一下，没执行完的动作已丢弃。看最新屏幕，接着把任务做完。）"}]}))
             await self._observe(after_action=True)
-            await self._ask_when_free()
+            await self._go_on()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - never leave a task hanging silently
@@ -1442,7 +1449,7 @@ class RealtimeFront:
 
     async def _submit_text(self, text: str, t: float) -> None:
         for _ in range(100):  # first request right after start: wait for the session
-            if self.ws is not None:
+            if self.ws is not None or self.rt.get("typed_direct", True):
                 break
             await asyncio.sleep(0.1)
         self.turn += 1
@@ -1463,6 +1470,10 @@ class RealtimeFront:
         self.outbox.put_nowait(_ev("conversation.item.create", item={
             "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}))
         self.by_voice = False
+        if self.rt.get("typed_direct", True):
+            self.exec_task = asyncio.create_task(self._take_over(self.request))
+            self.t_active = time.perf_counter()
+            return
         self._head_start()
         await self._ask_when_free()
 
@@ -1818,6 +1829,15 @@ class RealtimeFront:
         asyncio.create_task(self.hands.status("thinking", (self.caption() if mine else "") or "…", []))
         await self._ask_when_free()
 
+    async def _go_on(self) -> None:
+        """Typed is meant for Glide, and is read as it was written: the realtime
+        model has nothing to add, and now and then calls a task done too early.
+        So the strong model does a typed task from beginning to end."""
+        if self.by_voice or not self.rt.get("typed_direct", True):
+            await self._ask_when_free()
+        else:
+            self.exec_task = asyncio.create_task(self._take_over(self.request))
+
     async def _ask_when_free(self) -> None:
         """The server allows one response at a time: after an interruption the
         cancelled one may still be finishing. Wait for it (at most 4 s)."""
@@ -2128,7 +2148,7 @@ class RealtimeFront:
         marks = any(x.startswith("圈出") for x in self.steps)  # Glide's own marks are not in screenshots
         # A claim of having done something with no action behind it ("已撤回"
         # after 0 steps) is checked too; plain answers are not.
-        claimed = not self.steps and re.search(r"^(已|已经|完成|搞定|做好|好了)|已.{0,6}(好|完|成|撤回|发送|删除|关闭|打开)", finished)
+        claimed = not self.steps and CLAIM.search(finished)
         # seen_done: the strong model said so while looking at the result.
         if ((self.steps and not only_keys and not all_failed and not marks and not seen_done) or claimed) and self.rt.get("verify", True):
             asyncio.create_task(self._verify(self.request, list(self.steps), finished, self.turn))
@@ -2205,7 +2225,8 @@ class RealtimeFront:
                         f"（核查：{say} 看最新屏幕，把没做完的部分做完；如果其实已经做完了就直接 done。）"}]}))
                 await self._observe()
                 if turn == self.turn:
-                    await self._ask_when_free()
+                    self.notes.append(f"（你说做完了，但核查发现：{say} 看最新屏幕，把没做完的部分做完；如果其实已经做完了就直接 done。）")
+                    await self._go_on()
                 return
             self.outbox.put_nowait(_ev("conversation.item.create", item={
                 "type": "message", "role": "user", "content": [{"type": "input_text", "text": f"（核查：{say}）"}]}))

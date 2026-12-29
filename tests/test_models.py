@@ -48,12 +48,6 @@ class Settings(unittest.TestCase):
         self.assertEqual(cfg["realtime"]["model"], "")
         self.assertEqual(cfg["reflex"]["check_s"], 4)
 
-    def test_internal_uses_only_the_company_gateway(self):
-        cfg, _ = self.load('models = "internal"\n')
-        self.assertEqual({cfg[r]["base_url"] for r in config.ROLES}, {config.PROVIDERS["tokenhub"]["base_url"]})
-        self.assertEqual({cfg[r]["key"] for r in config.ROLES}, {"OPENAI_API_KEY"})
-        self.assertEqual(cfg["realtime"]["model"], "")
-
     def test_provider_set_and_personal_settings(self):
         conf = 'models = "volcano"\n[providers.volcano]\nbase_url = "https://gw/v1"\n[sets.mine.precise]\nprovider = "volcano"\nmodel = "m1"\n'
         cfg, _ = self.load(conf)
@@ -167,6 +161,38 @@ class Listening(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(made[1].got, b"\0" * 32 * 500 + b"\2" * 32 * 300 + b"\3" * 32)
             self.assertEqual(made[2].got, b"")  # no end known: nothing is heard twice
             li.stop()
+
+
+class Typed(unittest.IsolatedAsyncioTestCase):
+    async def test_goes_straight_to_the_strong_model(self):
+        cfg = json.loads(json.dumps(config.DEFAULTS))
+        cfg["realtime"].update(speak=False)
+        f, goals = RealtimeFront(cfg, Hands(), lambda m: None), []
+
+        async def drive(goal, turn0, first=None):
+            goals.append(goal)
+            return "ok", True
+        f._drive, f.ws = drive, object()
+        f.submit("write a poem")
+        await asyncio.sleep(0.2)
+        self.assertEqual(goals, ["write a poem"])
+        sent = [json.loads(f.outbox.get_nowait())["type"] for _ in range(f.outbox.qsize())]
+        self.assertNotIn("response.create", sent)
+        self.assertIn("conversation.item.create", sent)  # but it knows of it, for what is said next
+
+
+class Claims(unittest.IsolatedAsyncioTestCase):
+    async def test_nothing_done_is_not_done(self):
+        for say, looks in (("已删除 Rosella 的邮件", 2), ("Deleted the email", 2), ("第一条是苹果", 1), ("The first one is red", 1)):
+            f = RealtimeFront(json.loads(json.dumps(config.DEFAULTS)), Hands(), lambda m: None)
+            f.request, n = "x", []
+
+            async def think(goal, *a, **k):
+                n.append(1)
+                return [{"type": "done", "say": say if len(n) == 1 else "原本就没有这封邮件"}]
+            f._think_fresh = think
+            await f._drive("x", 0)
+            self.assertEqual(len(n), looks, say)
 
 
 class Rambling(unittest.IsolatedAsyncioTestCase):

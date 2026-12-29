@@ -3,7 +3,7 @@
   <img alt="Glide: say it, and your Mac does it. Glide, Skydive and Freefall score 94.0%, 88.1% and 67.9% on Cekura, 84.7%, 95.4% and 75.3% on Full-Duplex-Bench, and 80.8%, 86.9% and 63.1% on MiniWoB++. On Game Bench, Glide ranks second of 8 products with 37.2 points, behind Skydive with 73.4." src="docs/results-light.png">
 </picture>
 
-Glide is an assistant that operates your Mac by voice, modelled on OpenAI Skydive. Your speech goes straight to a realtime model (gpt-realtime), which listens while it watches the screen (the latest screenshot plus a list of interface elements), works out what you want and takes the first step. If one step is not enough, `gpt-6.1-terra`, which reads images more precisely, watches the screen and finishes the job. Say "no", "stop" or "change that to…" halfway through, and Glide stops at once to listen.
+Glide is an assistant that operates your Mac by voice, modelled on OpenAI Skydive. Your speech goes straight to a realtime model (gpt-realtime), which listens while it watches the screen (the latest screenshot plus a list of interface elements), works out what you want and takes the first step. If one step is not enough, or if you typed the task, `gpt-6.3-astra`, which reads images more precisely, watches the screen and finishes the job. Say "no", "stop" or "change that to…" halfway through, and Glide stops at once to listen.
 
 ## Results
 
@@ -41,7 +41,7 @@ Full Game Bench ranking (out of 100):
 
 Sources: [LiveStage](https://livestage.lexmount.io/) (the first three benchmarks) and [Game Bench](https://github.com/waple0820/skydive-game-bench), as of December 24, 2026. Keep the following in mind when reading these numbers:
 
-- **The scores come from different versions of Glide.** Cekura and Full-Duplex-Bench tested the December 24 release build (`41dcca4`). MiniWoB++ and Game Bench tested earlier builds, and the release build has not been fully rerun on either. Later changes on `main` have not been fully rerun on any of the four.
+- **The scores come from different versions of Glide,** all of them with GPT-6.1 Terra as the main model; the default is now GPT-6.3 Astra. Cekura and Full-Duplex-Bench tested the December 24 release build (`41dcca4`). MiniWoB++ and Game Bench tested earlier builds, and the release build has not been fully rerun on either. Later changes on `main` have not been fully rerun on any of the four.
 - **Six games in the Game Bench run ended in "give up".** Two were traced to accidental clicks; the cause of the others is unknown. The release build blocks such clicks and returns the fast-reaction part to an earlier version, which scored 42.3 points and cleared 17 games on another Mac.
 - **Glide had seen these tasks before.** Earlier versions ran all of Cekura twice (passing 44, then 49 of 84) and all of Full-Duplex-Bench twice (passing 351, then 268 of 498), and we studied the failures during development. Glide practised MiniWoB++ with other random seeds. We also read parts of the Game Bench logs during development, one of them very likely from the official boards.
 - **It reacts more slowly than Skydive.** The median time from the user speaking to the corrected action is 5.3 s for Glide and 2.8 s for Skydive on Cekura, and 6.9 s and 3.3 s on Full-Duplex-Bench.
@@ -119,16 +119,13 @@ A set is a group of models that work together. Choose one under **模型组合**
 
 | Set | Listens | Works from the screen | Fast hands | Needs |
 | --- | --- | --- | --- | --- |
-| `openai` (default) | GPT realtime | GPT-6.1 Terra | Qwen3.7 Flash | the company gateway |
-| `internal` | Doubao speech recognition | GPT-6.2 Sol | Qwen3.8 Flash | the company gateway, as it is today |
+| `openai` (default) | GPT realtime | GPT-6.3 Astra | Qwen3.7 Flash | the company gateway |
 | `volcano` | Doubao speech recognition | Doubao Seed 2.1 Pro | Doubao Seed 2.0 Lite | Volcano Engine only |
 | `mixed` | GPT realtime | Doubao Seed 2.1 Pro | Qwen3.7 Flash | both |
 
-**On the company network, use `internal`.** The gateway (`token.dev.lexmount.net`) does not offer our key GPT realtime, GPT-6.1 Terra or Qwen3.7 Flash, so `openai` and `mixed` do not run on it. The published benchmark scores were made with `openai`.
+In a quick check on December 28, 2026, each set tried the same 24 MiniWoB++ tasks once, chosen at random from tasks we had not used while adapting Glide to Doubao: `openai`, then with GPT-6.1 Terra, solved 21, `volcano` 18 and `mixed` 17. The median task took 10.0 s, 5.7 s and 5.7 s. This is far too small to be a benchmark result. The sets with Doubao failed mostly on dragging, on tasks with many conditions, and on moving targets.
 
-In a quick check on December 28, 2026, each set tried the same 24 MiniWoB++ tasks once, chosen at random from tasks we had not used while adapting Glide to Doubao: `openai` solved 21, `volcano` 18 and `mixed` 17. The median task took 10.0 s, 5.7 s and 5.7 s. This is far too small to be a benchmark result. On December 29, `internal` solved 22 of the same tasks, with a median of 6.1 s. The sets with Doubao failed mostly on dragging, on tasks with many conditions, and on moving targets.
-
-How `volcano` differs from the default (`internal` shares the first point):
+How `volcano` differs from the default:
 
 - **No realtime model.** Doubao recognition writes down each sentence, a small model decides whether it was meant for Glide, and Doubao Seed looks at the screen at the same time. Interrupting, correcting, "uh-huh" and "stop" work as in the default set.
 - **Thinking is off** until Glide is stuck or the task needs it. Leaving it on made each look about three times slower without solving more tasks.
@@ -163,7 +160,7 @@ These models go through the gateway in `glide.conf` (OpenAI-compatible API). We 
 | Role | Setting | Recommended (default) | Alternatives | Notes |
 | --- | --- | --- | --- | --- |
 | Main realtime model: hears speech, watches the screen, calls tools | `realtime.model` | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini` (faster and cheaper, weaker on complex tasks; not fully regression-tested) | Must support the OpenAI Realtime protocol (audio input and tool calls). The qwen omni / audio realtime models on the gateway use a different protocol and cannot be swapped in yet |
-| Works from the screen: every step after the first reply, drawing, dragging, questions about images | `precise.model` | `gpt-6.1-terra` (same as Skydive) | `gpt-6-luna` (tested, clearly worse at locating things); `gpt-6.3-astra`, `gpt-6.2-sol` (untested) | Takes most of the steps, at about 3–5 s per look, so a slower model slows everything down. Must accept images and return pixel coordinates |
+| Works from the screen: every step after the first reply, drawing, dragging, questions about images | `precise.model` | `gpt-6.3-astra` | `gpt-6.1-terra` (same as Skydive) and `gpt-6.2-sol`: about as good and a little faster per look, but need more looks; `gpt-6-luna` (clearly worse at locating things) | Takes most of the steps, at about 3–5 s per look, so a slower model slows everything down. Must accept images and return pixel coordinates |
 | Fast hands: things that move by themselves and are missed if you are half a beat late | `reflex.model` | `qwen3.7-flash` (thinking off) | `qwen3.8-flash` (more accurate, about 0.2 s slower each time); `qwen3.5-flash` (faster, slightly more misclicks) | Must locate a target in an image within 1 s, with coordinates from 0 to 1000. `precise` writes the rules; this model only follows them |
 | Checking results | `vision.model` | `gpt-6-luna` | `gpt-6.1-terra` (tested, checks about as well) | Runs after the reply, so it does not affect response time |
 | Fallback when the check fails; planning without the realtime model | `planner.model` | `qwen3.8-flash` | `qwen3.8-max` (untested) | Rarely used. To try a qwen model as `precise`, set its `coords` to `"1000"` (untested) |

@@ -2,7 +2,7 @@
 # 用法：把拿到的 glide.conf 放在仓库根目录，运行 make app，
 # 它会被安装到 ~/.config/glide/glide.conf（权限 600）。
 
-# 模型组合：openai（默认）、internal（公司网关现有的模型）、volcano（只用火山引擎）、mixed（GPT 听，豆包操作）。
+# 模型组合：openai（默认）、volcano（只用火山引擎）、mixed（GPT 听，豆包操作）。
 # 也可以在菜单栏 ◉ → 模型组合 里切换。
 # models = "volcano"
 

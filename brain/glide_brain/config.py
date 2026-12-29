@@ -29,11 +29,12 @@ DEFAULTS = {
         "extra": {"reasoning_effort": "low"},
     },
     # Takes over precise, step-by-step work (drawing, aligning) and tasks the
-    # realtime model keeps failing: the model OpenAI built Skydive on.
+    # realtime model keeps failing. On 72 web tasks it did as well as or a little
+    # better than GPT-6.1 Terra and GPT-6.2 Sol, in fewer looks.
     "precise": {
         "base_url": "https://token.dev.lexmount.net/v1",
         "key": "OPENAI_API_KEY",
-        "model": "gpt-6.1-terra",
+        "model": "gpt-6.3-astra",
         "extra": {"reasoning_effort": "low"},
     },
     # The fast hands (reflex.py): a small vision model that does not think, for
@@ -97,11 +98,6 @@ ROLES = ("planner", "vision", "precise", "reflex")
 # changes what it names. Add or adjust one under [sets.<name>.<role>] in glide.conf.
 SETS = {
     "openai": {},  # the defaults above
-    # What the company gateway serves today: it has no realtime model, no GPT-6.1
-    # Terra and no Qwen3.7 Flash. Doubao speech recognition listens instead.
-    "internal": {"precise": {"provider": "tokenhub", "model": "gpt-6.2-sol", "extra": {"reasoning_effort": "low"}},
-                 "reflex": {"provider": "tokenhub", "model": "qwen3.8-flash", "extra": {"reasoning_effort": "none"}},
-                 "realtime": {"model": ""}},
     # Volcano Engine alone: Doubao speech recognition listens, Doubao Seed does the rest.
     "volcano": {"planner": _SEED_FAST, "vision": _SEED, "precise": _SEED, "reflex": _SEED_FAST, "realtime": {"model": ""}},
     # GPT realtime listens and takes the first step, Doubao Seed does the rest.
