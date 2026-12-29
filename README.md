@@ -94,7 +94,7 @@ You can speak or type in English or Chinese. The app's own menus, buttons and st
 | Double-tap Esc | Stop the current task |
 | Text field in the bar | Type a task and press Return. Focus goes back to the app you were in |
 | Buttons in the bar | Turn listening on or off, expand the steps and result, or open the "⋯" menu for settings, permissions, hiding the bar or quitting |
-| **设置…** (Settings) in the ◉ or "⋯" menu | See which features are on, which keys are missing and which permissions are granted; switch the set of models |
+| Settings: the item marked ⌘, in the ◉ menu, or the first one in the "⋯" menu | See which features are on, which keys are missing and which permissions are granted; switch the set of models |
 
 While Glide is listening, "stop" or "never mind" ends the task. "No, change that to…" redoes it with the steps so far in mind. After a mere "uh-huh" or "okay", or speech not meant for it, Glide pauses briefly and carries on.
 
@@ -119,11 +119,11 @@ Things to try:
 
 ## Configuration
 
-Settings are applied in this order, each overriding the one before: defaults in `brain/glide_brain/config.py` → `~/.config/glide/glide.conf` (team configuration) → `~/.config/glide/config.json` (personal overrides, optional) → the chosen [set of models](#sets-of-models). After a change, choose **设置…** (Settings) in the ◉ menu and press **重新载入** (Reload). **打开配置文件** (Open the conf file) there opens `~/.config/glide/glide.conf`. `make app` replaces that file with the `glide.conf` in the repository only if the latter is newer, and keeps the old one as `glide.conf.bak`.
+Settings are applied in this order, each overriding the one before: defaults in `brain/glide_brain/config.py` → `~/.config/glide/glide.conf` (team configuration) → `~/.config/glide/config.json` (personal overrides, optional) → the chosen [set of models](#sets-of-models). After a change, open Settings (⌘, in the ◉ menu) and press the button at the bottom right to reload. The one at the bottom left opens `~/.config/glide/glide.conf`. `make app` replaces that file with the `glide.conf` in the repository only if the latter is newer, and keeps the old one as `glide.conf.bak`.
 
 ### Without some of the keys
 
-A missing key only takes its own feature away. **设置…** in the ◉ menu shows what is on and which key is missing for the rest. It checks that a key is filled in, not that it is valid; `make check` tries them.
+A missing key only takes its own feature away. Settings shows what is on and which key is missing for the rest. It checks that a key is filled in, not that it is valid; `make check` tries them.
 
 | Missing | What happens |
 | --- | --- |
@@ -135,7 +135,7 @@ A missing key only takes its own feature away. **设置…** in the ◉ menu sho
 
 ### Sets of models
 
-A set is a group of models that work together. Choose one under **模型组合** in the ◉ menu, or with `models = "volcano"` at the top of `glide.conf`.
+A set is a group of models that work together. Choose one in the submenu of the ◉ menu or in Settings, or with `models = "volcano"` at the top of `glide.conf`.
 
 | Set | Listens | Works from the screen | Fast hands | Needs |
 | --- | --- | --- | --- | --- |
@@ -213,16 +213,16 @@ An image with keys inside is set up already. Its settings show nothing about key
 
 - `make package` puts your `glide.conf` inside, so the app works as soon as its permissions are granted. **Anyone who has this image can read the API keys in it.** It is named `Internal`; share it with colleagues only and never publish it. If the conf uses a gateway on a private network, so does the app.
 - `scripts/package.sh --trial trial.conf` is for people outside: it is named `Trial` and is refused if any model in it needs a private network. The keys can be read here too, so use only keys with a spending limit.
-- `scripts/package.sh` without options leaves the keys out. The user adds them through **设置…** in the ◉ menu.
+- `scripts/package.sh` without options leaves the keys out. The user adds them through Settings (⌘, in the ◉ menu).
 
 The image is signed with your local certificate, not notarized by Apple. On another Mac, the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
 
 ## Troubleshooting
 
-- **The bar says 网络连接较慢 (slow connection) or 模型响应较慢 (slow model)**: an answer is late. It is the connection if the request does not get out, or if opening a second connection to the service takes more than 2 s or fails. That can be your network or the way to the service. Otherwise the connection is fine and the model takes long. Glide keeps waiting and the note goes away by itself.
-- **Glide says it cannot reach the model service (连不上模型服务)**: check the network (and the VPN, if your `glide.conf` uses a private gateway), then turn Glide on under **System Settings → Privacy & Security → Local Network**. macOS asks for this once, when Glide first starts.
+- **The bar shows a yellow note about a slow connection or a slow model**: an answer is late. It is the connection if the request does not get out, or if opening a second connection to the service takes more than 2 s or fails. That can be your network or the way to the service. Otherwise the connection is fine and the model takes long. Glide keeps waiting and the note goes away by itself.
+- **Glide says it cannot reach the model service**: check the network (and the VPN, if your `glide.conf` uses a private gateway), then turn Glide on under **System Settings → Privacy & Security → Local Network**. macOS asks for this once, when Glide first starts.
 - **Glide does not respond to speech and the bar shows no text**: look at `~/Library/Logs/Glide/brain.log`. The line `mic: default input gives only silence` means that the default microphone (often a Bluetooth headset) records silence. Glide has already switched to the Mac's built-in microphone, so speak towards the computer. It does not switch when the default input is a virtual audio device.
-- **A permission is on but has no effect, or macOS keeps asking for it**: macOS ties permissions to the app's signature, so those given to a Glide built on another Mac do not count for this one. Choose **设置…** (Settings) in the ◉ menu and press **重新授权** (Grant again), then turn the switches on. Glide does this by itself at the first start after its signature changed, and opens again once screen recording is on.
+- **A permission is on but has no effect, or macOS keeps asking for it**: macOS ties permissions to the app's signature, so those given to a Glide built on another Mac do not count for this one. Open Settings (⌘, in the ◉ menu) and press the button in the last row of the permissions, then turn the switches on. Glide does this by itself at the first start after its signature changed, and opens again once screen recording is on.
 - **Planning or recognition errors**: `make check` tells you which key or service is at fault.
 - **To see the list of interface elements**: `make observe` prints the elements the model currently sees.
 - Always-listening mode streams microphone audio to the Doubao recognition service, which bills by duration. Turn it off when you are not using it.

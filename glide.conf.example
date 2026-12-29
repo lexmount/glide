@@ -1,5 +1,5 @@
 # Glide settings. Glide reads them from ~/.config/glide/glide.conf. After a change
-# there, choose 设置… (Settings) in the ◉ menu and press 重新载入 (Reload).
+# there, open Settings (Cmd+, in the ◉ menu) and press the reload button.
 # A glide.conf in the repository is installed there by `make app`; git ignores it.
 #
 # A key you leave empty only takes its own feature away. Without speech recognition,
