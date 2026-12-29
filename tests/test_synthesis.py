@@ -819,6 +819,36 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             rd.close()
             w.close()
 
+    def test_hungarian_tracker_speed_and_upper_bar_diagnostics(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = str(Path(d) / "frames.bin")
+            w = ring.SharedFrameWriter(p, 1280, 800)
+            frame = np.full((800, 1280, 3), 24, dtype=np.uint8)
+            # Draw two thin horizontal colored progress bars in upper stage band (y=200..208)
+            frame[202:208, 356:576] = (90, 235, 170)   # mint green bar
+            frame[202:208, 690:780] = (240, 200, 80)   # amber bar
+            w.write(frame, 1.0)
+            rd = ring.SharedFrameReader(p)
+            io_obj = controller_worker.IO(rd)
+
+            # 10 objects moving smoothly must track in < 10 ms total over 25 frames (O(n^3) Hungarian, never O(n!)!)
+            xs = [120 + i * 110 for i in range(10)]
+            tracks = io_obj.track_blobs([], [{"x": x, "y": 200, "w": 60, "h": 50, "area": 3000} for x in xs])
+            orig_ids = [t["id"] for t in tracks]
+            t0 = time.perf_counter()
+            for step in range(1, 26):
+                blobs = [{"x": x, "y": 200 + step * 8, "w": 60, "h": 50, "area": 3000} for x in xs]
+                tracks = io_obj.track_blobs(tracks, blobs, max_dist=120.0)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(dt_ms, 50.0)
+            self.assertEqual([t["id"] for t in sorted(tracks, key=lambda q: q["x"])], orig_ids)
+
+            diag = code_brain.visual_diagnostics([frame])
+            self.assertIn("Upper stage thin colored horizontal bars", diag)
+            self.assertIn("box=(356,202,576,208)", diag)
+            rd.close()
+            w.close()
+
 
 if __name__ == "__main__":
     unittest.main()

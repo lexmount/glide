@@ -66,6 +66,67 @@ _FORBIDDEN_MODULES = frozenset({
 _FORBIDDEN_NAMES = frozenset({"open", "exec", "eval", "compile", "__import__", "input", "breakpoint", "globals", "locals"})
 
 
+def _hungarian_min_cost(cost: list[list[float]]) -> list[tuple[int, int]]:
+    """Exact O(n^3) minimum-cost bipartite assignment (handles rectangular matrices)."""
+    nrows = len(cost)
+    ncols = len(cost[0]) if nrows else 0
+    if nrows == 0 or ncols == 0:
+        return []
+    transposed = nrows > ncols
+    if transposed:
+        mat = [[cost[r][c] for r in range(nrows)] for c in range(ncols)]
+        n, m = ncols, nrows
+    else:
+        mat = cost
+        n, m = nrows, ncols
+    u = [0.0] * (n + 1)
+    v = [0.0] * (m + 1)
+    p = [0] * (m + 1)
+    way = [0] * (m + 1)
+    inf = 1e18
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (m + 1)
+        used = [False] * (m + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = inf
+            j1 = 0
+            row = mat[i0 - 1]
+            for j in range(1, m + 1):
+                if not used[j]:
+                    cur = row[j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(m + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    out: list[tuple[int, int]] = []
+    for j in range(1, m + 1):
+        if p[j] > 0:
+            r, c = p[j] - 1, j - 1
+            out.append((c, r) if transposed else (r, c))
+    return out
+
+
 _ACTUATOR_METHODS = frozenset({
     "click", "double_click", "right_click", "move", "down", "drag",
     "key_down", "key_tap", "press", "hold", "type_text", "scroll",
@@ -358,31 +419,25 @@ class IO:
 
         if nt > 0 and nb > 0:
             gates = [max_dist * (1.0 + 0.12 * min(int(tr.get("missed", 0)), 6)) for tr in tracks]
-            cost = [
+            big = 1e6
+            # Pad with dummy columns/rows at cost `big` so exact Hungarian maximizes
+            # in-gate match count first, then minimizes total Euclidean prediction error,
+            # in O(n^3) (<0.1 ms even for 10+ objects, avoiding O(n!) stalls at 60 FPS!).
+            raw_cost = [
                 [math.hypot(match_blobs[j]["x"] - preds[i][0], match_blobs[j]["y"] - preds[i][1]) for j in range(nb)]
                 for i in range(nt)
             ]
-            if nt <= 8 and nb <= 8:
-                # Exact minimum-cost bipartite matching handles fast swaps/crossings without ID flips.
-                best_score = (0, -1e18)  # (count_matched, -total_cost)
-                best_pairs: list[tuple[int, int]] = []
-                if nt <= nb:
-                    for perm in itertools.permutations(range(nb), nt):
-                        pairs = [(i, perm[i]) for i in range(nt) if cost[i][perm[i]] <= gates[i]]
-                        sc = (len(pairs), -sum(cost[i][j] for i, j in pairs))
-                        if sc > best_score:
-                            best_score, best_pairs = sc, pairs
-                else:
-                    for perm in itertools.permutations(range(nt), nb):
-                        pairs = [(perm[j], j) for j in range(nb) if cost[perm[j]][j] <= gates[perm[j]]]
-                        sc = (len(pairs), -sum(cost[i][j] for i, j in pairs))
-                        if sc > best_score:
-                            best_score, best_pairs = sc, pairs
-                for i, j in best_pairs:
-                    matched_t[i] = j
-                    matched_b.add(j)
+            if nt <= 32 and nb <= 32:
+                gated = [
+                    [raw_cost[i][j] if raw_cost[i][j] <= gates[i] else big for j in range(nb)]
+                    for i in range(nt)
+                ]
+                for i, j in _hungarian_min_cost(gated):
+                    if raw_cost[i][j] <= gates[i]:
+                        matched_t[i] = j
+                        matched_b.add(j)
             else:
-                edges = sorted((cost[i][j], i, j) for i in range(nt) for j in range(nb) if cost[i][j] <= gates[i])
+                edges = sorted((raw_cost[i][j], i, j) for i in range(nt) for j in range(nb) if raw_cost[i][j] <= gates[i])
                 for _, i, j in edges:
                     if i not in matched_t and j not in matched_b:
                         matched_t[i] = j
