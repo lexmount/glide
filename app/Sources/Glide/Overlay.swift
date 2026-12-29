@@ -149,6 +149,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
     var onSubmit: (String) -> Void = { _ in }
     var onToggleListen: () -> Void = {}
     var onCheckPerms: () -> Void = {}
+    var onSettings: () -> Void = {}
     var onQuit: () -> Void = {}
 
     static let W: CGFloat = 560
@@ -176,6 +177,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
     private var text = ""
     private var state = "idle"
     private var listening = false
+    private var voice = true  // the keys for it are there
     private var cardOpen = false
     private var revert: DispatchWorkItem?
     private var visible = true
@@ -292,7 +294,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         revert?.cancel()
         if state == "idle" || state == "listening" { cardOpen = false }
         if ["done", "error", "stopped"].contains(state) {
-            if state == "done" && self.text.count > 26 { cardOpen = true }  // answers are read in the card
+            if state != "stopped" && self.text.count > 26 { cardOpen = true }  // answers are read in the card
             let w = DispatchWorkItem { [weak self] in self?.reset() }
             revert = w
             DispatchQueue.main.asyncAfter(deadline: .now() + (cardOpen ? 14 : 5), execute: w)
@@ -311,6 +313,11 @@ final class Overlay: NSObject, NSTextFieldDelegate {
 
     func setListening(_ on: Bool) {
         listening = on
+        render()
+    }
+
+    func setVoice(_ on: Bool) {
+        voice = on
         render()
     }
 
@@ -346,17 +353,19 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         stateLabel.stringValue = (Self.titles[state] ?? state) + (steps.isEmpty ? "" : " · 第 \(steps.count) 步")
         textLabel.stringValue = text.isEmpty ? "…" : text
         input.placeholderAttributedString = NSAttributedString(
-            string: listening ? "常听中，直接说话，或在这里输入…" : "输入指令，或按两下右 Option 说话",
+            string: listening ? "常听中，直接说话，或在这里输入…" : voice ? "输入指令，或按两下右 Option 说话" : "输入指令",
             attributes: [.foregroundColor: NSColor(white: 1, alpha: 0.4), .font: NSFont.systemFont(ofSize: 14)])
         orb.setState(idle && listening ? "armed" : (idle ? "idle" : state))
 
-        let hasDetail = !steps.isEmpty || (state == "done" && text.count > 26)
+        let hasDetail = !steps.isEmpty || (["done", "error"].contains(state) && text.count > 26)
         chip.isHidden = !hasDetail
         let chipTitle = cardOpen ? "收起" : (steps.isEmpty ? "详情" : "\(steps.count) 步")
         style(chip, title: chipTitle, size: 12, color: NSColor(white: 1, alpha: 0.8), bg: NSColor(white: 1, alpha: 0.1))
 
         if listening {
             style(mic, title: "● 停止常听", size: 13, color: rgb(0xFDA4AF), bg: rgb(0xF43F5E, 0.2), weight: .semibold)
+        } else if !voice {
+            style(mic, title: "语音未配置", size: 13, color: NSColor(white: 1, alpha: 0.45), bg: NSColor(white: 1, alpha: 0.08))
         } else {
             style(mic, title: "开始常听", size: 13, color: rgb(0x1E1B4B), bg: rgb(0xC7D2FE), weight: .semibold)
         }
@@ -416,7 +425,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
 
     @objc private func showMenu() {
         let m = NSMenu()
-        for (title, sel) in [("检查权限", #selector(menuPerms)), ("隐藏浮条（菜单栏 ◉ 可再打开）", #selector(menuHide))] {
+        for (title, sel) in [("设置…", #selector(menuSettings)), ("检查权限", #selector(menuPerms)), ("隐藏浮条（菜单栏 ◉ 可再打开）", #selector(menuHide))] {
             let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
             i.target = self
             m.addItem(i)
@@ -428,6 +437,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         m.popUp(positioning: nil, at: NSPoint(x: 0, y: more.bounds.height + 4), in: more)
     }
 
+    @objc private func menuSettings() { onSettings() }
     @objc private func menuPerms() { onCheckPerms() }
     @objc private func menuHide() { setVisible(false) }
     @objc private func menuQuit() { onQuit() }

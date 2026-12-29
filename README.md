@@ -67,7 +67,7 @@ What happens when you ask for something:
 You need macOS 14 or later, the Xcode command line tools (`xcode-select --install`) and [uv](https://docs.astral.sh/uv/) (`brew install uv`).
 
 1. Clone the repository: `git clone https://github.com/lexmount/glide.git && cd glide`
-2. Run `cp glide.conf.example glide.conf` and fill in your keys. The file is listed in `.gitignore` and will not be committed. If someone gave you a finished `glide.conf`, use that instead.
+2. Run `cp glide.conf.example glide.conf` and fill in your keys. The file is listed in `.gitignore` and will not be committed. If someone gave you a finished `glide.conf`, use that instead. You need not have every key: see [Without some of the keys](#without-some-of-the-keys).
 
    | To get | Set | Keys you need |
    | --- | --- | --- |
@@ -77,7 +77,7 @@ You need macOS 14 or later, the Xcode command line tools (`xcode-select --instal
    For speech recognition, enable streaming recognition 2.0, billed by the hour (`volc.seedasr.sauc.duration`). Your OpenAI account needs access to `gpt-realtime-2.1`, `gpt-6.3-astra` and `gpt-6-luna`.
 3. Run `make app`. It installs the configuration to `~/.config/glide/glide.conf` (mode 600), then builds and opens `/Applications/Glide.app`.
 4. The first launch asks for permissions. In **System Settings → Privacy & Security**, turn on **Accessibility**, **Screen & System Audio Recording** and **Microphone** for Glide. Then quit Glide from the ◉ menu bar icon and open it again.
-5. Run `make check` to test the configuration, models, speech recognition and permissions. When every line shows ✓, you are ready.
+5. Run `make check` to test the configuration, models, speech recognition and permissions. When every line shows ✓, you are ready. A line with ○ is a feature that is off because its key is missing.
 
 To give Glide to a colleague who has none of these tools, see [Packaging](#packaging).
 
@@ -93,7 +93,8 @@ You can speak or type in English or Chinese. The app's own menus, buttons and st
 | Hold right Option and speak | Push-to-talk: Glide acts when you let go |
 | Double-tap Esc | Stop the current task |
 | Text field in the bar | Type a task and press Return. Focus goes back to the app you were in |
-| Buttons in the bar | Turn listening on or off, expand the steps and result, or open the "⋯" menu to check permissions, hide the bar or quit |
+| Buttons in the bar | Turn listening on or off, expand the steps and result, or open the "⋯" menu for settings, permissions, hiding the bar or quitting |
+| **设置…** (Settings) in the ◉ or "⋯" menu | See which features are on, which keys are missing and which permissions are granted; switch the set of models |
 
 While Glide is listening, "stop" or "never mind" ends the task. "No, change that to…" redoes it with the steps so far in mind. After a mere "uh-huh" or "okay", or speech not meant for it, Glide pauses briefly and carries on.
 
@@ -118,7 +119,19 @@ Things to try:
 
 ## Configuration
 
-Settings are applied in this order, each overriding the one before: defaults in `brain/glide_brain/config.py` → `~/.config/glide/glide.conf` (team configuration) → `~/.config/glide/config.json` (personal overrides, optional) → the chosen [set of models](#sets-of-models). After a change, quit Glide from the menu bar and open it again.
+Settings are applied in this order, each overriding the one before: defaults in `brain/glide_brain/config.py` → `~/.config/glide/glide.conf` (team configuration) → `~/.config/glide/config.json` (personal overrides, optional) → the chosen [set of models](#sets-of-models). After a change, choose **设置…** (Settings) in the ◉ menu and press **重新载入** (Reload). **打开配置文件** (Open the conf file) there opens `~/.config/glide/glide.conf`. `make app` replaces that file with the `glide.conf` in the repository only if the latter is newer, and keeps the old one as `glide.conf.bak`.
+
+### Without some of the keys
+
+A missing key only takes its own feature away. **设置…** in the ◉ menu shows what is on and which key is missing for the rest. It checks that a key is filled in, not that it is valid; `make check` tries them.
+
+| Missing | What happens |
+| --- | --- |
+| Doubao speech recognition | No voice. Typed tasks work as usual |
+| Alibaba Cloud, in `openai` | No fast hands, so Glide is late for things that move by themselves. GPT-6 Luna decides whether speech was meant for Glide |
+| Alibaba Cloud, in `mixed` | No fast hands |
+| OpenAI, in `mixed` | Speech recognition does the listening, as in `volcano` |
+| The main model: OpenAI in `openai`, Volcano Engine Ark in `volcano` and `mixed` | No tasks and no voice, only "open X" and web addresses typed in the bar. Choose a set whose keys you have |
 
 ### Sets of models
 
@@ -196,9 +209,11 @@ Speech recognition hotwords are generated automatically:
 
 `scripts/package.sh` builds a disk image in `dist/` that runs on any Apple silicon Mac with macOS 14 or later. It contains its own Python, so nothing else has to be installed.
 
+An image with keys inside is set up already. Its settings show nothing about keys, and it ignores `~/.config/glide/glide.conf`; the user can only switch between the sets of models it has keys for.
+
 - `make package` puts your `glide.conf` inside, so the app works as soon as its permissions are granted. **Anyone who has this image can read the API keys in it.** It is named `Internal`; share it with colleagues only and never publish it. If the conf uses a gateway on a private network, so does the app.
 - `scripts/package.sh --trial trial.conf` is for people outside: it is named `Trial` and is refused if any model in it needs a private network. The keys can be read here too, so use only keys with a spending limit.
-- `scripts/package.sh` without options leaves the keys out. The user puts a `glide.conf` in `~/.config/glide/`.
+- `scripts/package.sh` without options leaves the keys out. The user adds them through **设置…** in the ◉ menu.
 
 The image is signed with your local certificate, not notarized by Apple. On another Mac, the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
 
@@ -225,3 +240,7 @@ The image is signed with your local certificate, not notarized by Apple. On anot
 - It pauses for 2.5 s before sending messages, deleting or paying, and Esc or your voice cancels. It does click and send on your behalf, so keep an eye on anything that goes to other people.
 - Keystrokes and text go only to the app the current task is working in: the one in front when you gave the command, or one opened during the task. Terminals are not specially blocked. If a terminal is in front when you give a command, Glide may type into it.
 - In always-listening mode, microphone audio is sent continuously to the realtime model and to Doubao recognition (both billed by usage), and screenshots are sent to the models. Turn it off when you are not using it.
+
+## License
+
+[Apache License 2.0](LICENSE)

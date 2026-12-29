@@ -28,6 +28,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastTap = Date.distantPast
     let listenItem = NSMenuItem(title: "常听模式（连按两下右 Option）", action: #selector(toggleListening), keyEquivalent: "")
     let modelMenu = NSMenu()
+    let settings = SettingsWindow()
+    var setup = Setup()
+    var news: String?  // to say once the brain is back
     var lastEsc = Date.distantPast
     let token = UUID().uuidString
     let port: UInt16 = 8777
@@ -53,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         modelMenu.delegate = self
         models.submenu = modelMenu
         menu.addItem(models)
+        menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",")
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Glide", action: #selector(quit), keyEquivalent: "q")
         status.menu = menu
@@ -66,7 +70,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         overlay.onSubmit = { [weak self] t in self?.toBrain(["type": "task", "text": t]) }
         overlay.onToggleListen = { [weak self] in self?.toggleListening() }
         overlay.onCheckPerms = { [weak self] in self?.checkPerms() }
+        overlay.onSettings = { [weak self] in self?.openSettings() }
         overlay.onQuit = { [weak self] in self?.quit() }
+        settings.model.onPick = { [weak self] name in self?.useModels(name) }
+        settings.model.onOpenConf = { [weak self] in self?.openConf() }
+        settings.model.onReload = { [weak self] in self?.restartBrain(then: "配置已重新载入") }
         mic.onChunk = { [weak self] d in
             self?.toBrain(["type": "audio", "pcm": d.base64EncodedString()])
             // Voice level for the orb: RMS of the chunk, scaled so speech reaches ~1.
@@ -128,6 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.standardOutput = fh
         p.standardError = fh
         p.terminationHandler = { [weak self] proc in
+            if proc.terminationStatus == 78 { return }  // a slip in the conf file: it said so, and waits for "重新载入"
             DispatchQueue.main.async {
                 self?.overlay.show(state: "error", text: "大脑退出了（\(proc.terminationStatus)），2 秒后重启", steps: nil)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.startBrain() }
@@ -238,7 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if down && !optionDown {
             optionDown = true
             optionDownAt = Date()
-            if !listening {
+            if !listening && setup.voiceOff.isEmpty {
                 talking = true
                 toBrain(["type": "ptt_down"])
                 mic.start()
@@ -252,7 +261,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if !listening { mic.stop() }
                 toBrain(["type": tap ? "ptt_cancel" : "ptt_up"])
             }
-            guard tap else { return }
+            guard tap else {
+                if !setup.voiceOff.isEmpty { overlay.show(state: "error", text: setup.voiceOff, steps: []) }
+                return
+            }
             if Date().timeIntervalSince(lastTap) < 0.5 {
                 lastTap = .distantPast
                 setListening(!listening)
@@ -262,11 +274,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func toggleListening() { setListening(!listening) }
+    @objc func toggleListening() {
+        setListening(!listening)
+        if !setup.voiceOff.isEmpty { openSettings() }
+    }
 
     @objc func showBar() { overlay.setVisible(true) }
 
+    func stopListening() {
+        listening = false
+        mic.stop()
+        status.button?.title = "◉"
+        listenItem.state = .off
+        overlay.setListening(false)
+    }
+
     func setListening(_ on: Bool) {
+        if on && !setup.voiceOff.isEmpty {
+            overlay.show(state: "error", text: setup.voiceOff, steps: [])
+            return
+        }
         listening = on
         toBrain(["type": "listen", "on": on])
         if on { mic.start() } else { mic.stop() }
@@ -357,8 +384,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return ["ok": true]
         case "/listen":
             let on = b["on"] as? Bool ?? false
-            await MainActor.run { setListening(on) }
-            return ["ok": true, "listening": on]
+            let now = await MainActor.run { setListening(on); return listening }
+            return ["ok": now == on, "listening": now]
+        case "/setup":
+            await MainActor.run { apply(Setup(b)) }
+            return ["ok": true]
         case "/task":
             toBrain(["type": "task", "text": b["text"] as? String ?? ""])
             return ["ok": true]
@@ -638,24 +668,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// The sets of models the brain knows (it writes them down when it starts).
+    /// The sets of models the brain knows (it says so when it starts).
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let f = supportDir.appendingPathComponent("models.json")
-        guard let d = try? Data(contentsOf: f), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-              let all = j["all"] as? [String] else { return }
-        let titles = ["openai": "GPT（默认）", "volcano": "火山引擎（豆包）", "mixed": "GPT 听，豆包操作"]
-        for name in all {
-            let i = NSMenuItem(title: titles[name] ?? name, action: #selector(pickModels(_:)), keyEquivalent: "")
+        for s in setup.sets {
+            let i = NSMenuItem(title: Setup.title(s), action: #selector(pickModels(_:)), keyEquivalent: "")
             i.target = self
-            i.representedObject = name
-            i.state = name == j["now"] as? String ? .on : .off
+            i.representedObject = s.name
+            i.state = s.name == setup.models ? .on : .off
             menu.addItem(i)
         }
     }
 
     @objc func pickModels(_ item: NSMenuItem) {
-        guard let name = item.representedObject as? String else { return }
+        if let name = item.representedObject as? String { useModels(name) }
+    }
+
+    func useModels(_ name: String) {
         let f = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/glide/config.json")
         var j: [String: Any] = [:]
         if let d = try? Data(contentsOf: f) {
@@ -674,10 +703,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             overlay.show(state: "error", text: "没有切换：\(error.localizedDescription)", steps: nil)
             return
         }
+        restartBrain(then: "已切换到 \(Setup.titles[name] ?? name)")
+    }
+
+    // MARK: settings
+
+    /// The brain has started, or could not read its conf file.
+    func apply(_ s: Setup) {
+        let first = !setup.known
+        setup = s
+        settings.model.setup = s
+        overlay.setVoice(s.voiceOff.isEmpty)
+        if !s.voiceOff.isEmpty && listening { stopListening() }
+        if s.voiceOff.isEmpty && s.error.isEmpty { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
+        let bad = s.error.isEmpty ? s.tasksOff : s.error
+        if !bad.isEmpty {
+            overlay.show(state: "error", text: bad, steps: [])
+            if first && !s.managed { openSettings() }  // nothing works yet: show what is missing
+        } else if let news {
+            overlay.show(state: "done", text: news, steps: [])
+        }
+        news = nil
+    }
+
+    @objc func openSettings() { settings.show() }
+
+    func openConf() {
+        guard !setup.conf.isEmpty else { return }
+        let f = URL(fileURLWithPath: setup.conf)
+        if !FileManager.default.fileExists(atPath: f.path) {  // start from the example, with the keys left empty
+            let example = Bundle.main.url(forResource: "glide.conf", withExtension: "example").flatMap { try? Data(contentsOf: $0) }
+            try? FileManager.default.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: f.path, contents: example ?? Data("[keys]\n".utf8), attributes: [.posixPermissions: 0o600])
+        }
+        NSWorkspace.shared.open([f], withApplicationAt: URL(fileURLWithPath: "/System/Applications/TextEdit.app"),
+                                configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    func restartBrain(then say: String) {
+        news = say
         brain?.terminationHandler = nil
         brain?.terminate()
         startBrain()
-        overlay.show(state: "done", text: "已切换到 \(item.title)", steps: nil)
     }
 
     @objc func checkPerms() {
@@ -685,7 +752,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let axOK = AXIsProcessTrustedWithOptions(opts)
         let scOK = CGPreflightScreenCaptureAccess()
         if !scOK { CGRequestScreenCaptureAccess() }
-        AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        if setup.known && setup.voiceOff.isEmpty { AVCaptureDevice.requestAccess(for: .audio) { _ in } }
         var missing: [String] = []
         if !axOK { missing.append("辅助功能") }
         if !scOK { missing.append("屏幕录制") }

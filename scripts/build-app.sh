@@ -11,6 +11,7 @@ rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/Glide" "$APP/Contents/MacOS/Glide"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/Glide.icns "$APP/Contents/Resources/Glide.icns"
+cp ../glide.conf.example "$APP/Contents/Resources/glide.conf.example"  # to start from, in Settings
 if SIGN="$("$ROOT/scripts/local-identity.sh")"; then
   ID="${SIGN%% *}"; KC="${SIGN#* }"
   OLD="$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')"

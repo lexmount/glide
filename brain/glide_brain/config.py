@@ -2,10 +2,13 @@
 Glide.app if there is one, the team conf file ~/.config/glide/glide.conf (TOML,
 installed by `make app` from ./glide.conf; holds the API keys under [keys]), a personal
 ~/.config/glide/config.json, then the chosen set of models (`models`, see SETS). Keys are looked up in the environment, then in
-the conf files, then in the login Keychain (service dev.glide.app)."""
+the conf files, then in the login Keychain (service dev.glide.app). fit() then makes do with the keys there are.
+
+An app packaged with keys inside is set up already: it goes by its own conf file alone (see managed())."""
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -118,9 +121,23 @@ def _merge(into: dict, layer: dict, deep: bool = False) -> None:
             into[k] = json.loads(json.dumps(v))
 
 
+def _read(path: Path) -> dict:
+    try:
+        return (tomllib.loads if path.suffix == ".conf" else json.loads)(path.read_text())
+    except ValueError as exc:
+        raise ValueError(f"{path.name}: {exc}") from exc
+
+
+def managed() -> bool:
+    """Whether this app was packaged with its keys inside. Then nothing about them
+    is shown, and no file of the user's changes where the models are or their keys."""
+    packaged = Path(os.environ.get("GLIDE_BUNDLED_CONF") or "/nowhere")
+    return packaged.is_file() and any(str(v).strip() for v in _read(packaged).get("keys", {}).values())
+
+
 def conf_files() -> list[Path]:
     packaged = os.environ.get("GLIDE_BUNDLED_CONF")
-    return [*([Path(packaged)] if packaged else []), CONF_PATH]
+    return [*([Path(packaged)] if packaged else []), *([] if managed() else [CONF_PATH])]
 
 
 def conf() -> dict:
@@ -128,7 +145,7 @@ def conf() -> dict:
     out: dict = {}
     for path in conf_files():
         if path.is_file():
-            _merge(out, tomllib.loads(path.read_text()))
+            _merge(out, _read(path))
     return out
 
 
@@ -145,12 +162,16 @@ def at_providers(cfg: dict) -> dict:
     return cfg
 
 
-def load() -> dict:
+def load(models: str | None = None) -> dict:
+    """The settings, with the chosen set of models or the one named."""
     cfg = json.loads(json.dumps({**DEFAULTS, "providers": PROVIDERS, "sets": SETS, "models": "openai"}))
     team = {k: v for k, v in conf().items() if k != "keys"}
-    user = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.is_file() else {}
+    user = _read(CONFIG_PATH) if CONFIG_PATH.is_file() else {}
     _merge(cfg, team)
+    if managed():  # only the choice among its own sets is the user's
+        user = {"models": user["models"]} if user.get("models") in cfg["sets"] else {}
     _merge(cfg, user)
+    cfg["models"] = models or cfg["models"]
     if cfg["models"] not in cfg["sets"]:
         raise ValueError(f"models = {cfg['models']!r}: choose one of {', '.join(cfg['sets'])}")
     for role, spec in cfg["sets"][cfg["models"]].items():
@@ -161,13 +182,90 @@ def load() -> dict:
     return at_providers(cfg)
 
 
-def tell_app(cfg: dict) -> None:
-    """For the app's menu: which sets of models there are and which one is on."""
-    SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
-    (SUPPORT_DIR / "models.json").write_text(json.dumps({"now": cfg["models"], "all": list(cfg["sets"])}))
+# What each part does, for the app's settings.
+PARTS = {"precise": "看屏幕做任务", "realtime": "听你说话", "asr": "语音识别", "reflex": "快手",
+         "planner": "判断话是不是对 Glide 说的", "vision": "核对结果"}
+
+
+def needs(cfg: dict) -> dict[str, list[str]]:
+    """The names of the keys each part needs."""
+    out = {role: [cfg[role]["key"]] for role in ROLES}
+    out["asr"] = [cfg["asr"]["app_id_key"], cfg["asr"]["token_key"]]
+    if cfg["realtime"].get("enabled") and cfg["realtime"].get("model"):
+        out["realtime"] = [cfg["realtime"]["key"]]
+    return out
+
+
+def fit(cfg: dict) -> dict:
+    """Make do with the keys there are. A small job whose model has no key goes to
+    another model that can do it; a feature that cannot do without is switched off
+    (`off`: its missing keys), and the rest works as usual. `setup` tells the app."""
+    has = functools.cache(lambda name: bool(secret(name)))
+    need = needs(cfg)
+    lack = {part: [k for k in keys if not has(k)] for part, keys in need.items()}
+    models, instead = {r: cfg[r] for r in ROLES}, {}
+    for role, others in (("planner", ("vision", "precise")), ("vision", ("planner", "precise"))):
+        if lack[role] and (other := next((o for o in others if not lack[o]), None)):
+            cfg[role], instead[role] = dict(models[other]), models[other]["model"]
+    worker = "precise" if cfg["realtime"].get("enabled") else "planner"  # (without the front, the planner does the tasks)
+    off = {"tasks": [] if worker in instead else lack[worker]}
+    off["voice"] = [*lack["asr"], *(k for k in off["tasks"] if k not in lack["asr"])]
+    off["fast"] = lack["reflex"]
+    cfg["off"] = {k: v for k, v in off.items() if v}
+    deaf = lack.get("realtime")
+    if deaf or off["voice"]:
+        cfg["realtime"]["model"] = ""  # no session: typed tasks need none, and speech recognition can do the listening
+    if off["fast"]:
+        cfg["reflex"]["model"] = ""
+
+    def missing(keys: list[str]) -> str:
+        return "缺少 " + "、".join(keys)
+
+    def row(name: str, gone: list[str], other: str = "") -> dict:
+        return {"name": name, "state": "off" if gone else "part" if other else "on", "note": missing(gone) if gone else other}
+
+    def by(role: str) -> str:
+        return f"{missing(lack[role])}，由 {instead[role]} 代做" if role in instead else ""
+
+    rows = [row("打字做任务", off["tasks"]),
+            row("语音", off["voice"], f"{missing(deaf)}，改由语音识别来听" if deaf else "")]
+    if not off["tasks"]:  # what helps with a task
+        rows += [row("快手（跟上自己在动的画面）", off["fast"]), row("做完后核对结果", [], by("vision"))]
+        if not off["voice"]:
+            rows.append(row("分辨是不是在对 Glide 说话", [], by("planner")))
+    sets = []
+    for name in cfg["sets"]:
+        try:
+            keys = dict.fromkeys(k for ks in needs(load(name)).values() for k in ks)
+            sets.append({"name": name, "missing": [k for k in keys if not has(k)]})
+        except (KeyError, TypeError, ValueError):  # a set of the user's own, not written right
+            sets.append({"name": name, "missing": ["?"]})
+    parts: dict[str, list[str]] = {}
+    for part, keys in need.items():
+        for k in keys:
+            parts.setdefault(k, []).append(PARTS[part])
+    cfg["setup"] = {"managed": managed(), "models": cfg["models"], "sets": sets, "features": rows, "conf": str(CONF_PATH),
+                    "keys": [{"name": k, "set": has(k), "for": "、".join(v)} for k, v in parts.items()],
+                    "tasks_off": why_off(cfg, "tasks"), "voice_off": why_off(cfg, "voice")}
+    if managed():
+        cfg["setup"].update(sets=[s for s in sets if not s["missing"] or s["name"] == cfg["models"]], features=[], keys=[], conf="")
+    return cfg
+
+
+def why_off(cfg: dict, what: str) -> str:
+    """For the user: why tasks or voice cannot be used; empty if they can."""
+    gone = cfg.get("off", {}).get(what)
+    if not gone:
+        return ""
+    why = "这个安装包没有配好" if managed() else f"没有配置 {'、'.join(gone)}（菜单栏 ◉ → 设置）"
+    if what == "tasks":
+        return f"还不能做任务：{why}"
+    return f"语音用不了：{why}" + ("" if "tasks" in cfg["off"] else "。可以照常打字")
 
 
 def secret(name: str) -> str | None:
+    if managed():
+        return str(conf()["keys"].get(name) or "").strip() or None
     if os.environ.get(name):
         return os.environ[name]
     if v := str(conf().get("keys", {}).get(name) or "").strip():
