@@ -170,6 +170,7 @@ async def generate_controller(
     diagnostics: str = "",
     audio_summary: str = "",
     prior_feedback: str = "",
+    effort: str | None = None,
 ) -> tuple[str | None, str]:
     """Ask the System-2 Code Brain to write a validated `def control(io):` policy via streaming API."""
     parts = [f"Task / real-time control goal:\n{goal}"]
@@ -185,7 +186,7 @@ async def generate_controller(
     t0 = time.perf_counter()
     model_name = llm.spec["model"]
     use_chat = llm.spec.get("api") == "chat" or not model_name.startswith("gpt-")
-    effort = (llm.spec.get("extra") or {}).get("reasoning_effort", "low")
+    effort = effort or (llm.spec.get("extra") or {}).get("reasoning_effort", "none")
 
     if use_chat:
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]

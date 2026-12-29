@@ -37,6 +37,7 @@ class VisionController:
         *,
         shared_frames_path: str | None = None,
         audio_feed_path: str | None = None,
+        agent_names: tuple[str, ...] = (),
         user_uid: int | None = None,
         log=print,
     ) -> None:
@@ -48,6 +49,7 @@ class VisionController:
         self.log = log
         self.user_uid = user_uid
         self.audio_feed_path = audio_feed_path
+        self.agent_names = tuple(agent_names)
         self._owns_frames = shared_frames_path is None
         self._tmpdir = tempfile.TemporaryDirectory(prefix="glide-ctrl-")
         self.code_path = Path(self._tmpdir.name) / "ctrl.py"
@@ -131,6 +133,8 @@ class VisionController:
             cmd.append("--restrict")
         if self.audio_feed_path:
             cmd.extend(["--live-audio", "--audio-feed", self.audio_feed_path])
+        if self.agent_names:
+            cmd.extend(["--agent-names", ",".join(self.agent_names)])
 
         kwargs: dict[str, Any] = {}
         if self.user_uid is not None:

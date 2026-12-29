@@ -32,19 +32,25 @@ _REPORTED_SPEECH = re.compile(
     r"(?:他说|她说|刚才说|上面写着).{0,10}(?:停|等一下|别动)",
     re.I,
 )
+_NOUN_STOP = re.compile(
+    r"\b(?:next|last|bus|train|metro|subway|pit|first|final|one\s+more|the\s+word[,\s]+)\s*stop\b|"
+    r"\bstop\s+(?:sign|light|watch|gap|button)\b",
+    re.I,
+)
 _OTHER_ADDRESSEE = re.compile(
-    r"^(?:(?i:hey|hi|yo|excuse\s+me)[,\s]+)?"
-    r"(?!(?i:glide|assistant|agent|ai|computer|bot|buddy|skydive)\b)"
-    r"([A-Z][a-z]{2,14})(?:,\s*|\s+)(?i:stop|wait|hold\s+on|pause|cancel|don'?t|please|can\s+you)\b"
+    r"^(?:(?i:hey|hi|yo|excuse\s+me)[,\s]+)?([A-Z][a-z]{2,14})(?:,\s*|\s+)"
+    r"(?i:please\s+)?(?i:stop|wait|hold\s+on|pause|cancel|don'?t|can\s+you)\b"
 )
 _DIRECT_STOP = re.compile(
-    r"^(?:hey\s+(?:glide|assistant|agent|ai|computer)[,\s]+)?"
-    r"(?:please\s+)?"
+    r"^(?:(?:hey|hi)\s+)?(?:[a-z]{2,14}[,\s]+)?(?:please\s+)?"
     r"(?:stop(?:\s+(?:now|it|that|clicking|acting|please|right\s+now))?|"
     r"halt|freeze|abort|cancel(?:\s+(?:it|that|now))?|hold\s+on|wait(?:\s+a\s+(?:sec|second|moment|minute))?|"
     r"never\s*mind|enough|quit|hands\s+off|that'?s\s+enough|"
     r"停|停下|停止|别动|别做了|别点了|算了|取消|够了|等等|等一下|先停一下)$",
     re.I,
+)
+_PERSONA_PAT = re.compile(
+    r"\b(?:your\s+name\s+is|you\s+are\s+called|called|addressed\s+to|respond\s+(?:only\s+)?to)\s+[\"“']?([A-Z][a-z]{2,14})[\"”']?",
 )
 _STOP_KEYWORD = re.compile(
     r"\b(?:stop|halt|freeze|abort|cancel|hold\s+on|wait\s+a\s+sec|never\s*mind|quit)\b|"
@@ -75,15 +81,28 @@ def is_echo(heard: str, last_spoken: str) -> bool:
     return bool(wa) and len(wa) >= 2 and (len(wa & wb) / len(wa)) >= 0.8
 
 
+DEFAULT_AGENT_NAMES = ("glide", "assistant", "agent", "skydive", "computer", "bot", "buddy")
+
+
+def extract_agent_names(prompt: str) -> tuple[str, ...]:
+    """Extract any persona names assigned to the agent in a task prompt."""
+    found = list(DEFAULT_AGENT_NAMES)
+    for m in _PERSONA_PAT.finditer(prompt or ""):
+        name = m.group(1).lower()
+        if name not in found and name not in ("the", "this", "that", "only", "real", "direct", "stop"):
+            found.append(name)
+    return tuple(found)
+
+
 def classify_utterance(
     text: str,
     *,
     last_spoken: str = "",
-    agent_names: tuple[str, ...] = ("glide", "assistant", "agent", "skydive"),
+    agent_names: tuple[str, ...] = DEFAULT_AGENT_NAMES,
 ) -> str:
     """Fast local verdict: `'stop' | 'redirect' | 'ignore' | 'command'`.
 
-    - `'ignore'`: backchannel, echo, negated stop, quoted speech, or addressed to someone else.
+    - `'ignore'`: backchannel, echo, negated stop, noun use ("next stop"), quoted speech, or addressed to someone else.
     - `'stop'`: unambiguous direct halt addressed to the agent (<1 ms, zero model call).
     - `'redirect'`: mid-task correction/revision ("actually switch to red", "不对，改成…").
     - `'command'`: general instruction or ambiguous speech (send to model / intent decider).
@@ -100,15 +119,18 @@ def classify_utterance(
         return "ignore"
     if _REPORTED_SPEECH.search(raw):
         return "ignore"
+    if _NOUN_STOP.search(raw):
+        return "ignore"
+    names_set = {n.lower() for n in agent_names} | set(DEFAULT_AGENT_NAMES)
     if m := _OTHER_ADDRESSEE.match(raw):
         who = m.group(1).lower()
-        if who not in agent_names:
+        if who not in names_set and who not in ("please", "stop", "wait", "hold", "pause", "cancel", "now"):
             return "ignore"
     if _DIRECT_STOP.match(stripped):
         return "stop"
     if _REDIRECT_KEYWORD.search(raw):
         return "redirect"
-    # If the utterance contains a stop word and is short (<8 words) and mentions the agent or stands cleanly, treat as stop.
+    # If the utterance contains a stop word and is short (<8 words) and not conditional/negated, treat as stop.
     words = raw.split()
     if _STOP_KEYWORD.search(raw) and len(words) <= 6 and not any(w.lower() in ("if", "when", "until", "don't", "not") for w in words):
         return "stop"

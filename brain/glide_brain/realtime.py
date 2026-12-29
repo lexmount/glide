@@ -31,7 +31,7 @@ from .clock import ActionTiming, SessionClock, TelemetryLog
 from .controller import VisionController
 from .hands import Hands
 from .instant import match_instant
-from .interruption import classify_utterance, is_echo
+from .interruption import classify_utterance, extract_agent_names, is_echo
 from .llm import LLM
 from .line import RECONNECTING, Line
 from .memory import HistoryStore
@@ -456,7 +456,7 @@ class RealtimeFront:
                 continue
             is_final = bool(ev.get("final"))
             onset_t = ev.get("t")
-            cls = classify_utterance(txt, last_spoken=self.last_said)
+            cls = classify_utterance(txt, last_spoken=self.last_said, agent_names=extract_agent_names(self.request))
             if is_final:
                 self.history_store.add(
                     "speech",
@@ -1087,9 +1087,9 @@ class RealtimeFront:
                     for rgb in rgb_frames[-1:]:
                         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
                         h, w = bgr.shape[:2]
-                        if w > 960:
-                            bgr = cv2.resize(bgr, (960, max(1, round(h * 960 / w))), interpolation=cv2.INTER_AREA)
-                        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                        if w > 768:
+                            bgr = cv2.resize(bgr, (768, max(1, round(h * 768 / w))), interpolation=cv2.INTER_AREA)
+                        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
                         if ok:
                             b64_frames.append(base64.b64encode(buf.tobytes()).decode("ascii"))
                 except Exception:
@@ -1129,6 +1129,7 @@ class RealtimeFront:
             if not code:
                 b64_frames, diag, aud_sum = await _capture_context()
                 await self.hands.status("thinking", "编写实时视觉控制程序…", self.steps)
+                effort = "low" if (repair_try > 0 or bool(act.get("replace"))) else "none"
                 code, status = await code_brain.generate_controller(
                     self.code_brain,
                     ctrl_goal,
@@ -1136,6 +1137,7 @@ class RealtimeFront:
                     diagnostics=diag,
                     audio_summary=aud_sum,
                     prior_feedback=self.last_ctrl_feedback,
+                    effort=effort,
                 )
                 self.log(f"realtime: code_brain controller gen (try {repair_try + 1}) -> {status}")
                 if not code:
@@ -1156,6 +1158,7 @@ class RealtimeFront:
                     ctrl_goal,
                     shared_frames_path=getattr(self.hands, "shared_frames_path", None),
                     audio_feed_path=str(self.audio_feed.path) if self.audio_feed and self.audio_feed.refresh_enabled() else None,
+                    agent_names=extract_agent_names(self.request + "\n" + ctrl_goal),
                     log=lambda m: self.log("realtime: " + m),
                 )
             except Exception as exc:

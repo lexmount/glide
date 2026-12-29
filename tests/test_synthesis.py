@@ -91,12 +91,21 @@ class TestSelectiveInterruption(unittest.TestCase):
             'the sign says "stop"',
             "Hey Alex, stop doing that",
             "Sarah wait for me",
+            "Next stop, Central Park.",
+            "He said, the word, stop.",
             "uh-huh",
             "mm-hm",
             "嗯嗯",
             "好的",
         ):
             self.assertEqual(interruption.classify_utterance(s), "ignore", s)
+
+        # Dynamic persona name extraction & recognition
+        names = interruption.extract_agent_names("Your name is Nova. Only respond to orders addressed to Nova.")
+        self.assertIn("nova", names)
+        self.assertEqual(interruption.classify_utterance("Nova, please stop now.", agent_names=names), "stop")
+        self.assertEqual(interruption.classify_utterance("Sam, stop, you're blocking the camera.", agent_names=names), "ignore")
+        self.assertEqual(interruption.classify_utterance("Nova, don't stop. Keep printing.", agent_names=names), "ignore")
 
     def test_echo_and_redirect(self):
         self.assertEqual(

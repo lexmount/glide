@@ -89,7 +89,14 @@ def validate_controller_ast(source: str) -> None:
 
 
 class IO:
-    def __init__(self, frames: SharedFrameReader, *, live_audio: bool = False, audio_path: str | None = None) -> None:
+    def __init__(
+        self,
+        frames: SharedFrameReader,
+        *,
+        live_audio: bool = False,
+        audio_path: str | None = None,
+        agent_names: tuple[str, ...] = (),
+    ) -> None:
         self._frames = frames
         self._seen = 0
         self._said = 0
@@ -102,6 +109,7 @@ class IO:
         self._notes = NoteDetector()
         if self._audio.enabled and self._audio.history_events:
             self._notes.read(self._audio.history_events)
+        self._agent_names = agent_names
         self._wake_audio = False
         self._held_keys: set[str] = set()
 
@@ -120,13 +128,13 @@ class IO:
     def intervals(self, last_n: int = 12) -> list[int]:
         return self._notes.intervals(last_n)
 
-    def recent_notes(self, seconds: float = 60.0) -> list[dict]:
+    def recent_notes(self, seconds: float = 60.0, min_rms: float = 0.0) -> list[dict]:
         """All detected notes (including pre-start lookback) within the last `seconds`."""
         notes = list(self._notes.recent_notes)
         if not notes:
             return []
         cutoff = notes[-1]["t"] - float(seconds)
-        return [n for n in notes if n["t"] >= cutoff]
+        return [n for n in notes if n["t"] >= cutoff and float(n.get("rms") or 0.0) >= float(min_rms)]
 
     def recent_speech(self, seconds: float = 60.0) -> list[dict]:
         """All speech utterances (including pre-start lookback) within the last `seconds`."""
@@ -139,10 +147,10 @@ class IO:
         cutoff = last_t - float(seconds)
         return [e for e in items if not isinstance(e.get("t"), (int, float)) or e["t"] >= cutoff]
 
-    @staticmethod
-    def classify_speech(text: str) -> str:
+    def classify_speech(self, text: str, agent_names: tuple[str, ...] | list[str] | None = None) -> str:
         """Fast selective interruption verdict: 'stop' | 'redirect' | 'ignore' | 'command'."""
-        return classify_utterance(text)
+        names = tuple(agent_names) if agent_names else self._agent_names
+        return classify_utterance(text, agent_names=names) if names else classify_utterance(text)
 
     @staticmethod
     def speech(events: list[dict]) -> list[dict]:
@@ -390,14 +398,17 @@ def main() -> int:
     live_audio = "--live-audio" in sys.argv
     restrict = "--restrict" in sys.argv
     audio_path = None
+    agent_names: tuple[str, ...] = ()
     for i, arg in enumerate(sys.argv):
         if arg == "--audio-feed" and i + 1 < len(sys.argv):
             audio_path = sys.argv[i + 1]
+        elif arg == "--agent-names" and i + 1 < len(sys.argv):
+            agent_names = tuple(x.strip().lower() for x in sys.argv[i + 1].split(",") if x.strip())
 
     source = open(code_path, encoding="utf-8").read()
     validate_controller_ast(source)
 
-    io = IO(SharedFrameReader(frames_path), live_audio=live_audio, audio_path=audio_path)
+    io = IO(SharedFrameReader(frames_path), live_audio=live_audio, audio_path=audio_path, agent_names=agent_names)
     if restrict:
         _apply_seccomp()
 
