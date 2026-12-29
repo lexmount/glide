@@ -298,7 +298,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
             if state != "stopped" && self.text.count > 26 { cardOpen = true }  // answers are read in the card
             let w = DispatchWorkItem { [weak self] in self?.reset() }
             revert = w
-            DispatchQueue.main.asyncAfter(deadline: .now() + (cardOpen ? 14 : 5), execute: w)
+            DispatchQueue.main.asyncAfter(deadline: .now() + (cardOpen ? max(14, min(60, Double(self.text.count) / 4)) : 5), execute: w)
             // Back to "listening" look after a moment; the answer stays in the card.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                 guard let self, self.state == state, !w.isCancelled else { return }

@@ -487,6 +487,17 @@ class Voice(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((len(ops), len(more)), (typed, 1), text)
 
 
+class Aloud(unittest.TestCase):
+    def test_answers_are_read_not_only_announced(self):
+        two = "机器学习就是让计算机通过数据自己“学规律”的方法，而不是把所有规则都手写出来。\n\n简单说，就是给它很多例子，它会找出模式。"
+        self.assertEqual(realtime.aloud(two), two.replace("\n\n", ""))
+        self.assertEqual(realtime.aloud("Pi is about 3.14. It never ends."), "Pi is about 3.14. It never ends.")
+        long = "".join(f"这是第{n}句，说得不长也不短，刚刚好。" for n in range(20))
+        said = realtime.aloud(long)
+        self.assertTrue(said.startswith("这是第0句") and said.endswith("刚刚好。其余的在浮窗里。") and len(said) < 125, said)
+        self.assertLess(len(realtime.aloud("长" * 500)), 125)
+
+
 class Rambling(unittest.IsolatedAsyncioTestCase):
     async def test_asked_again_with_thinking(self):
         m = LLM({"model": "m", "key": "K", "base_url": "http://x", "api": "chat", "think_extra": {"thinking": "on"}})

@@ -3,6 +3,15 @@ import ScreenCaptureKit
 
 /// Screenshots through ScreenCaptureKit. Glide's own windows are left out.
 enum Shot {
+    /// Asking for the screen without permission makes macOS put up its dialog,
+    /// every time: never do that from here.
+    static func shareable(_ noDesktop: Bool) async throws -> SCShareableContent {
+        guard CGPreflightScreenCaptureAccess() else {
+            throw NSError(domain: "glide", code: 5, userInfo: [NSLocalizedDescriptionKey: "no screen recording permission"])
+        }
+        return try await SCShareableContent.excludingDesktopWindows(noDesktop, onScreenWindowsOnly: true)
+    }
+
     static func jpeg(_ img: CGImage, quality: CGFloat = 0.7) -> Data? {
         let rep = NSBitmapImageRep(cgImage: img)
         return rep.representation(using: .jpeg, properties: [.compressionFactor: quality])
@@ -11,7 +20,7 @@ enum Shot {
     /// The display under the frontmost app's window, at most `maxWidth` px
     /// wide. `origin` and `pt_per_px` map image pixels back to screen points.
     static func display(maxWidth: Int = 1280, mark: CGPoint? = nil) async throws -> [String: Any] {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await shareable(false)
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let frontWin = content.windows.first { $0.owningApplication?.processID == frontPid && $0.isOnScreen && $0.frame.width > 100 }
         let center = frontWin.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
@@ -38,7 +47,7 @@ enum Shot {
     /// Just a screen rectangle (global points), sharper than the display shot:
     /// what the locator sees when it must find something in the front window.
     static func region(_ r: CGRect, maxWidth: Int = 1280, mark: CGPoint? = nil, quality: CGFloat = 0.8) async throws -> [String: Any] {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await shareable(false)
         let center = CGPoint(x: r.midX, y: r.midY)
         let disp = content.displays.first { $0.frame.contains(center) } ?? content.displays.first!
         let rect = r.intersection(disp.frame)
@@ -70,7 +79,7 @@ enum Shot {
     /// small picture of just this answers the model a second sooner than the
     /// whole display does.
     static func front(maxWidth: Int, quality: CGFloat, mark: CGPoint?) async throws -> [String: Any] {
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let content = try await shareable(true)
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let wins = content.windows.filter { $0.owningApplication?.processID == pid && $0.isOnScreen && $0.frame.width > 40 && $0.frame.height > 30 }
         guard let main = wins.first(where: { $0.windowLayer == 0 && $0.frame.width > 200 }) ?? wins.first,
@@ -84,7 +93,7 @@ enum Shot {
     /// The display (or a rectangle of it) as a coarse grey grid, one byte per
     /// cell: cheap to compare, so "did anything change, and how much".
     static func grid(cols: Int, rect: CGRect?) async throws -> [String: Any] {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await shareable(false)
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let frontWin = content.windows.first { $0.owningApplication?.processID == frontPid && $0.isOnScreen && $0.frame.width > 100 }
         let at = rect.map { CGPoint(x: $0.midX, y: $0.midY) } ?? frontWin.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
@@ -127,7 +136,7 @@ enum Shot {
 
     /// The front window of `app` (by name) onto the clipboard as an image.
     static func windowToClipboard(app: String) async throws -> String? {
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let content = try await shareable(true)
         let n = app.lowercased()
         let wins = content.windows.filter {
             let name = ($0.owningApplication?.applicationName ?? "").lowercased()

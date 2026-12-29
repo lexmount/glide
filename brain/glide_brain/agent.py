@@ -48,7 +48,7 @@ STOP_ONLY = re.compile(r"^(停|停下|停下来|停一下|停止|别做了|别�
 
 INTENT = """你在给语音助手 Glide 做判断。麦克风一直开着，会听到用户对 Glide 下的指令，也会听到用户和别人聊天、打电话、自言自语。
 根据这句话（以及 Glide 正在做的事、最近的任务）判断它属于哪类，只回复 JSON：{"kind": "command" | "stop" | "chat"}
-- command：让 Glide 做事或回答问题，包括纠正/补充正在做的事（"不对，改成…""再长一点""撤回"）、问屏幕上的东西。以电脑上的动作开头的（输入、写、回复、发、点、打开、搜……）是 command，后面跟着的是要处理的内容，内容本身像聊天也一样。
+- command：让 Glide 做事或回答问题（知识、建议、写东西都算），跟它打招呼，问它是谁、会什么，包括纠正/补充正在做的事（"不对，改成…""再长一点""撤回"）、问屏幕上的东西。以电脑上的动作开头的（输入、写、回复、发、点、打开、搜……）是 command，后面跟着的是要处理的内容，内容本身像聊天也一样。
 - stop：让 Glide 停下（"停""别弄了""等一下"）。
 - chat：不是对 Glide 说的，或者没说完、听不出要做什么。拿不准时选 chat。"""
 
@@ -60,7 +60,8 @@ def fmt_obs(obs: dict, shot: dict | None = None, limit_chars: int = 9000, scaled
     k = shot["pt_per_px"] if shot else 1.0
     kx, ky = (k * shot["width"] / 1000, k * shot["height"] / 1000) if shot and scaled else (k, k)
     ox, oy = (shot["origin_x"], shot["origin_y"]) if shot else (0, 0)
-    lines = [f"最前面的 App：{obs.get('app')}（{obs.get('bundle')}） 窗口：{obs.get('window') or '-'}"]
+    now = time.localtime()
+    lines = [f"现在是 {time.strftime('%Y-%m-%d %H:%M', now)}，星期{'一二三四五六日'[now.tm_wday]}", f"最前面的 App：{obs.get('app')}（{obs.get('bundle')}） 窗口：{obs.get('window') or '-'}"]
     lines.append("正在运行：" + "、".join(obs.get("apps", [])[:30]))
     lines.append("元素清单（编号 角色 名称 [当前值] @中心坐标）：")
     used = 0
