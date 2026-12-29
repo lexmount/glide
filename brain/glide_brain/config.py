@@ -207,6 +207,8 @@ def fit(cfg: dict) -> dict:
     for role, others in (("planner", ("vision", "precise")), ("vision", ("planner", "precise"))):
         if lack[role] and (other := next((o for o in others if not lack[o]), None)):
             cfg[role], instead[role] = dict(models[other]), models[other]["model"]
+    if "planner" in instead:
+        cfg["judge_s"] = 4  # GPT-6 Luna judges what was said as well, but takes 2 s instead of 0.7
     worker = "precise" if cfg["realtime"].get("enabled") else "planner"  # (without the front, the planner does the tasks)
     off = {"tasks": [] if worker in instead else lack[worker]}
     off["voice"] = [*lack["asr"], *(k for k in off["tasks"] if k not in lack["asr"])]

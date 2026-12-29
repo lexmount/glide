@@ -2068,7 +2068,7 @@ class RealtimeFront:
         if not self.by_voice or not self.meant:
             return False
         try:
-            return await asyncio.wait_for(asyncio.shield(self.meant), 1.5) == "chat"
+            return await asyncio.wait_for(asyncio.shield(self.meant), self.cfg.get("judge_s", 1.5)) == "chat"
         except (TimeoutError, asyncio.TimeoutError):
             return False  # no verdict in time: the realtime model's word stands
 

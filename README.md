@@ -128,7 +128,7 @@ A missing key only takes its own feature away. **设置…** in the ◉ menu sho
 | Missing | What happens |
 | --- | --- |
 | Doubao speech recognition | No voice. Typed tasks work as usual |
-| Alibaba Cloud, in `openai` | No fast hands, so Glide is late for things that move by themselves. GPT-6 Luna decides whether speech was meant for Glide |
+| Alibaba Cloud, in `openai` | No fast hands, so Glide is late for things that move by themselves. GPT-6 Luna decides whether speech was meant for Glide, about a second later than Qwen |
 | Alibaba Cloud, in `mixed` | No fast hands |
 | OpenAI, in `mixed` | Speech recognition does the listening, as in `volcano` |
 | The main model: OpenAI in `openai`, Volcano Engine Ark in `volcano` and `mixed` | No tasks and no voice, only "open X" and web addresses typed in the bar. Choose a set whose keys you have |

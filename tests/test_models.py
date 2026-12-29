@@ -133,7 +133,7 @@ class Fit(unittest.IsolatedAsyncioTestCase):
         cfg = self.fit("openai", GPT, *ASR)
         self.assertEqual(list(cfg["off"]), ["fast"])
         self.assertEqual((cfg["planner"]["model"], cfg["planner"]["key"], cfg["reflex"]["model"]), ("gpt-6-luna", GPT, ""))
-        self.assertEqual((cfg["realtime"]["model"], self.states(cfg)), ("gpt-realtime-2.1", "++-+~"))
+        self.assertEqual((cfg["realtime"]["model"], self.states(cfg), cfg["judge_s"]), ("gpt-realtime-2.1", "++-+~", 4))
 
     def test_nothing_to_work_with(self):
         cfg = self.fit("openai", QWEN, *ASR)
