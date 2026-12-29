@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -16,15 +17,13 @@ from pathlib import Path
 DEFAULTS = {
     # Text-only planner: reads the accessibility element list. Fast.
     "planner": {
-        "base_url": "https://token.dev.lexmount.net/v1",
-        "key": "OPENAI_API_KEY",
+        "provider": "qwen",
         "model": "qwen3.8-flash",
-        "extra": {"reasoning_effort": "none"},
+        "extra": {"enable_thinking": False},
     },
     # Used only when the element list is not enough and a screenshot is needed.
     "vision": {
-        "base_url": "https://token.dev.lexmount.net/v1",
-        "key": "OPENAI_API_KEY",
+        "provider": "openai",
         "model": "gpt-6-luna",
         "extra": {"reasoning_effort": "low"},
     },
@@ -32,18 +31,16 @@ DEFAULTS = {
     # realtime model keeps failing. On 72 web tasks it did as well as or a little
     # better than GPT-6.1 Terra and GPT-6.2 Sol, in fewer looks.
     "precise": {
-        "base_url": "https://token.dev.lexmount.net/v1",
-        "key": "OPENAI_API_KEY",
+        "provider": "openai",
         "model": "gpt-6.3-astra",
         "extra": {"reasoning_effort": "low"},
     },
     # The fast hands (reflex.py): a small vision model that does not think, for
     # what is gone within a second. It must answer in coordinates 0-1000.
     "reflex": {
-        "base_url": "https://token.dev.lexmount.net/v1",
-        "key": "OPENAI_API_KEY",
+        "provider": "qwen",
         "model": "qwen3.7-flash",
-        "extra": {"reasoning_effort": "none"},
+        "extra": {"enable_thinking": False},
         "every_s": 0.3,  # a look this often
         "at_once": 3,  # looks under way at the same time
         "shot_px": 960,
@@ -64,8 +61,7 @@ DEFAULTS = {
     # goes back to speech recognition + planner loop.
     "realtime": {
         "enabled": True,
-        "url": "wss://token.dev.lexmount.net/v1/realtime",
-        "key": "OPENAI_API_KEY",
+        "provider": "openai",
         "model": "gpt-realtime-2.1",
         "silence_ms": 500,
         "max_rounds": 24,  # a drawing takes a dozen parts, each looked at
@@ -82,9 +78,11 @@ DEFAULTS = {
 }
 
 # Where a model is served: a role that names a `provider` gets its address and
-# key from here. Both can be changed under [providers.<name>] in glide.conf.
+# key from here. Both can be changed under [providers.<name>] in glide.conf, to
+# reach the same models through a gateway.
 PROVIDERS = {
-    "tokenhub": {"base_url": "https://token.dev.lexmount.net/v1", "key": "OPENAI_API_KEY"},
+    "openai": {"base_url": "https://api.openai.com/v1", "key": "OPENAI_API_KEY"},
+    "qwen": {"base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "key": "DASHSCOPE_API_KEY"},
     "volcano": {"base_url": "https://ark.cn-beijing.volces.com/api/v3", "key": "ARK_API_KEY"},
 }
 
@@ -134,6 +132,19 @@ def conf() -> dict:
     return out
 
 
+def at_providers(cfg: dict) -> dict:
+    """Give each model that only names its provider the address and key."""
+    cfg.setdefault("providers", PROVIDERS)
+    for role in ROLES:
+        if where := cfg[role].get("provider"):
+            cfg[role] = {**cfg["providers"][where], **cfg[role]}
+    rt = cfg["realtime"]
+    if where := rt.get("provider"):
+        spec = cfg["providers"][where]
+        cfg["realtime"] = {"url": re.sub("^http", "ws", spec["base_url"].rstrip("/")) + "/realtime", "key": spec["key"], **rt}
+    return cfg
+
+
 def load() -> dict:
     cfg = json.loads(json.dumps({**DEFAULTS, "providers": PROVIDERS, "sets": SETS, "models": "openai"}))
     team = {k: v for k, v in conf().items() if k != "keys"}
@@ -147,10 +158,7 @@ def load() -> dict:
             for k in ("provider", "base_url", "key", "extra", "api", "coords", "think_extra"):
                 cfg[role].pop(k, None)
         cfg[role].update(json.loads(json.dumps(spec)))
-    for role in ROLES:
-        if where := cfg[role].get("provider"):
-            cfg[role] = {**cfg["providers"][where], **cfg[role]}
-    return cfg
+    return at_providers(cfg)
 
 
 def tell_app(cfg: dict) -> None:

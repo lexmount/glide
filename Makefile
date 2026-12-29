@@ -17,7 +17,8 @@ conf:
 	@if [ -f glide.conf ]; then \
 	  mkdir -p "$(dir $(CONF))" && install -m 600 glide.conf "$(CONF)" && echo "已安装配置：$(CONF)"; \
 	elif [ -f "$(CONF)" ]; then echo "使用已有配置：$(CONF)"; \
-	else echo "缺少 glide.conf：把同事发你的 glide.conf 放到仓库根目录（模板见 glide.conf.example）"; exit 1; fi
+	else echo "缺少 glide.conf：先 cp glide.conf.example glide.conf，填好 key 再运行"; \
+	  echo "No glide.conf: cp glide.conf.example glide.conf, fill in your keys and run again"; exit 1; fi
 
 check:
 	brain/.venv/bin/python -m glide_brain check
