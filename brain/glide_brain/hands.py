@@ -17,6 +17,13 @@ class Hands:
         r = await self.http.post(path, json=body or {})
         return r.json()
 
+    async def setup(self, about: dict) -> None:
+        """Tell the app which features are on, for its menu and settings."""
+        try:
+            await self.call("/setup", about)
+        except (httpx.HTTPError, ValueError):
+            pass
+
     async def observe(self, screenshot: bool = False, mark: list[float] | None = None, ax_ms: int = 2500,
                       front_only: bool = False, max_width: int = 1280, quality: float = 0.7) -> dict:
         body: dict = {"screenshot": screenshot, "ax_ms": ax_ms, "front_only": front_only, "max_width": max_width,

@@ -33,8 +33,10 @@ class CaptionFront(RealtimeFront):
 
     async def _run(self) -> None:
         self.ws, self.t_connected = _NoSession(), float("inf")  # nothing that could time out
-        self.log(f"realtime: connected (speech recognition, then {self.precise.spec['model']})")
-        asyncio.create_task(self._reach())
+        off = self.cfg.get("off", {})
+        self.log(f"realtime: connected ({'typed tasks only' if 'voice' in off else 'speech recognition'}, then {self.precise.spec['model']})")
+        if "tasks" not in off:
+            asyncio.create_task(self._reach())
         await self._load_apps()
         while not self.closed:
             await self.outbox.get()  # there is no conversation to keep up to date

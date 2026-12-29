@@ -76,9 +76,102 @@ class Settings(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.load('models = "nope"')
 
-    def test_own_conf_wins_over_the_packaged_one(self):
-        _, c = self.load('[keys]\nA = "mine"\n', packaged='[keys]\nA = "theirs"\nB = "theirs"\n')
-        self.assertEqual(c["keys"], {"A": "mine", "B": "theirs"})
+    def test_a_package_with_keys_is_set_up_for_good(self):
+        packaged = '[keys]\nA = "theirs"\n[precise]\nmodel = "p"\n'
+        mine = '[keys]\nA = "mine"\n[precise]\nmodel = "q"\n'
+        cfg, c = self.load(mine, {"models": "volcano", "vision": {"model": "v"}}, packaged)
+        self.assertEqual((c["keys"], cfg["models"]), ({"A": "theirs"}, "volcano"))  # the choice of a set is left
+        cfg, _ = self.load(mine, {"models": "nope", "vision": {"model": "v"}}, packaged)
+        self.assertEqual((cfg["models"], cfg["precise"]["model"], cfg["vision"]["model"]), ("openai", "p", config.DEFAULTS["vision"]["model"]))
+        # One without keys is the user's to fill in.
+        cfg, c = self.load(mine, {"vision": {"model": "v"}}, '[keys]\nA = ""\n')
+        self.assertEqual((c["keys"]["A"], cfg["precise"]["model"], cfg["vision"]["model"]), ("mine", "q", "v"))
+
+    def test_a_slip_names_the_file(self):
+        with self.assertRaisesRegex(ValueError, r"^glide\.conf: .*line 2"):
+            self.load("[keys]\nA = x\n")
+
+
+GPT, QWEN, ARK = "OPENAI_API_KEY", "DASHSCOPE_API_KEY", "ARK_API_KEY"
+ASR = ("DOUBAO_ASR_APP_ID", "DOUBAO_ASR_ACCESS_TOKEN")
+
+
+class Fit(unittest.IsolatedAsyncioTestCase):
+    """A missing key takes away its own feature and nothing else."""
+
+    def fit(self, models, *keys, packaged=False):
+        conf = f'models = "{models}"\n[keys]\n' + "".join(f'{k} = "secret-{k}"\n' for k in keys)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "glide.conf").write_text(conf)
+            env = {"GLIDE_BUNDLED_CONF": str(d / "glide.conf")} if packaged else {}
+            with mock.patch.object(config, "CONF_PATH", d / ("none" if packaged else "glide.conf")), mock.patch.object(config, "CONFIG_PATH", d / "none"), \
+                    mock.patch.dict(os.environ, env, clear=True), mock.patch.object(config.sys, "platform", "test"):  # no Keychain
+                cfg = config.fit(config.load())
+        self.assertNotIn("secret-", json.dumps(cfg["setup"]))
+        return cfg
+
+    def states(self, cfg):
+        return "".join({"on": "+", "part": "~", "off": "-"}[f["state"]] for f in cfg["setup"]["features"])
+
+    def test_all_keys(self):
+        for models, keys in (("openai", (GPT, QWEN)), ("volcano", (ARK,)), ("mixed", (GPT, QWEN, ARK))):
+            cfg = self.fit(models, *keys, *ASR)
+            self.assertEqual((cfg["off"], self.states(cfg)), ({}, "+++++"), models)
+            self.assertEqual({k["set"] for k in cfg["setup"]["keys"]}, {True})
+            self.assertEqual((cfg["setup"]["tasks_off"], cfg["setup"]["voice_off"]), ("", ""))
+
+    def test_no_speech_recognition_leaves_typing(self):
+        for keys in ((), ASR[:1]):
+            cfg = self.fit("openai", GPT, QWEN, *keys)
+            self.assertEqual(cfg["off"], {"voice": [k for k in ASR if k not in keys]})
+            self.assertEqual((cfg["realtime"]["model"], cfg["precise"]["model"]), ("", config.DEFAULTS["precise"]["model"]))
+            self.assertIn("可以照常打字", cfg["setup"]["voice_off"])
+            self.assertEqual(self.states(cfg), "+-++")
+
+    def test_no_qwen(self):
+        cfg = self.fit("openai", GPT, *ASR)
+        self.assertEqual(list(cfg["off"]), ["fast"])
+        self.assertEqual((cfg["planner"]["model"], cfg["planner"]["key"], cfg["reflex"]["model"]), ("gpt-6-luna", GPT, ""))
+        self.assertEqual((cfg["realtime"]["model"], self.states(cfg), cfg["judge_s"]), ("gpt-realtime-2.1", "++-+~", 4))
+
+    def test_nothing_to_work_with(self):
+        cfg = self.fit("openai", QWEN, *ASR)
+        self.assertEqual(cfg["off"], {"tasks": [GPT], "voice": [GPT]})
+        self.assertIn(GPT, cfg["setup"]["tasks_off"])
+        self.assertNotIn("打字", cfg["setup"]["voice_off"])
+        self.assertEqual(self.states(cfg), "--")
+        self.assertEqual(self.fit("openai")["off"]["tasks"], [GPT])
+        missing = {s["name"]: s["missing"] for s in self.fit("openai", ARK, *ASR)["setup"]["sets"]}
+        self.assertEqual((missing["volcano"], GPT in missing["openai"]), ([], True))  # another set would do
+
+    def test_no_realtime_model_but_the_rest(self):
+        cfg = self.fit("mixed", ARK, *ASR)
+        self.assertEqual((cfg["realtime"]["model"], self.states(cfg)), ("", "+~-++"))
+
+    def test_a_package_shows_nothing_of_its_keys(self):
+        about = self.fit("openai", GPT, QWEN, *ASR, packaged=True)["setup"]
+        self.assertEqual((about["managed"], about["keys"], about["features"], about["conf"]), (True, [], [], ""))
+        self.assertEqual([s["name"] for s in about["sets"]], ["openai"])  # the others have no keys in it
+        self.assertNotIn("API_KEY", json.dumps(about))
+
+    async def test_what_the_user_sees_and_the_model_is_told(self):
+        cfg = self.fit("openai", QWEN)
+        cfg["realtime"].update(stream=False)
+        h = Hands()
+        f = captions.front(cfg, h, lambda m: None)
+        f.submit("写一首诗")
+        await asyncio.sleep(0.05)
+        self.assertEqual((h.states, f.task_open), (["error"], False))
+        cfg = self.fit("openai", GPT)
+        f, whole = captions.front(cfg, h, lambda m: None), RealtimeFront.DRIVE_PROMPT
+        self.assertIsInstance(f, captions.CaptionFront)
+        self.assertNotIn("reflex", f._drive_prompt())
+        self.assertEqual(whole.count("\n") - f._drive_prompt().count("\n"), 1)
+        self.assertIn('"repeat"', f._drive_prompt())
+        self.assertEqual(await f._reflex("g", {"type": "reflex", "do": "click it"}), (False, None))
+        cfg = self.fit("openai", GPT, QWEN)
+        self.assertEqual(captions.front(cfg, h, lambda m: None)._drive_prompt(), whole)
 
 
 class Places(unittest.TestCase):
@@ -209,6 +302,27 @@ class Claims(unittest.IsolatedAsyncioTestCase):
             f._think_fresh = think
             await f._drive("x", 0)
             self.assertEqual(len(n), looks, say)
+
+
+    async def test_what_never_worked_is_not_done(self):
+        """A drawing that left no trace, a click, then "drawn": it has to look again, and others check."""
+        draw, click = {"type": "draw", "strokes": []}, {"type": "click", "x": 1, "y": 1}
+        for plan, later_works, looks, trusted in (([[draw], [click]], False, 4, False), ([[draw], [draw]], True, 3, True)):
+            f = RealtimeFront(config.at_providers(json.loads(json.dumps(config.DEFAULTS))), Hands(), lambda m: None)
+            f.request, f.said, f.steps, n, tries = "画一个猪头", "画一个猪头", ["x"], [], []
+
+            async def think(goal, *a, **k):
+                n.append(1)
+                return plan[len(n) - 1] if len(n) <= len(plan) else [{"type": "done", "say": "画好了"}]
+
+            async def act(x):
+                if x["type"] == "draw":
+                    tries.append(1)
+                    return "画 3 笔", "", not (later_works and len(tries) > 1)
+                return "点击", "成功，画面有变化", False
+            f._think_fresh, f._drive_act = think, act
+            _, seen_done = await f._drive("x", 0)
+            self.assertEqual((len(n), seen_done), (looks, trusted))
 
 
 class Overheard(unittest.IsolatedAsyncioTestCase):

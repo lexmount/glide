@@ -1,5 +1,9 @@
-# Glide settings. Copy this file to glide.conf, fill in your keys, run `make app`.
-# (glide.conf is in .gitignore. `make app` installs it to ~/.config/glide/glide.conf.)
+# Glide settings. Glide reads them from ~/.config/glide/glide.conf. After a change
+# there, choose 设置… (Settings) in the ◉ menu and press 重新载入 (Reload).
+# A glide.conf in the repository is installed there by `make app`; git ignores it.
+#
+# A key you leave empty only takes its own feature away. Without speech recognition,
+# for example, there is no voice, but typed tasks work. Settings shows what is on.
 
 # Which models to use. Each set needs only the keys marked with its name below.
 #   openai   what we use ourselves: GPT listens and works, Qwen reacts fast
@@ -8,13 +12,16 @@
 models = "openai"
 
 [keys]
-# openai, mixed: https://platform.openai.com/api-keys
+# openai: does the tasks (required), checks them, listens. mixed: listens.
+# https://platform.openai.com/api-keys
 OPENAI_API_KEY = ""
-# openai, mixed: Alibaba Cloud Model Studio, https://bailian.console.aliyun.com
+# openai, mixed: fast hands, for things that move by themselves.
+# Alibaba Cloud Model Studio, https://bailian.console.aliyun.com
 DASHSCOPE_API_KEY = ""
-# volcano, mixed: Volcano Engine Ark, https://console.volcengine.com/ark
+# volcano, mixed: does the tasks (required).
+# Volcano Engine Ark, https://console.volcengine.com/ark
 ARK_API_KEY = ""
-# all sets: Doubao streaming speech recognition 2.0, billed by the hour
+# all sets: voice. Doubao streaming speech recognition 2.0, billed by the hour
 # (volc.seedasr.sauc.duration), https://console.volcengine.com/speech
 DOUBAO_ASR_APP_ID = ""
 DOUBAO_ASR_ACCESS_TOKEN = ""

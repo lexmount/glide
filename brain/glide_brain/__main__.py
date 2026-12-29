@@ -25,6 +25,7 @@ from .llm import LLM
 # Noises and backchannel that should not interrupt anything.
 FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好的?|对|是|ok)$", re.I)
 PAUSE_TIMEOUT_S = 8
+BAD_CONF = 78  # exit status: starting again is no use before the conf file is put right
 
 
 def log(msg: str) -> None:
@@ -32,9 +33,18 @@ def log(msg: str) -> None:
 
 
 async def serve() -> None:
-    cfg = config.load()
-    config.tell_app(cfg)
     hands = Hands()
+    try:
+        cfg = config.fit(config.load())
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:  # a slip in a conf file
+        why = f"配置文件有错：{exc if isinstance(exc, ValueError) else f'{type(exc).__name__} {exc}'}"
+        log(why)
+        await hands.setup({"error": why, "conf": str(config.CONF_PATH), "managed": config.CONF_PATH not in config.conf_files()})
+        sys.exit(BAD_CONF)
+    await hands.setup(cfg["setup"])
+    no_voice = config.why_off(cfg, "voice")
+    for what, keys in cfg["off"].items():
+        log(f"{what}: off, no {', '.join(keys)}")
     lexicon = Lexicon()
     agent = Agent(cfg, hands, log, lexicon)
     loop = asyncio.get_running_loop()
@@ -190,6 +200,8 @@ async def serve() -> None:
                     listener.feed(pcm)
                 if front:
                     front.feed(pcm)
+        elif kind == "ptt_down" and no_voice:
+            await hands.status("error", no_voice, [])
         elif kind == "ptt_down":
             if front:
                 front.hush()
@@ -204,7 +216,9 @@ async def serve() -> None:
             utt = None
             resume()
         elif kind == "listen":
-            if msg.get("on"):
+            if msg.get("on") and no_voice:
+                await hands.status("error", no_voice, [])
+            elif msg.get("on"):
                 await listen_on()
             elif listener:
                 listener.stop()
@@ -218,6 +232,8 @@ async def serve() -> None:
         elif kind == "task":
             if front:
                 front.submit(msg.get("text", ""))
+            elif why := config.why_off(cfg, "tasks"):
+                await hands.status("error", why, [])
             else:
                 start_task(msg.get("text", ""))
         elif kind == "user_input" and front:
@@ -237,7 +253,7 @@ async def serve() -> None:
 
 
 async def one_task(text: str) -> None:
-    cfg = config.load()
+    cfg = config.fit(config.load())
     agent = Agent(cfg, Hands(), log)
     await agent.run(text)
 
@@ -257,8 +273,8 @@ async def hotwords() -> None:
 
 
 async def check() -> None:
-    cfg = config.load()
-    ok = True
+    cfg = config.fit(config.load())
+    ok, off = True, cfg["off"]
 
     def line(good: bool, what: str, detail: str = "") -> None:
         nonlocal ok
@@ -268,10 +284,13 @@ async def check() -> None:
     used = [p for p in config.conf_files() if p.is_file()]
     line(bool(used), "配置文件", "、".join(map(str, used)) or f"没有 {config.CONF_PATH}")
     line(True, "模型组合", cfg["models"])
+    for f in cfg["setup"]["features"]:  # a missing key is no fault, but nothing works without the first one
+        if f["state"] != "on":
+            print(f"○ {f['name']}：{'关，' if f['state'] == 'off' else ''}{f['note']}")
+    line("tasks" not in off, "做任务", config.why_off(cfg, "tasks"))
     for role in config.ROLES:
         spec = cfg[role]
-        if not config.secret(spec["key"]):
-            line(False, f"{role} {spec['model']}", f"缺少 {spec['key']}")
+        if not spec["model"] or not config.secret(spec["key"]):
             continue
         try:
             llm = LLM(spec)
@@ -291,20 +310,20 @@ async def check() -> None:
                  f"{(time.perf_counter() - t0) * 1000:.0f} ms" if ev.get("type") == "session.created" else str(ev)[:120])
         except Exception as exc:  # noqa: BLE001
             line(False, f"realtime {rt['model']}", f"{type(exc).__name__}: {exc}"[:160])
-    finals: list[str] = []
-    u = Utterance(cfg, None, lambda t: None)
-    u.stream.on_final = finals.append
-    u.start()
-    u.feed(b"\x00\x00" * 16000)
-    await u.finish()
-    line(u.error is None, "豆包语音识别", u.error or "连接正常")
+    if "voice" not in off:
+        u = Utterance(cfg, None, lambda t: None)
+        u.start()
+        u.feed(b"\x00\x00" * 16000)
+        await u.finish()
+        line(u.error is None, "豆包语音识别", u.error or "连接正常")
     try:
         h = await Hands().call("/health")
-        miss = [n for k, n in (("ax", "辅助功能"), ("screen", "屏幕录制"), ("mic", "麦克风")) if not h.get(k)]
-        line(not miss, "Glide.app 权限", "缺少 " + "、".join(miss) if miss else "辅助功能、屏幕录制、麦克风都已开启")
+        miss = [n for k, n in (("ax", "辅助功能"), ("screen", "屏幕录制"), ("mic", "麦克风"))
+                if not h.get(k) and not (k == "mic" and "voice" in off)]
+        line(not miss, "Glide.app 权限", "缺少 " + "、".join(miss) if miss else "需要的都已开启")
     except Exception:  # noqa: BLE001
         line(False, "Glide.app", "没有在运行（先 make app）")
-    print("全部正常" if ok else "有问题，见上面的 ✗")
+    print("有问题，见上面的 ✗" if not ok else "正常，标 ○ 的功能补上 key 才会完整" if any(f["state"] != "on" for f in cfg["setup"]["features"]) else "全部正常")
 
 
 def main() -> None:

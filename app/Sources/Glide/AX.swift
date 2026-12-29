@@ -68,6 +68,26 @@ final class AXReader {
         (attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? []
     }
 
+    /// What to read of an element, and in which order. A long list must not use up
+    /// the time, or the room in the model's list, before the window's own buttons
+    /// are read: the toolbar comes first, and of a long list only the rows in
+    /// sight and some on either side.
+    func inOrder(_ e: AXUIElement, _ role: String, top: Bool) -> [AXUIElement] {
+        let all = children(e)
+        if top {
+            let bars = all.filter { str($0, kAXRoleAttribute) == kAXToolbarRole }
+            return bars.isEmpty ? all : bars + all.filter { c in !bars.contains { CFEqual($0, c) } }
+        }
+        guard all.count > 100, ["AXTable", "AXOutline", "AXList", "AXCollection"].contains(role) else { return all }
+        for name in [kAXVisibleRowsAttribute, kAXVisibleChildrenAttribute] {
+            guard let seen = attr(e, name) as? [AXUIElement], let first = seen.first, let last = seen.last,
+                  let a = all.firstIndex(where: { CFEqual($0, first) }), let b = all.lastIndex(where: { CFEqual($0, last) }) else { continue }
+            return Array(all[max(0, min(a, b) - 30)...min(all.count - 1, max(a, b) + 30)])
+                + all.suffix(8).filter { !["AXRow", "AXCell"].contains(str($0, kAXRoleAttribute)) }  // the header, after the rows
+        }
+        return all
+    }
+
     func actions(_ e: AXUIElement) -> [String] {
         var names: CFArray?
         guard AXUIElementCopyActionNames(e, &names) == .success, let a = names as? [String] else { return [] }
@@ -176,7 +196,7 @@ final class AXReader {
                 }
             }
             let before = out.count
-            for c in children(e) { walk(c, depth: depth + 1, parentName: passName, inWeb: web) }
+            for c in inOrder(e, role, top: depth == 0) { walk(c, depth: depth + 1, parentName: passName, inWeb: web) }
             // Something small that can be pressed but has no name and nothing
             // listed inside it: an icon. List it, with whatever the app calls it.
             if out.count == before, out.count < maxElems, !Self.keepRoles.contains(role), let f = frame(e),
