@@ -60,6 +60,7 @@ class Stream:
         self.error: str | None = None
         self.partial = ""
         self._done_keys: set = set()
+        self.ended_ms = 0  # where in the sound the last finished sentence ended
 
     def start(self) -> Stream:
         self.task = asyncio.create_task(self._run())
@@ -134,6 +135,7 @@ class Stream:
                 if u.get("definite") and key not in self._done_keys:
                     self._done_keys.add(key)
                     self.partial = ""
+                    self.ended_ms = int(u.get("end_time") or 0)
                     if (u.get("text") or "").strip():
                         self.on_final(u["text"].strip())
             live = [u for u in result.get("utterances") or [] if not u.get("definite")]
@@ -186,6 +188,8 @@ class Listener:
     running), on_partial as it grows, on_final with the finished sentence."""
 
     MAX_SESSION_S = 600
+    BYTES_PER_MS = 32  # 16 kHz, 16 bit
+    KEPT = 20_000 * BYTES_PER_MS  # sound kept for the next session
 
     def __init__(self, cfg: dict, corpus: Callable[[], dict], on_speech, on_partial, on_final, log=print):
         self.cfg = cfg
@@ -197,13 +201,21 @@ class Listener:
         self.talking = False
         self.closed = False
         self._watch: asyncio.Task | None = None
+        self.sound = bytearray()  # the last of what the current session was fed
+        self.fed = 0  # bytes it was fed in all
 
     def start(self) -> None:
         self._new()
 
-    def _new(self) -> None:
+    def _new(self, rest: bytes = b"") -> None:
+        """A fresh session, which hears `rest` first."""
         old = self.stream
-        self.stream = Stream(self.cfg, self.corpus(), self._partial, self._final).start()
+        # What the old session still finds is in `rest`: only the current one is listened to.
+        s = Stream(self.cfg, self.corpus(), lambda t: s is self.stream and self._partial(t),
+                   lambda t: s is self.stream and self._final(t))
+        self.stream, self.sound, self.fed = s.start(), bytearray(), 0
+        if rest:
+            self._feed(rest)
         self.started = asyncio.get_running_loop().time()
         self._watch = asyncio.create_task(self._watch_stream(self.stream))
         if old:
@@ -229,14 +241,27 @@ class Listener:
         self.talking = False
         self.on_final(text)
         if not self.closed:
-            self._new()  # fresh hotwords/context for the next sentence
+            self._new(self._since(self.stream.ended_ms))  # fresh hotwords/context for the next sentence
+
+    def _since(self, ended_ms: int) -> bytes:
+        """What was heard after a sentence ended. Its text comes a second or two
+        later, and a "停" said meanwhile must not be lost with the old session."""
+        start = (ended_ms + 200) * self.BYTES_PER_MS - (self.fed - len(self.sound))
+        return bytes(self.sound[start:]) if ended_ms > 0 and 0 <= start < len(self.sound) else b""
+
+    def _feed(self, pcm: bytes) -> None:
+        self.sound += pcm
+        self.fed += len(pcm)
+        if len(self.sound) > 2 * self.KEPT:
+            del self.sound[:-self.KEPT]
+        self.stream.feed(pcm)
 
     def feed(self, pcm: bytes) -> None:
         if self.stream is None or self.closed:
             return
         if not self.talking and asyncio.get_running_loop().time() - self.started > self.MAX_SESSION_S:
             self._new()
-        self.stream.feed(pcm)
+        self._feed(pcm)
 
     def stop(self) -> None:
         self.closed = True

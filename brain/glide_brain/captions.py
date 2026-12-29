@@ -27,6 +27,7 @@ class CaptionFront(RealtimeFront):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.talking = False
+        self.so_far = ""  # the sentence as recognized while it was being said
         self.unjudged = False  # heard, and not yet known to be meant for Glide
         self.lost: asyncio.TimerHandle | None = None
 
@@ -57,7 +58,7 @@ class CaptionFront(RealtimeFront):
     def _begin(self) -> None:
         if not self.talking:
             self.talking = True
-            self.early_opened = set()
+            self.early_opened, self.so_far = set(), ""
             self._speech_started()
         if self.lost:
             self.lost.cancel()
@@ -85,6 +86,7 @@ class CaptionFront(RealtimeFront):
 
     def partial(self, text: str) -> None:
         self._begin()
+        self.so_far = text
         super().partial(text)
 
     def heard(self, text: str) -> None:
@@ -98,7 +100,8 @@ class CaptionFront(RealtimeFront):
             self.log(f"realtime: {text!r} is Glide's own voice, ignored")
             self.exec_task = asyncio.create_task(self._not_for_us())
             return
-        if STOP_ONLY.match(text.strip()):
+        if STOP_ONLY.match(text.strip()) or STOP_ONLY.match(self.so_far.strip()) and len(bare(text)) == len(bare(self.so_far)):
+            # (The final pass likes to rewrite so short a sentence: "停下" comes back as "听下".)
             self.log(f"realtime: {text!r}, stopping")
             self.halt()
             asyncio.create_task(self.hands.status("stopped", "已停止", self.steps))

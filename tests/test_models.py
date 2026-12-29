@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "brain"))
-from glide_brain import captions, config, llm, places  # noqa: E402
+from glide_brain import asr, captions, config, llm, places  # noqa: E402
 from glide_brain.agent import fmt_obs  # noqa: E402
 from glide_brain.llm import LLM, parse_json  # noqa: E402
 from glide_brain.realtime import UNREACHABLE, RealtimeFront  # noqa: E402
@@ -128,6 +128,45 @@ class Looks(unittest.IsolatedAsyncioTestCase):
         f.precise.act = act
         self.assertEqual(await f._think("g"), [{"type": "type", "id": 3, "text": "x"}, {"type": "wait", "ms": 300}, {"type": "click", "id": 5}])
         self.assertEqual((f.memo, f.think), ("note", True))
+
+
+class Listening(unittest.IsolatedAsyncioTestCase):
+    async def test_a_word_said_before_the_last_text_came_is_not_lost(self):
+        made, heard = [], []
+
+        class Fake:
+            error, ended_ms = None, 0
+
+            def __init__(self, cfg, corpus, on_partial, on_final):
+                self.on_partial, self.on_final, self.got = on_partial, on_final, b""
+                made.append(self)
+
+            def start(self):
+                return self
+
+            def feed(self, pcm):
+                self.got += pcm
+
+            def end(self):
+                pass
+
+            async def wait(self, timeout=0):
+                await asyncio.sleep(10)
+        with mock.patch.object(asr, "Stream", Fake):
+            li = asr.Listener({}, dict, lambda: None, lambda t: None, heard.append)
+            li.start()
+            li.feed(b"\1" * 32 * 1000)  # a sentence of one second
+            li.feed(b"\0" * 32 * 700)
+            li.feed(b"\2" * 32 * 300)  # and a word right after it
+            made[0].ended_ms = 1000
+            made[0].on_final("one")
+            made[0].on_final("two")  # the old session finds the word too: once is enough
+            li.feed(b"\3" * 32)
+            made[1].on_final("two")
+            self.assertEqual(heard, ["one", "two"])
+            self.assertEqual(made[1].got, b"\0" * 32 * 500 + b"\2" * 32 * 300 + b"\3" * 32)
+            self.assertEqual(made[2].got, b"")  # no end known: nothing is heard twice
+            li.stop()
 
 
 class Rambling(unittest.IsolatedAsyncioTestCase):
@@ -249,6 +288,17 @@ class Turns(unittest.IsolatedAsyncioTestCase):
             await self.say("写一首诗")
             await self.say(words, kind, 0.6)
             self.assertEqual((self.f.task_open, self.f.past, self.f.set_aside), (False, [], None), words)
+
+    async def test_stop_that_the_final_text_misheard(self):
+        for partial, final, stops in (("停下", "听下。", True), ("停", "停车场在哪", False), ("打开", "打开", False)):
+            self.f.past.clear()
+            self.drives.clear()
+            await self.say("写一首诗")
+            self.f.partial(partial)
+            self.said = final
+            self.f.heard(final)
+            await asyncio.sleep(0.6)
+            self.assertEqual(len(self.drives), 1 if stops else 2, final)
 
     async def test_sentence_that_never_ends(self):
         self.f.QUIET_S = 0.1
