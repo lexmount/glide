@@ -752,6 +752,12 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             final_slot = order.index(target_idx)
             matched = min(tracks, key=lambda tr: abs(tr["x"] - xs[final_slot]))
             self.assertEqual(matched["id"], target_id)
+            # Stationary ±0.5px jitter at 60 FPS must settle to speed_s < 15.0 within 10 frames!
+            for frame_i in range(12):
+                jit = 0.5 if frame_i % 2 == 0 else -0.5
+                still_blobs = [{"x": xs[i] + jit, "y": ys[i], "w": 60, "h": 80, "area": 4200} for i in range(7)]
+                tracks = io_obj.track_blobs(tracks, still_blobs, max_dist=160.0)
+            self.assertLess(max(tr["speed_s"] for tr in tracks), 15.0)
 
             # 2) MelodyMatcher: instant arming on 5th note without waiting for silence gap,
             # multiple matches with cooldown, transposition after reset(length=7, transpose=True)!

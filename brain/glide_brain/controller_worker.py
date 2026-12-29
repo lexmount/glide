@@ -401,7 +401,13 @@ class IO:
                 else:
                     vx = 0.75 * dx + 0.25 * pvx
                     vy = 0.75 * dy + 0.25 * pvy
-                vx_s, vy_s = vx / dt, vy / dt
+                # Smooth speed_s with an EMA + 1.2px quantization deadband so ±0.5px 60 FPS
+                # centroid jitter averages to ~0 px/s when stationary while reacting in <50ms!
+                inst_vx_s = 0.0 if abs(dx) < 1.2 else (dx / dt)
+                inst_vy_s = 0.0 if abs(dy) < 1.2 else (dy / dt)
+                pvx_s, pvy_s = float(tr.get("vx_s", 0.0)), float(tr.get("vy_s", 0.0))
+                vx_s = 0.40 * inst_vx_s + 0.60 * pvx_s
+                vy_s = 0.40 * inst_vy_s + 0.60 * pvy_s
                 next_tracks.append({
                     "id": tr["id"], "x": nx, "y": ny, "vx": vx, "vy": vy,
                     "speed": math.hypot(vx, vy),
@@ -886,12 +892,11 @@ class MelodyMatcher:
                     if burst and (t - float(burst[-1]["t"])) > self.gap_s:
                         burst = []
                     burst.append(n)
-                if burst and (cur_now - float(burst[-1].get("_wall", cur_now))) <= 1.8:
+                # Only recover a PARTIAL newly-started burst (1 <= len < length): a full >=length
+                # burst in the lookback buffer is almost certainly the previous level's tail phrase!
+                if 1 <= len(burst) < self.length and (cur_now - float(burst[-1].get("_wall", cur_now))) <= 1.8:
                     self.ref = burst[: self.length]
                     self._last_t = max(self._last_t, float(burst[-1]["t"]))
-                    if len(self.ref) >= self.length:
-                        self.armed = True
-                        self.window = []
 
     def update(self, events_or_notes: list[dict], *, now: float | None = None) -> bool:
         """Feed live audio events or filtered notes; returns True on the exact tick a match completes."""
