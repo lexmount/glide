@@ -958,8 +958,9 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             dec = cv2.imdecode(np.frombuffer(base64.b64decode(sent[0][1]["image"]), np.uint8), cv2.IMREAD_COLOR)
             mag = (dec[:, :, 0] > 180) & (dec[:, :, 2] > 180) & (dec[:, :, 1] < 80)
             self.assertGreater(int(mag.sum()), 20)
-            # Ensure magenta stays localized (not plastered over scrolled buildings!)
-            self.assertLess(int(mag.sum()), 4000)
+            # Ensure magenta stays localized (focus box + top-right 2x zoom inset border, never whole-scene!)
+            self.assertLess(int(mag.sum()), 8000)
+            self.assertGreater(int(mag[:180, -200:].sum()), 20)
 
             rd.close()
             w.close()

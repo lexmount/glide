@@ -744,9 +744,28 @@ class IO:
                     movers.append((area, lx, ty, lx + bw, ty + bh))
                 if movers:
                     movers.sort(reverse=True)
+                    orig_crop = crop
                     crop = crop.copy()
                     for _, lx, ty, rx, by in movers[:3]:
                         cv2.rectangle(crop, (max(0, lx - 4), max(0, ty - 4)), (min(cw - 1, rx + 4), min(ch - 1, by + 4)), (255, 0, 255), 3)
+                    # For small local movers in a wide scene, paste a crisp 2x zoomed inset in the
+                    # top-right corner so fast non-reasoning VLMs immediately see fine details.
+                    _, lx0, ty0, rx0, by0 = movers[0]
+                    bw0, bh0 = rx0 - lx0, by0 - ty0
+                    if max(bw0, bh0) <= 180 and cw >= 420 and ch >= 200:
+                        pad = 14
+                        zx1, zy1 = max(0, lx0 - pad), max(0, ty0 - pad)
+                        zx2, zy2 = min(cw, rx0 + pad), min(ch, by0 + pad)
+                        zpatch = orig_crop[zy1:zy2, zx1:zx2]
+                        if zpatch.size:
+                            zh, zw = zpatch.shape[:2]
+                            zscale = min(2.2, 200.0 / float(max(zw, zh)), (cw * 0.28) / float(zw), (ch * 0.55) / float(zh))
+                            if zscale > 1.15:
+                                nw, nh = max(24, int(round(zw * zscale))), max(24, int(round(zh * zscale)))
+                                zoomed = cv2.resize(zpatch, (nw, nh), interpolation=cv2.INTER_CUBIC)
+                                ix1, iy1 = max(0, cw - nw - 6), 6
+                                crop[iy1 : iy1 + nh, ix1 : ix1 + nw] = zoomed
+                                cv2.rectangle(crop, (ix1, iy1), (min(cw - 1, ix1 + nw), min(ch - 1, iy1 + nh)), (255, 0, 255), 3)
         h, w = crop.shape[:2]
         if max(w, h) > 896:
             scale = 896.0 / float(max(w, h))
