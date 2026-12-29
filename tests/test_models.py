@@ -6,12 +6,13 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "brain"))
-from glide_brain import asr, captions, config, llm, places, realtime  # noqa: E402
+from glide_brain import asr, captions, config, line, llm, places, realtime  # noqa: E402
 from glide_brain.agent import fmt_obs  # noqa: E402
 from glide_brain.llm import LLM, parse_json  # noqa: E402
 from glide_brain.realtime import UNREACHABLE, RealtimeFront  # noqa: E402
@@ -308,6 +309,62 @@ class Listening(unittest.IsolatedAsyncioTestCase):
                 li.stop()
 
 
+class Slow(unittest.IsolatedAsyncioTestCase):
+    """An answer is late: is it the connection or the model?"""
+
+    async def asyncSetUp(self):
+        self.h = Hands()
+        self.line = line.Line(self.h, lambda m: None)
+
+    async def wait(self, url, secs, **k):
+        await self.line.during(url, asyncio.sleep(secs), **k)
+        await asyncio.sleep(0.05)
+        return getattr(self.h, "notes", [])
+
+    async def test_nothing_is_said_of_a_quick_answer(self):
+        self.assertEqual(await self.wait("https://127.0.0.1:1", 0.3), [])
+
+    async def test_connection_or_model(self):
+        # Takes connections, but never answers the TLS handshake: a line that is stuck.
+        held = []
+        server = await asyncio.start_server(lambda r, w: held.append(w), "127.0.0.1", 0)
+        at = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        with mock.patch.object(line, "SLOW_S", 0.2):
+            t = time.perf_counter()
+            self.assertEqual(await self.wait(f"https://{at}/v1", 1.2, late_s=0.1, patient_s=0.2), [line.SLOW, ""])
+            self.assertTrue(self.line.was_slow(t))
+            self.h.notes, t = [], time.perf_counter()
+            self.assertEqual(await self.wait(f"http://{at}/v1", 1.2, late_s=0.1, patient_s=0.2), [line.BUSY, ""])
+            self.assertFalse(self.line.was_slow(t))
+            self.h.notes = []
+            self.assertEqual(await self.wait(f"http://{at}/v1", 0.8, stuck=lambda: True), [line.SLOW, ""])
+        for w in held:
+            w.close()
+        server.close()
+
+    async def test_a_request_that_does_not_get_out_is_stuck(self):
+        got = asyncio.Event()
+
+        async def serve(r, w):
+            if got.is_set():  # reads it, thinks for long
+                while await r.read(65536):
+                    pass
+            else:  # a line that takes no more data
+                await asyncio.sleep(9)
+        server = await asyncio.start_server(serve, "127.0.0.1", 0, limit=1024)
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
+        for reads in (False, True):
+            if reads:
+                got.set()
+            m = LLM({"model": "m", "key": "K", "base_url": url})
+            look = asyncio.create_task(m.act("s", "t", "x" * 20_000_000))
+            await asyncio.sleep(2.6)
+            self.assertEqual(m.stuck(), not reads)
+            look.cancel()
+            await asyncio.gather(look, return_exceptions=True)
+        server.close()
+
+
 class Typed(unittest.IsolatedAsyncioTestCase):
     async def test_goes_straight_to_the_strong_model(self):
         cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
@@ -477,6 +534,9 @@ class Hands:
 
     async def status(self, state, text=None, steps=None):
         self.states.append(state)
+
+    async def note(self, text):
+        self.notes = [*getattr(self, "notes", []), text]
 
 
 class Turns(unittest.IsolatedAsyncioTestCase):

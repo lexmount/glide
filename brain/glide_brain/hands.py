@@ -35,6 +35,13 @@ class Hands:
     async def act(self, op: dict) -> dict:
         return await self.call("/act", op)
 
+    async def note(self, text: str) -> None:
+        """What a wait is due to, beside the state in the bar; empty takes it away."""
+        try:
+            await self.call("/note", {"text": text})
+        except (httpx.HTTPError, ValueError):
+            pass
+
     async def status(self, state: str, text: str | None = None, steps: list[str] | None = None) -> None:
         body: dict = {"state": state}
         if text is not None:

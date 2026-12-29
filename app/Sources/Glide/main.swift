@@ -382,6 +382,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let steps = b["steps"] as? [String]
             await MainActor.run { overlay.show(state: b["state"] as? String ?? "idle", text: b["text"] as? String, steps: steps) }
             return ["ok": true]
+        case "/note":  // why it takes long
+            await MainActor.run { overlay.setNote(b["text"] as? String ?? "") }
+            return ["ok": true]
         case "/listen":
             let on = b["on"] as? Bool ?? false
             let now = await MainActor.run { setListening(on); return listening }

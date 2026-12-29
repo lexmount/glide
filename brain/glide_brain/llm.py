@@ -25,6 +25,11 @@ class LLM:
         self.last_ms = 0.0
         self.last_usage: dict = {}
         self.last_note = ""  # what went wrong on the way to the last answer, if anything
+        self.unsent: dict[object, float] = {}  # requests not sent off yet, and since when
+
+    def stuck(self) -> bool:
+        """Connecting or sending takes long: that is the network, not the model."""
+        return any(time.perf_counter() - t > 2 for t in self.unsent.values())
 
     async def json(self, messages: list[dict], max_tokens: int = 1200) -> dict:
         t0 = time.perf_counter()
@@ -78,6 +83,7 @@ class LLM:
                             "url": "data:image/jpeg;base64," + x}} for x in images]]}], **self.spec.get("extra", {}), **harder}
         errs: list[str] = []
         self.last_note = ""
+        self.unsent.clear()
         plain = {k: v for k, v in body.items() if k not in harder} | {k: v for k, v in (self.spec.get("extra") or {}).items() if k in harder}
         started = asyncio.Event()  # the first words of an answer: no need for a second try
         tries = {asyncio.create_task(self._bounded(body, started))}
@@ -130,9 +136,14 @@ class LLM:
     async def _stream(self, body: dict, started: asyncio.Event) -> tuple[dict | None, dict, str, bool]:
         """One try: (the object, token usage, what went wrong, no use trying again)."""
         out, err, usage = "", "", {}
+        self.unsent[object()] = time.perf_counter()
+
+        async def trace(event: str, info: dict) -> None:
+            if event.endswith("send_request_body.complete"):
+                self.unsent.clear()  # (a try that failed to connect counts until one goes through)
         try:
             async with self.http.stream("POST", self.spec["base_url"].rstrip("/")
-                                        + ("/chat/completions" if "messages" in body else "/responses"), json=body, timeout=25,
+                                        + ("/chat/completions" if "messages" in body else "/responses"), json=body, timeout=25, extensions={"trace": trace},
                                         headers={"Authorization": f"Bearer {self.key}"}) as r:
                 if r.status_code != 200:
                     return None, {}, f"HTTP {r.status_code}: {(await r.aread())[:200]!r}", r.status_code in (400, 401, 403, 404)
