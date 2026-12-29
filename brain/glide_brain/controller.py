@@ -213,6 +213,11 @@ class VisionController:
                         else:
                             await self.hands.act({"op": "hover", "x": x, "y": y, "quick": True})
                         self.acts += 1
+                        now_m = time.perf_counter()
+                        self.last_act_t = now_m
+                        self.front.t_last_act = now_m
+                        if not self._recent_acts or (now_m - self._recent_acts[-1][0]) >= 0.4:
+                            self._recent_acts.append((now_m, "move"))
                     elif op == "down":
                         btn = int(cmd.get("button", 1))
                         if x11_in is not None:

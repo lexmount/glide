@@ -778,7 +778,7 @@ class IO:
         step_s = max(0.004, seconds / max(1, len(points) - 1))
         for p in points[1:]:
             time.sleep(step_s)
-            self.move(*p)
+            self.move(*p, force=True)
         time.sleep(0.015)
         self.up()
 
