@@ -149,6 +149,7 @@ class VisionController:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=4 * 1024 * 1024,
             env={"PATH": "/usr/bin:/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
             **kwargs,
         )
@@ -178,102 +179,105 @@ class VisionController:
     async def _read_stdout(self) -> None:
         assert self.process and self.process.stdout
         x11_in = getattr(self.hands, "input", None)
-        async for raw in self.process.stdout:
-            try:
-                cmd = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(cmd, dict):
-                continue
-            op = cmd.get("op")
-            frame = cmd.get("frame")
-            sent = cmd.get("sent")
-            observed = cmd.get("observed")
-            # Drop actions that sat stale in the pipe, or clicks/keypresses after an abrupt scene cut
-            # (never drop mid-drag moves or intentional multi-step actuator sequences after io.sleep()).
-            if self._screen_reader and op in ("move", "down", "key_down"):
-                ref_t = sent if isinstance(sent, float) else observed
-                if isinstance(ref_t, float) and (time.monotonic() - ref_t) > STALE_S:
-                    self.gone += 1
+        try:
+            async for raw in self.process.stdout:
+                try:
+                    cmd = json.loads(raw)
+                except ValueError:
                     continue
-                if op in ("down", "key_down") and not self.mouse_down and isinstance(frame, int) and frame > 0:
-                    if not self._screen_reader.same_scene(frame):
+                if not isinstance(cmd, dict):
+                    continue
+                op = cmd.get("op")
+                frame = cmd.get("frame")
+                sent = cmd.get("sent")
+                observed = cmd.get("observed")
+                # Drop actions that sat stale in the pipe, or clicks/keypresses after an abrupt scene cut
+                # (never drop mid-drag moves or intentional multi-step actuator sequences after io.sleep()).
+                if self._screen_reader and op in ("move", "down", "key_down"):
+                    ref_t = sent if isinstance(sent, float) else observed
+                    if isinstance(ref_t, float) and (time.monotonic() - ref_t) > STALE_S:
                         self.gone += 1
                         continue
-            try:
-                if op == "move":
-                    x, y = float(cmd["x"]), float(cmd["y"])
-                    if x11_in is not None:
-                        x11_in.move(x, y)
-                    else:
-                        await self.hands.act({"op": "hover", "x": x, "y": y, "quick": True})
-                    self.acts += 1
-                elif op == "down":
-                    btn = int(cmd.get("button", 1))
-                    if x11_in is not None:
-                        cx, cy = x11_in.cursor
-                        if hit := self._is_off_limits(cx, cy):
-                            self.kept_off[hit] += 1
+                    if op in ("down", "key_down") and not self.mouse_down and isinstance(frame, int) and frame > 0:
+                        if not self._screen_reader.same_scene(frame):
+                            self.gone += 1
                             continue
-                        x11_in.button(True, btn)
-                        if btn == 1:
-                            self.mouse_down = True
-                    else:
-                        # HTTP fallback: click at last cursor if available
-                        await self.hands.act({"op": "click", "x": cmd.get("x", 0), "y": cmd.get("y", 0), "quick": True})
-                    self.acts += 1
-                    self._recent_acts.append((time.perf_counter(), "click"))
-                    self.front.t_last_act = time.perf_counter()
-                elif op == "up":
-                    btn = int(cmd.get("button", 1))
-                    if x11_in is not None:
-                        if btn == 1 and not self.mouse_down:
-                            continue
-                        x11_in.button(False, btn)
-                        if btn == 1:
-                            self.mouse_down = False
-                elif op == "key_down":
-                    k = str(cmd["key"])
-                    if x11_in is not None:
-                        x11_in.key_down(k)
-                    else:
-                        self.held_keys.add(k)
-                        await self.hands.act({"op": "hold", "keys": sorted(self.held_keys)})
-                    self.held_keys.add(k)
-                    self.acts += 1
-                    self._recent_acts.append((time.perf_counter(), f"key({k})"))
-                    self.front.t_last_act = time.perf_counter()
-                elif op == "key_up":
-                    k = str(cmd["key"])
-                    if k not in self.held_keys:
-                        continue
-                    self.held_keys.discard(k)
-                    if x11_in is not None:
-                        x11_in.key_up(k)
-                    else:
-                        await self.hands.act({"op": "hold", "keys": sorted(self.held_keys)})
-                elif op == "type":
-                    text = str(cmd.get("text") or "")
-                    if text:
+                try:
+                    if op == "move":
+                        x, y = float(cmd["x"]), float(cmd["y"])
                         if x11_in is not None:
-                            x11_in.type_text(text)
+                            x11_in.move(x, y)
                         else:
-                            await self.hands.act({"op": "type", "text": text, "keys": True})
+                            await self.hands.act({"op": "hover", "x": x, "y": y, "quick": True})
                         self.acts += 1
+                    elif op == "down":
+                        btn = int(cmd.get("button", 1))
+                        if x11_in is not None:
+                            cx, cy = x11_in.cursor
+                            if hit := self._is_off_limits(cx, cy):
+                                self.kept_off[hit] += 1
+                                continue
+                            x11_in.button(True, btn)
+                            if btn == 1:
+                                self.mouse_down = True
+                        else:
+                            await self.hands.act({"op": "click", "x": cmd.get("x", 0), "y": cmd.get("y", 0), "quick": True})
+                        self.acts += 1
+                        self._recent_acts.append((time.perf_counter(), "click"))
                         self.front.t_last_act = time.perf_counter()
-                elif op == "vlm_ask":
-                    t = asyncio.create_task(self._handle_vlm_ask(cmd))
-                    self._vlm_tasks.add(t)
-                    t.add_done_callback(self._vlm_tasks.discard)
-                elif op == "scroll":
-                    dy = int(cmd.get("dy") or -3)
-                    if x11_in is not None:
-                        x11_in.scroll(dy, float(cmd["x"]), float(cmd["y"]))
-                    else:
-                        await self.hands.act({"op": "scroll", "x": float(cmd["x"]), "y": float(cmd["y"]), "dy": dy})
-                    self.acts += 1
-            except Exception as exc:
-                self.logs.append(f"dispatch err: {exc}"[:120])
+                    elif op == "up":
+                        btn = int(cmd.get("button", 1))
+                        if x11_in is not None:
+                            if btn == 1 and not self.mouse_down:
+                                continue
+                            x11_in.button(False, btn)
+                            if btn == 1:
+                                self.mouse_down = False
+                    elif op == "key_down":
+                        k = str(cmd["key"])
+                        if x11_in is not None:
+                            x11_in.key_down(k)
+                        else:
+                            self.held_keys.add(k)
+                            await self.hands.act({"op": "hold", "keys": sorted(self.held_keys)})
+                        self.held_keys.add(k)
+                        self.acts += 1
+                        self._recent_acts.append((time.perf_counter(), f"key({k})"))
+                        self.front.t_last_act = time.perf_counter()
+                    elif op == "key_up":
+                        k = str(cmd["key"])
+                        if k not in self.held_keys:
+                            continue
+                        self.held_keys.discard(k)
+                        if x11_in is not None:
+                            x11_in.key_up(k)
+                        else:
+                            await self.hands.act({"op": "hold", "keys": sorted(self.held_keys)})
+                    elif op == "type":
+                        text = str(cmd.get("text") or "")
+                        if text:
+                            if x11_in is not None:
+                                x11_in.type_text(text)
+                            else:
+                                await self.hands.act({"op": "type", "text": text, "keys": True})
+                            self.acts += 1
+                            self.front.t_last_act = time.perf_counter()
+                    elif op == "vlm_ask":
+                        t = asyncio.create_task(self._handle_vlm_ask(cmd))
+                        self._vlm_tasks.add(t)
+                        t.add_done_callback(self._vlm_tasks.discard)
+                    elif op == "scroll":
+                        dy = int(cmd.get("dy") or -3)
+                        if x11_in is not None:
+                            x11_in.scroll(dy, float(cmd["x"]), float(cmd["y"]))
+                        else:
+                            await self.hands.act({"op": "scroll", "x": float(cmd["x"]), "y": float(cmd["y"]), "dy": dy})
+                        self.acts += 1
+                except Exception as exc:
+                    self.logs.append(f"dispatch err: {exc}"[:120])
+        except Exception as exc:
+            self.logs.append(f"stdout reader err: {type(exc).__name__}: {exc}"[:140])
+            self.log(f"controller stdout reader error: {type(exc).__name__}: {exc}")
 
     async def _handle_vlm_ask(self, cmd: dict) -> None:
         req_id = int(cmd.get("id") or 0)

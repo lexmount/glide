@@ -598,10 +598,10 @@ class IO:
         if crop.size == 0:
             return 0
         h, w = crop.shape[:2]
-        if w > 640:
-            scale = 640.0 / float(w)
-            crop = cv2.resize(crop, (640, max(16, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", cv2.cvtColor(crop, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 75])
+        if max(w, h) > 512:
+            scale = 512.0 / float(max(w, h))
+            crop = cv2.resize(crop, (max(16, int(round(w * scale))), max(16, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", cv2.cvtColor(crop, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 70])
         if not ok:
             return 0
         self._vlm_seq += 1

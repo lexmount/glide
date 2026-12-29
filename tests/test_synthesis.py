@@ -622,9 +622,10 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_v18_controller_nonblocking_ask_vlm_roundtrip(self):
         with tempfile.TemporaryDirectory() as d:
             fpath = str(Path(d) / "frames.bin")
-            writer = ring.SharedFrameWriter(fpath, 320, 200)
-            rgb = np.full((200, 320, 3), 40, dtype=np.uint8)
-            rgb[50:120, 100:220] = (230, 80, 30)
+            # High-entropy full-HD frame to guarantee large base64 payloads never hit asyncio's 64KB pipe limit!
+            writer = ring.SharedFrameWriter(fpath, 1280, 800)
+            rng = np.random.default_rng(7)
+            rgb = rng.integers(0, 256, size=(800, 1280, 3), dtype=np.uint8)
             writer.write(rgb, 1.0)
 
             class FakeInput:
@@ -652,7 +653,7 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             code = (
                 "def control(io):\n"
                 "    rgb = io.frame(timeout=1.0)\n"
-                "    io.ask_vlm(rgb, 'which action?', box=(80, 40, 240, 140), tag='cue1')\n"
+                "    io.ask_vlm(rgb, 'which action?', tag='cue1')\n"
                 "    deadline = time.monotonic() + 3.0\n"
                 "    while time.monotonic() < deadline:\n"
                 "        res = io.vlm_result('cue1')\n"
