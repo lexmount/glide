@@ -15,7 +15,7 @@ import time
 
 from . import config
 from .agent import STOP_ONLY, Agent, fmt_obs
-from .asr import Listener, Utterance
+from .asr import REFUSED, Listener, Utterance, refused
 from .hands import Hands
 from .lexicon import Lexicon
 from .captions import CaptionFront, front as make_front
@@ -147,7 +147,7 @@ async def serve() -> None:
             heard(text, "push to talk")
         else:
             resume()
-            await hands.status("error", u.error or "没听清，再说一次")
+            await hands.status("error", REFUSED if refused(u.error) else u.error or "没听清，再说一次")
 
     def caption_final(text: str) -> None:
         # Realtime mode: speech recognition only shows what was heard; the
@@ -166,6 +166,14 @@ async def serve() -> None:
         if front:
             front.partial(text)
 
+    async def voice_refused() -> None:
+        # The app turns the microphone off and tells us so, as when the user does it.
+        try:
+            await hands.call("/listen", {"on": False})
+        except Exception:  # noqa: BLE001 - Glide.app restarting
+            pass
+        await hands.status("error", REFUSED, [])
+
     async def listen_on() -> None:
         nonlocal listener, front
         if listener:
@@ -178,10 +186,11 @@ async def serve() -> None:
         if front:
             front.listening = True
             listener = Listener(cfg, lexicon.corpus, on_speech=lambda: None, on_partial=caption_partial,
-                                on_final=caption_final, log=log)
+                                on_final=caption_final, log=log, on_refused=lambda: asyncio.create_task(voice_refused()))
         else:
             listener = Listener(cfg, lexicon.corpus, on_speech=pause, on_partial=partial,
-                                on_final=lambda t: heard(t, "listening"), log=log)
+                                on_final=lambda t: heard(t, "listening"), log=log,
+                                on_refused=lambda: asyncio.create_task(voice_refused()))
         listener.start()
         log(f"always listening: on ({'realtime ' + (cfg['realtime']['model'] or 'captions') if front else 'asr + planner'})")
 

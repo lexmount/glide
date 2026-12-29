@@ -87,7 +87,7 @@ UNREACHABLE = "连不上模型服务：先看网络通不通（公司内部版�
 def unreachable(exc: BaseException | str) -> bool:
     """Not an answer we did not like, but none at all: no network, or macOS
     keeping Glide off the local one until the user allows it."""
-    return bool(re.search(r"ConnectError|ConnectTimeout|ConnectionRefused|gaierror|OSError|No route to host|Network is unreachable|Connect call failed",
+    return bool(re.search(r"ConnectError|ConnectTimeout|ConnectionRefused|gaierror|OSError|No route to host|Network is unreachable|Connect call failed|timed out during opening handshake",
                           exc if isinstance(exc, str) else f"{type(exc).__name__}: {exc}"))
 
 

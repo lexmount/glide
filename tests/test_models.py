@@ -272,6 +272,42 @@ class Listening(unittest.IsolatedAsyncioTestCase):
             li.stop()
 
 
+    async def test_gives_up_when_refused_but_not_when_offline(self):
+        for error, tries in (("asr: InvalidStatus: server rejected WebSocket connection: HTTP 401", 3),
+                             ("asr: 45000292 quota exceeded", 3), ("asr: gaierror: no such host", 6)):
+            made, gone, rest = [], [], asyncio.sleep
+
+            class Fake:
+                ended_ms = 0
+
+                def __init__(self, *a):
+                    made.append(self)
+                    self.error = error
+
+                def start(self):
+                    return self
+
+                def feed(self, pcm):
+                    pass
+
+                def end(self):
+                    pass
+
+                async def wait(self, timeout=0):
+                    if len(made) > 5:
+                        await asyncio.Event().wait()
+
+            async def nap(s):
+                await rest(0)
+            with mock.patch.object(asr, "Stream", Fake), mock.patch.object(asr.asyncio, "sleep", nap):
+                li = asr.Listener({}, dict, lambda: None, lambda t: None, lambda t: None, lambda m: None, lambda: gone.append(1))
+                li.start()
+                await rest(0.05)
+                self.assertEqual((len(made), len(gone)), (tries, int(tries == 3)), error)
+                li._watch.cancel()
+                li.stop()
+
+
 class Typed(unittest.IsolatedAsyncioTestCase):
     async def test_goes_straight_to_the_strong_model(self):
         cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
