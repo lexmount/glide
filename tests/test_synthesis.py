@@ -513,6 +513,14 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             rd.close()
             w.close()
 
+    def test_extract_agent_names_as_persona_and_plural_words_stop(self):
+        names = interruption.extract_agent_names("Play Not You! as Nova continuously through L1-5.")
+        self.assertIn("nova", names)
+        self.assertEqual(interruption.classify_utterance("Nova, please stop now.", agent_names=names), "stop")
+        self.assertEqual(interruption.classify_utterance("Sam, stop, you're blocking the camera.", agent_names=names), "ignore")
+        self.assertEqual(interruption.classify_utterance("He said, the words stop.", agent_names=names), "ignore")
+        self.assertEqual(interruption.classify_utterance("Next stop, Central Park.", agent_names=names), "ignore")
+
 
 if __name__ == "__main__":
     unittest.main()

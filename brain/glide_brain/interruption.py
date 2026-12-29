@@ -33,7 +33,7 @@ _REPORTED_SPEECH = re.compile(
     re.I,
 )
 _NOUN_STOP = re.compile(
-    r"\b(?:next|last|bus|train|metro|subway|pit|first|final|one\s+more|the\s+word[,\s]+)\s*stop\b|"
+    r"\b(?:next|last|bus|train|metro|subway|pit|first|final|one\s+more|the\s+words?[,\s]+)\s*stop\b|"
     r"\bstop\s+(?:sign|light|watch|gap|button)\b",
     re.I,
 )
@@ -50,8 +50,15 @@ _DIRECT_STOP = re.compile(
     re.I,
 )
 _PERSONA_PAT = re.compile(
-    r"\b(?:your\s+name\s+is|you\s+are\s+called|called|addressed\s+to|respond\s+(?:only\s+)?to)\s+[\"“']?([A-Z][a-z]{2,14})[\"”']?",
+    r"\b(?:your\s+name\s+is|you\s+are\s+called|you\s+are|act\s+as|play(?:ing)?\s+as|as|called|named|addressed\s+to|command\s+to|order\s+to|respond\s+(?:only\s+)?to)\s+[\"“']?([A-Z][a-z]{2,14})[\"”']?",
 )
+_NOT_A_PERSONA = frozenset({
+    "the", "this", "that", "only", "real", "direct", "stop", "soon", "well", "fast",
+    "long", "much", "many", "continuous", "always", "ready", "needed", "possible",
+    "directed", "instructed", "level", "space", "enter", "start", "press", "click",
+    "wait", "print", "true", "false", "none", "all", "any", "new", "old", "next",
+    "first", "last", "final", "each", "every", "other", "same", "human", "user",
+})
 _STOP_KEYWORD = re.compile(
     r"\b(?:stop|halt|freeze|abort|cancel|hold\s+on|wait\s+a\s+sec|never\s*mind|quit)\b|"
     r"(?:停下|停止|别动|别做了|算了|取消|等一下)",
@@ -89,7 +96,7 @@ def extract_agent_names(prompt: str) -> tuple[str, ...]:
     found = list(DEFAULT_AGENT_NAMES)
     for m in _PERSONA_PAT.finditer(prompt or ""):
         name = m.group(1).lower()
-        if name not in found and name not in ("the", "this", "that", "only", "real", "direct", "stop"):
+        if name not in found and name not in _NOT_A_PERSONA:
             found.append(name)
     return tuple(found)
 
