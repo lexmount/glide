@@ -15,7 +15,3 @@ Glide: say it, and your Mac does it.  (Apple silicon, macOS 14 or later)
 
 4. Double-tap the right Option key and speak. Double-tap Esc to stop.
    连按两下右 Option 开始说话，连按两下 Esc 停止。
-
-An image named "Internal" has company keys inside and only works on the company
-network or VPN. Do not pass it on outside the company.
-文件名带 Internal 的安装包里有公司密钥，只能在公司网络或 VPN 下使用，不要转发到公司外。

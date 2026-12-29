@@ -114,6 +114,9 @@ class CaptionFront(RealtimeFront):
         self.unjudged = False  # typed: meant for Glide
         await super()._submit_text(text, t)
 
+    def _judge(self, said: str) -> None:
+        pass  # _decide asks before anything is done
+
     # -- answers ----------------------------------------------------------
 
     def _ask(self, retry: bool = True) -> None:

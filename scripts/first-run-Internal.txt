@@ -1,0 +1,4 @@
+
+An image named "Internal" has company keys inside and only works on the company
+network or VPN. Do not pass it on outside the company.
+文件名带 Internal 的安装包里有公司密钥，只能在公司网络或 VPN 下使用，不要转发到公司外。

@@ -3,14 +3,17 @@
 # disk image. Nothing has to be installed on the Mac it goes to (Apple silicon).
 #
 #   scripts/package.sh                    no keys inside; the user adds glide.conf
-#   scripts/package.sh --conf glide.conf  with this conf inside, works at once
+#   scripts/package.sh --conf glide.conf  with this conf inside, for colleagues
+#   scripts/package.sh --trial trial.conf with this conf inside, for people outside
 #
-# With --conf anyone who has the image can read the keys in it: such an image is
-# named Internal, is only for colleagues, and must never be published.
+# Anyone who has an image with a conf inside can read the keys in it. The one made
+# with --conf is named Internal and must never leave the company. Give --trial only
+# keys with a spending limit; it is refused if it needs a private network.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CONF=""
-if [ "${1:-}" = "--conf" ]; then
+CONF=""; KIND=""
+case "${1:-}" in --conf) KIND=Internal ;; --trial) KIND=Trial ;; esac
+if [ -n "$KIND" ]; then
   CONF="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
   [ -f "$CONF" ] || { echo "no such file: $CONF" >&2; exit 1; }
 fi
@@ -65,9 +68,14 @@ sign --entitlements "$ROOT/app/Resources/Glide.entitlements" "$APP" 2>/dev/null
 codesign --verify --strict --deep "$APP"
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")"
-NAME="Glide-$VERSION${CONF:+-Internal}-arm64"
+if [ "$KIND" = Trial ]; then
+  mkdir "$STAGE/home"
+  env -i HOME="$STAGE/home" PATH=/usr/bin:/bin GLIDE_BUNDLED_CONF="$OWN/glide.conf" "$PY/bin/python3" -B "$ROOT/scripts/public-hosts.py"
+fi
+NAME="Glide-$VERSION${KIND:+-$KIND}-arm64"
 ln -s /Applications "$STAGE/image/Applications"
-cp "$ROOT/scripts/first-run.txt" "$STAGE/image/READ ME FIRST.txt"
+cat "$ROOT/scripts/first-run.txt" > "$STAGE/image/READ ME FIRST.txt"
+[ -z "$KIND" ] || cat "$ROOT/scripts/first-run-$KIND.txt" >> "$STAGE/image/READ ME FIRST.txt"
 hdiutil create -quiet -ov -volname Glide -srcfolder "$STAGE/image" -format UDZO -o "$OUT/$NAME.dmg"
 [ -z "$CONF" ] || chmod 600 "$OUT/$NAME.dmg"
 ( cd "$OUT" && shasum -a 256 "$NAME.dmg" > "$NAME.dmg.sha256" )

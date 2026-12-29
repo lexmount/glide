@@ -190,6 +190,7 @@ Speech recognition hotwords are generated automatically:
 `scripts/package.sh` builds a disk image in `dist/` that runs on any Apple silicon Mac with macOS 14 or later. It contains its own Python, so nothing else has to be installed.
 
 - `make package` puts your `glide.conf` inside, so the app works as soon as its permissions are granted. **Anyone who has this image can read the API keys in it.** It is named `Internal`; share it with colleagues only and never publish it. Models on the company gateway also need the company network or VPN.
+- `scripts/package.sh --trial trial.conf` is for people outside: it is named `Trial` and is refused if any model in it needs a private network. The keys can be read here too, so use only keys with a spending limit.
 - `scripts/package.sh` without options leaves the keys out. The user puts a `glide.conf` in `~/.config/glide/`.
 
 The image is signed with your local certificate, not notarized by Apple. On another Mac, the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.

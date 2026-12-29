@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "brain"))
-from glide_brain import asr, captions, config, llm, places  # noqa: E402
+from glide_brain import asr, captions, config, llm, places, realtime  # noqa: E402
 from glide_brain.agent import fmt_obs  # noqa: E402
 from glide_brain.llm import LLM, parse_json  # noqa: E402
 from glide_brain.realtime import UNREACHABLE, RealtimeFront  # noqa: E402
@@ -193,6 +193,75 @@ class Claims(unittest.IsolatedAsyncioTestCase):
             f._think_fresh = think
             await f._drive("x", 0)
             self.assertEqual(len(n), looks, say)
+
+
+class Overheard(unittest.IsolatedAsyncioTestCase):
+    async def test_talk_in_the_room_is_not_dictation(self):
+        for kind, acted in (("chat", 0), ("command", 1)):
+            f = RealtimeFront(json.loads(json.dumps(config.DEFAULTS)), Hands(), lambda m: None)
+
+            async def judge(*a):
+                return kind
+
+            async def perform(op, irreversible=False):
+                done.append(op)
+                return True, "ok", False
+            done, f._perform = [], perform
+            f.by_voice, f.said, f.task_open = True, "x", True
+            with mock.patch.object(realtime, "intent", judge):
+                f._judge("x")
+                await f._execute([{"name": "type_text", "call_id": "1", "arguments": '{"text": "x"}'},
+                                  {"name": "done", "call_id": "2", "arguments": '{"say": "好了"}'}], "")
+            self.assertEqual(len(done), acted, kind)
+
+
+class Voice(unittest.IsolatedAsyncioTestCase):
+    def front(self, caption=""):
+        f = RealtimeFront(json.loads(json.dumps(config.DEFAULTS)), Hands(), lambda m: None, caption=lambda: caption)
+        f.by_voice, f.task_open = True, True
+        return f
+
+    async def test_stop_needs_no_model(self):
+        for said, asked in (("停下", 0), ("停一下。", 0), ("停车场在哪", 1)):
+            f, n = self.front(said), []
+
+            async def ask():
+                n.append(1)
+            f._ask_when_free, f.caption_at, f.request = ask, 1.0, "写诗"
+            f._judge = f._head_start = lambda *a: None
+            await f._respond(None)
+            self.assertEqual((len(n), f.task_open), (asked, bool(asked)), said)
+
+    async def test_a_sentence_the_session_missed_is_judged_too(self):
+        for kind, sent in (("chat", 0), ("command", 1)):
+            f, n = self.front(), []
+
+            async def judge(*a):
+                return kind
+
+            async def submit(text, t):
+                n.append(text)
+
+            f._submit_text, f.ws, f.t_connected, f.t_halt = submit, object(), -100.0, -100.0
+            f.t_commit, f.t_speech_start, f.t_stop = -100.0, -1.0, 0.0
+            with mock.patch.object(realtime, "intent", judge):
+                f.heard("今天好累")
+                await asyncio.sleep(1.5)
+            self.assertEqual(len(n), sent, kind)
+
+    async def test_the_request_itself_is_not_typed(self):
+        for text, typed in (("在便签里写一首八行的诗", 0), ("春天来了", 1)):
+            f, ops, more = self.front(), [], []
+
+            async def perform(op, irreversible=False):
+                ops.append(op)
+                return True, "ok", False
+
+            async def take_over(goal, first=None):
+                more.append(goal)
+            f._perform, f._take_over, f.request, f.said, f.hint = perform, take_over, "在便签里写首八行诗。", "在便签里写首八行诗。", "在便签里写一首八行的诗"
+            await f._execute([{"name": "type_text", "call_id": "1", "arguments": json.dumps({"text": text})}], "")
+            self.assertEqual((len(ops), len(more)), (typed, 1), text)
 
 
 class Rambling(unittest.IsolatedAsyncioTestCase):
