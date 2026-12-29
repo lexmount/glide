@@ -219,6 +219,7 @@ The image is signed with your local certificate, not notarized by Apple. On anot
 
 ## Troubleshooting
 
+- **The bar says 网络连接较慢 (slow connection) or 模型响应较慢 (slow model)**: an answer is late. It is the connection if the request does not get out, or if opening a second connection to the service takes more than 2 s or fails. That can be your network or the way to the service. Otherwise the connection is fine and the model takes long. Glide keeps waiting and the note goes away by itself.
 - **Glide says it cannot reach the model service (连不上模型服务)**: check the network (and the VPN, if your `glide.conf` uses a private gateway), then turn Glide on under **System Settings → Privacy & Security → Local Network**. macOS asks for this once, when Glide first starts.
 - **Glide does not respond to speech and the bar shows no text**: look at `~/Library/Logs/Glide/brain.log`. The line `mic: default input gives only silence` means that the default microphone (often a Bluetooth headset) records silence. Glide has already switched to the Mac's built-in microphone, so speak towards the computer. It does not switch when the default input is a virtual audio device.
 - **A permission is missing, or is on but has no effect**: turn Glide's switch off and on again in System Settings, then reopen Glide.
