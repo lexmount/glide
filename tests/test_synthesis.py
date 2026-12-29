@@ -472,13 +472,16 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(by_id[id_left], 165.0)
             self.assertAlmostEqual(by_id[id_right], 135.0)
 
-            # Melody filtering (drops bass midi=40 and quiet rms=0.01) + transposition matching
+            # Melody filtering (drops bass midi=40/52, quiet rms=0.01, and quiet same-pitch decay echo,
+            # while KEEPING fast 0.11s different-pitch lead notes!) + transposition matching
             raw_notes = [
-                {"t": 1.0, "midi": 40, "rms": 0.2},
-                {"t": 1.1, "midi": 64, "rms": 0.15},
-                {"t": 1.2, "midi": 66, "rms": 0.01},
-                {"t": 1.5, "midi": 67, "rms": 0.14},
-                {"t": 1.9, "midi": 69, "rms": 0.16},
+                {"t": 1.00, "midi": 40, "rms": 0.20},
+                {"t": 1.05, "midi": 52, "rms": 0.04},
+                {"t": 1.10, "midi": 64, "rms": 0.15},
+                {"t": 1.25, "midi": 64, "rms": 0.06},  # same-pitch softer decay ghost within 0.24s -> drop
+                {"t": 1.28, "midi": 66, "rms": 0.01},  # quiet noise -> drop
+                {"t": 1.50, "midi": 67, "rms": 0.14},
+                {"t": 1.61, "midi": 69, "rms": 0.13},  # fast 0.11s different-pitch note -> KEEP!
             ]
             mel = io_obj.melody_notes(raw_notes)
             self.assertEqual([n["midi"] for n in mel], [64, 67, 69])

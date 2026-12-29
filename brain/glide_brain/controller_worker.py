@@ -138,6 +138,8 @@ class IO:
         self._held_keys: set[str] = set()
         self._melody_rms: collections.deque[float] = collections.deque(maxlen=40)
         self._melody_last_t = -1e9
+        self._melody_last_midi = -1
+        self._melody_last_rms = 0.0
         self._track_next_id = 1
 
     # -- Sensors -----------------------------------------------------------
@@ -222,12 +224,12 @@ class IO:
         self,
         events_or_notes: list[dict],
         *,
-        min_midi: int = 52,
+        min_midi: int = 55,
         max_midi: int = 96,
-        min_gap_s: float = 0.16,
-        rms_ratio: float = 0.45,
+        min_gap_s: float = 0.06,
+        rms_ratio: float = 0.32,
     ) -> list[dict]:
-        """Extract clean lead-melody note onsets (filters low bass/quiet noise & deduplicates fast re-triggers)."""
+        """Extract clean lead-melody note onsets (filters low bass/quiet decay ghosts while preserving fast pitch changes)."""
         if not events_or_notes:
             return []
         raw = (
@@ -250,11 +252,18 @@ class IO:
                 med = float(np.median(list(self._melody_rms)))
                 if rms < rms_ratio * med:
                     continue
-            if tf - self._melody_last_t < min_gap_s:
+            dt = tf - self._melody_last_t
+            if m == self._melody_last_midi:
+                # Drop same-pitch decay/reverb re-triggers within 0.24s when noticeably softer (or any <0.15s).
+                if dt < 0.15 or (dt < 0.24 and rms > 0 and self._melody_last_rms > 0 and rms < 0.75 * self._melody_last_rms):
+                    continue
+            elif dt < min_gap_s:
                 continue
             if rms > 0:
                 self._melody_rms.append(rms)
             self._melody_last_t = tf
+            self._melody_last_midi = m
+            self._melody_last_rms = rms
             out.append({**n, "midi": m, "t": tf, "rms": rms})
         return out
 

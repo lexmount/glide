@@ -572,7 +572,7 @@ class RealtimeFront:
                 + (f"\n正在做，这次看完之前就会做完：{json.dumps([places.as_told(x, self.shot, self.precise.spec) for x in coming], ensure_ascii=False)[:600]}\n给出这些做完之后接着的动作。"
                    if coming else "")
                 + (f"\n快手/控制器正在做：{self.hands_free.do}\n它{self.hands_free.report()}\n你看的这会儿它还在继续做。"
-                   + ("若控制器正常运行且在推进（无报错、近期动作合理、日志正常），请直接回复 [{\"type\": \"wait\", \"ms\": 4000}] 让它继续跑（保留追踪状态，切勿在关卡切换或短暂静音时 replace，更不要发单个 key/click 或退回 repeat——那会直接杀掉 60Hz 控制器导致反应变慢 10 倍！）；但如果运行超过 18 秒在活跃界面仍持续 0 动作、漏检关键事件、日志反复显示 target=None，或明显狂按错键（如 8 秒内 >35 次误触），请发 {\"type\": \"controller\", \"replace\": true, \"goal\": \"明确指出具体 bug 和修复办法\"} 让代码大脑针对性修补！\n"
+                   + ("若控制器正常运行且在推进（无报错、近期动作合理、日志正常），请直接回复 [{\"type\": \"wait\", \"ms\": 4000}] 让它继续跑（保留追踪状态，切勿在关卡切换或短暂静音时 replace，更不要发单个 key/click 或退回 repeat——那会直接杀掉 60Hz 控制器导致反应变慢 10 倍！）；但如果运行超过 10 秒在活跃界面仍持续 0 动作、漏检关键事件、日志反复显示 target=None，或明显狂按错键（如 8 秒内 >35 次误触），请发 {\"type\": \"controller\", \"replace\": true, \"goal\": \"明确指出具体 bug 和修复办法\"} 让代码大脑针对性修补！\n"
                       if isinstance(self.hands_free, VisionController) else "\n")
                    if self.hands_free else "")
                 + ("\n你上一次想的时候，画面一直在自己动。\n" if self.stirs and not self.hands_free else "")
