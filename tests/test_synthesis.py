@@ -455,6 +455,43 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
         empty_first = '{"actions": []}{"actions": [{"type": "click", "id": 19}]}'
         self.assertEqual(parse_json(empty_first), {"actions": [{"type": "click", "id": 19}]})
 
+    def test_track_blobs_crossing_melody_match_and_ruler(self):
+        with tempfile.TemporaryDirectory() as d:
+            fpath = str(Path(d) / "frames.bin")
+            w = ring.SharedFrameWriter(fpath, 400, 300)
+            rgb = np.full((300, 400, 3), 240, dtype=np.uint8)
+            w.write(rgb, 1.0)
+            rd = ring.SharedFrameReader(fpath)
+            io_obj = controller_worker.IO(rd)
+            # Two objects moving toward each other and crossing cleanly via velocity prediction
+            t0 = io_obj.track_blobs([], [{"x": 100, "y": 150, "area": 400}, {"x": 200, "y": 150, "area": 400}])
+            id_left, id_right = t0[0]["id"], t0[1]["id"]
+            t1 = io_obj.track_blobs(t0, [{"x": 130, "y": 150, "area": 400}, {"x": 170, "y": 150, "area": 400}])
+            t2 = io_obj.track_blobs(t1, [{"x": 165, "y": 150, "area": 400}, {"x": 135, "y": 150, "area": 400}])
+            by_id = {tr["id"]: tr["x"] for tr in t2}
+            self.assertAlmostEqual(by_id[id_left], 165.0)
+            self.assertAlmostEqual(by_id[id_right], 135.0)
+
+            # Melody filtering (drops bass midi=40 and quiet rms=0.01) + transposition matching
+            raw_notes = [
+                {"t": 1.0, "midi": 40, "rms": 0.2},
+                {"t": 1.1, "midi": 64, "rms": 0.15},
+                {"t": 1.2, "midi": 66, "rms": 0.01},
+                {"t": 1.5, "midi": 67, "rms": 0.14},
+                {"t": 1.9, "midi": 69, "rms": 0.16},
+            ]
+            mel = io_obj.melody_notes(raw_notes)
+            self.assertEqual([n["midi"] for n in mel], [64, 67, 69])
+            self.assertTrue(io_obj.match_melody([60, 66, 69, 71], mel, transpose=True))
+            self.assertFalse(io_obj.match_melody([60, 66, 69, 71], mel, transpose=False))
+            self.assertFalse(io_obj.match_melody([60, 66, 69, 72], mel, transpose=True))
+
+            ruled = code_brain.annotate_ruler(rgb)
+            self.assertEqual(ruled.shape, rgb.shape)
+            self.assertGreater(int(np.abs(ruled.astype(int) - rgb.astype(int)).sum()), 0)
+            rd.close()
+            w.close()
+
 
 if __name__ == "__main__":
     unittest.main()

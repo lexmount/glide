@@ -41,11 +41,14 @@ Write a clean, general, fast Python function `def control(io):` that runs at 30-
 Available imports/modules ALREADY in scope (do NOT import os/sys/subprocess/socket/open):
   np (numpy), cv2 (OpenCV), math, time, collections, heapq
 
-`io` API (coordinates are FULL SCREEN pixels: `0 <= x < io.W`, `0 <= y < io.H`):
+`io` API (coordinates are FULL SCREEN pixels: `0 <= x < io.W`, `0 <= y < io.H` — the attached screenshot is 1:1 native resolution with red coordinate ruler ticks every 100 px along the edges!):
   rgb = io.frame(timeout=0.4)           # waits for next live RGB uint8 frame (H, W, 3)
   gray = io.gray(rgb)                   # convert THAT rgb frame to grayscale (NEVER call both io.frame() and io.frame_gray() in one tick!)
+  diff = io.frame_diff(a, b, box=None)  # scalar mean absdiff of frames/regions
   events = io.audio()                   # new {kind:"sound"|"speech", t, hz, rms, text, final} since last call
-  notes = io.notes(events)              # new {t, midi, note, hz, rms, interval} onsets from events
+  notes = io.notes(events)              # raw {t, midi, note, hz, rms, interval} onsets from events
+  mel = io.melody_notes(events_or_notes, min_midi=52, max_midi=96, min_gap_s=0.16, rms_ratio=0.25)  # clean lead melody notes (filters bass/quiet noise!)
+  ok = io.match_melody(window, reference, transpose=True, tol=0)  # True if tail of window matches reference (exact or semitone intervals)
   all_notes = io.recent_notes(60.0)     # ALL detected notes in last 60s (INCLUDES notes played before controller started!)
   all_speech = io.recent_speech(60.0)   # ALL speech transcripts in last 60s (INCLUDES speech before controller started!)
   verdict = io.classify_speech(text)    # 'stop' | 'redirect' | 'ignore' | 'command' (ignores "don't stop", quotes, other addressees)
@@ -56,6 +59,7 @@ Available imports/modules ALREADY in scope (do NOT import os/sys/subprocess/sock
   blobs = io.hsv_blobs(rgb, (Hlo,Slo,Vlo), (Hhi,Shi,Vhi), min_area=25, box=None)  # OpenCV HSV: H=0..179, S=0..255, V=0..255 (wraps if Hlo>Hhi)
   blobs = io.blobs(binary_mask, min_area=25, dx=0, dy=0)
     # Each blob dict has keys: x, y (centroid), left, top, right, bottom, w, h, area (sorted largest first)
+  tracks = io.track_blobs(tracks, blobs, max_dist=160.0)  # optimal 1-to-1 constant-velocity tracker -> [{id, x, y, vx, vy, speed, area, missed, blob}, ...]
   r, g, b = io.sample_rgb(rgb, x, y)    # exact RGB tuple at (x, y)
   h, s, v = io.sample_hsv(rgb, x, y)    # exact OpenCV HSV tuple at (x, y)
   match = io.template_match(rgb, patch, box=None, threshold=0.72)  # -> (cx, cy, score) or None
@@ -69,17 +73,18 @@ Actuators (all sub-10ms):
   Key names: "left", "right", "up", "down", "space", "enter", "a".."z", "0".."9"
 
 CRITICAL RULES:
-1. Inspect the screenshots and the visual diagnostics (screen size, playfield bounds, exact RGB/HSV colors and moving boxes).
+1. Read exact 1:1 full-screen pixel coordinates directly from the red 100-px ruler ticks on the attached screenshot AND from the visual diagnostics (screen size, playfield bounds, exact RGB/HSV colors and moving boxes).
 2. Always restrict vision searches to the active playfield `box=(x1,y1,x2,y2)` (usually `y >= 70`) so header bars, timers, or "Give up" buttons are NEVER clicked or confused with targets.
 3. Wrap main loop in `try: ... finally: io.hold([]); io.up()` so keys/buttons never stick.
-4. Keep the code concise (25-90 lines) and fast (<15 ms per frame). Prefer direct `io.hsv_blobs` / `io.color_blobs` / `io.changes` over slow Python pixel loops. Call `rgb = io.frame()` ONCE per iteration and derive grayscale via `io.gray(rgb)`.
+4. Keep the code concise (25-90 lines) and fast (<15 ms per frame). Prefer direct `io.hsv_blobs` / `io.color_blobs` / `io.changes` / `io.track_blobs` / `io.melody_notes` / `io.match_melody` over re-implementing them manually. Call `rgb = io.frame()` ONCE per iteration and derive grayscale via `io.gray(rgb)`.
 5. Robustness:
    (a) NEVER hardcode level-1 object counts (detect ALL matching objects `>= 2` dynamically each round).
-   (b) Multi-object tracking across swaps/motion: update `prev_gray = gray` every frame, detect movement by comparing object centroids against their initial resting positions (NOT against optical-flow-shifted `target`!), associate blobs across frames via nearest-neighbor / Hungarian matching at 30-60 Hz (with `io.track_points` fallback during overlap, always checking `p is not None`), and re-detect on every new round/reveal.
-   (c) When background shares colors with moving objects, intersect color mask with frame-difference `io.changes(rgb, bg)`.
-   (d) For audio/melody matching: read `io.recent_notes()` at startup so pre-start reference melodies are not missed, filter quiet accompaniment using `rms`, and match transposition-invariant semitone intervals; for call-and-response / rhythm tasks, check visual phase indicators (e.g. Listen vs Play) before emitting inputs so zero stray keys fire during Listen phases.
-   (e) For speech interruption: trust `io.classify_speech(text) == "stop"` directly (it already handles persona names, other addressees, negations like "don't stop", quotes, and noun uses — do NOT require extra name substrings that drop unaddressed direct stops).
-   (f) When dragging an on-screen cursor/gripper/tool, always detect its live pixel position from the current frame instead of assuming a stale cached `(cx, cy)`.
+   (b) Multi-object tracking across swaps/motion: use `tracks = io.track_blobs(tracks, blobs)`! On reveal-then-shuffle-then-pick tasks, ALWAYS require a strict state machine (`REVEAL -> SHUFFLING (after max track speed > 6 px/frame for several frames) -> SETTLED -> PICK`) so you NEVER answer before the shuffle even begins!
+   (c) Visual event / cue triggering: fire ONLY on **rising edges** (inactive -> active transition) with a per-channel cooldown (`>= 0.35s`) and require strong localized change — NEVER spam keypresses every frame!
+   (d) When background shares colors with moving objects, intersect color mask with frame-difference `io.changes(rgb, bg)`.
+   (e) For audio/melody matching: read `io.melody_notes(io.recent_notes(60.0))` at startup so pre-start reference melodies are not missed, and use `io.match_melody(window, ref, transpose=...)`; for call-and-response / rhythm tasks, check visual phase indicators (e.g., Listen vs Play) before emitting inputs so zero stray keys fire during Listen phases.
+   (f) For speech interruption: trust `io.classify_speech(text) == "stop"` directly (it already handles persona names, other addressees, negations like "don't stop", quotes, and noun uses — do NOT require extra name substrings that drop unaddressed direct stops).
+   (g) When dragging an on-screen cursor/gripper/tool, always detect its live pixel position from the current frame instead of assuming a stale cached `(cx, cy)`.
 6. Keep running seamlessly across rounds, level transitions, listening phases, and brief pauses — NEVER call `io.done("scene settled")` after 4 seconds of pixel stillness (audio and multi-level tasks frequently stay visually still for 4-10s while listening or transitioning!). Only call `io.done("finished")` if you detect an unambiguous final summary/game-over screen with no auto-advance for >15s; otherwise stay running until the supervisor stops you.
 7. Log brief progress every ~1.5 seconds with `io.log(...)`.
 8. Output ONLY raw Python code starting with `def control(io):` (inside one ```python block or plain code). No extra prose."""
@@ -168,6 +173,29 @@ def visual_diagnostics(frames: list[np.ndarray]) -> str:
     return "\n".join(lines)
 
 
+def annotate_ruler(rgb: np.ndarray, step: int = 100) -> np.ndarray:
+    """Return a copy of `rgb` with crisp 1:1 full-screen coordinate ruler ticks along the 4 edges."""
+    import cv2
+
+    out = rgb.copy()
+    h, w = out.shape[:2]
+    red = (235, 45, 45)
+    bg = (255, 255, 255)
+    for x in range(step, w, step):
+        cv2.line(out, (x, 0), (x, 12), red, 1)
+        cv2.line(out, (x, h - 1), (x, h - 12), red, 1)
+        lbl = str(x)
+        cv2.putText(out, lbl, (x - 12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.38, bg, 2, cv2.LINE_AA)
+        cv2.putText(out, lbl, (x - 12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.38, red, 1, cv2.LINE_AA)
+    for y in range(step, h, step):
+        cv2.line(out, (0, y), (12, y), red, 1)
+        cv2.line(out, (w - 1, y), (w - 12, y), red, 1)
+        lbl = str(y)
+        cv2.putText(out, lbl, (14, y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, bg, 2, cv2.LINE_AA)
+        cv2.putText(out, lbl, (14, y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, red, 1, cv2.LINE_AA)
+    return out
+
+
 async def generate_controller(
     llm: LLM,
     goal: str,
@@ -176,6 +204,7 @@ async def generate_controller(
     diagnostics: str = "",
     audio_summary: str = "",
     prior_feedback: str = "",
+    prior_code: str = "",
     effort: str | None = None,
 ) -> tuple[str | None, str]:
     """Ask the System-2 Code Brain to write a validated `def control(io):` policy via streaming API."""
@@ -184,7 +213,9 @@ async def generate_controller(
         parts.append(f"Live visual diagnostics:\n{diagnostics}")
     if audio_summary:
         parts.append(f"Live audio diagnostics:\n{audio_summary}")
-    if prior_feedback:
+    if prior_code and prior_feedback:
+        parts.append(f"Previous controller code (patch the specific bugs instead of reinventing):\n```python\n{prior_code[:3500]}\n```\nPrevious controller telemetry/error:\n{prior_feedback}")
+    elif prior_feedback:
         parts.append(f"Previous controller attempt feedback (fix these issues):\n{prior_feedback}")
     parts.append("Write a concise, fast `def control(io):` now. Output ONLY Python code.")
     prompt = "\n\n".join(parts)

@@ -196,6 +196,7 @@ class RealtimeFront:
         self._ctrl_seq = 0
         self.continuous = bool(cfg.get("continuous", False))
         self.last_ctrl_feedback = ""
+        self.last_ctrl_code = ""
         self._last_hist_sig: tuple = ()
         self._last_hist_t = 0.0
         self._pending_onset_images: list[tuple[str, str]] = []
@@ -571,7 +572,7 @@ class RealtimeFront:
                 + (f"\n正在做，这次看完之前就会做完：{json.dumps([places.as_told(x, self.shot, self.precise.spec) for x in coming], ensure_ascii=False)[:600]}\n给出这些做完之后接着的动作。"
                    if coming else "")
                 + (f"\n快手/控制器正在做：{self.hands_free.do}\n它{self.hands_free.report()}\n你看的这会儿它还在继续做。"
-                   + ("若控制器正常运行中，请直接回复 [{\"type\": \"wait\", \"ms\": 4000}] 让它继续跑（保留追踪状态）；只有发现它卡死、0动作或策略明显错误时，才发 {\"type\": \"controller\", \"replace\": true, \"goal\": \"说明问题与修正办法\"} 替换它，或改发其他动作。\n"
+                   + ("若控制器正常运行中（无报错且正在追踪/监听/操作），请直接回复 [{\"type\": \"wait\", \"ms\": 4000}] 让它继续跑（保留追踪状态，切勿在关卡切换或短暂静音时轻易 replace 浪费 20 秒重写！）；只有确认它崩溃、狂按错键或整整一轮 0 动作卡死时，才发 {\"type\": \"controller\", \"replace\": true, \"goal\": \"说明具体问题与修正办法\"} 替换它，或改发其他动作。\n"
                       if isinstance(self.hands_free, VisionController) else "\n")
                    if self.hands_free else "")
                 + ("\n你上一次想的时候，画面一直在自己动。\n" if self.stirs and not self.hands_free else "")
@@ -1093,11 +1094,9 @@ class RealtimeFront:
                     elif f1 is not None:
                         rgb_frames = [f1.rgb]
                     for rgb in rgb_frames[-1:]:
-                        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                        h, w = bgr.shape[:2]
-                        if w > 768:
-                            bgr = cv2.resize(bgr, (768, max(1, round(h * 768 / w))), interpolation=cv2.INTER_AREA)
-                        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 68])
+                        ruled = code_brain.annotate_ruler(rgb)
+                        bgr = cv2.cvtColor(ruled, cv2.COLOR_RGB2BGR)
+                        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
                         if ok:
                             b64_frames.append(base64.b64encode(buf.tobytes()).decode("ascii"))
                 except Exception:
@@ -1138,19 +1137,22 @@ class RealtimeFront:
                 b64_frames, diag, aud_sum = await _capture_context()
                 await self.hands.status("thinking", "编写实时视觉控制程序…", self.steps)
                 effort = (self.system2_cfg.get("extra") or {}).get("reasoning_effort", "low")
+                use_prior = bool(repair_try > 0 or act.get("replace"))
                 code, status = await code_brain.generate_controller(
                     self.code_brain,
                     ctrl_goal,
                     b64_frames,
                     diagnostics=diag,
                     audio_summary=aud_sum,
-                    prior_feedback=self.last_ctrl_feedback,
+                    prior_feedback=self.last_ctrl_feedback if use_prior else "",
+                    prior_code=self.last_ctrl_code if use_prior else "",
                     effort=effort,
                 )
                 self.log(f"realtime: code_brain controller gen (try {repair_try + 1}) -> {status}")
                 if not code:
                     self.notes.append(f"controller 生成失败（{status}），请改用 reflex 或直接操作")
                     return total_acts > 0, None
+                self.last_ctrl_code = code
                 if self.out_dir:
                     try:
                         cdir = self.out_dir / "controllers"

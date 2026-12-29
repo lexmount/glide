@@ -21,6 +21,7 @@ from __future__ import annotations
 import ast
 import collections
 import heapq
+import itertools
 import json
 import math
 import operator
@@ -112,6 +113,9 @@ class IO:
         self._agent_names = agent_names
         self._wake_audio = False
         self._held_keys: set[str] = set()
+        self._melody_rms: collections.deque[float] = collections.deque(maxlen=40)
+        self._melody_last_t = -1e9
+        self._track_next_id = 1
 
     # -- Sensors -----------------------------------------------------------
 
@@ -169,10 +173,174 @@ class IO:
     def frame_gray(self, timeout: float = 0.5) -> np.ndarray:
         return cv2.cvtColor(self.frame(timeout), cv2.COLOR_RGB2GRAY)
 
+    def screen(self, timeout: float = 0.5) -> np.ndarray:
+        """Alias for `io.frame(timeout)`."""
+        return self.frame(timeout)
+
     @staticmethod
     def gray(rgb: np.ndarray) -> np.ndarray:
         """Convert an already-fetched RGB frame to grayscale without waiting for another frame."""
         return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+    def frame_diff(self, a: np.ndarray, b: np.ndarray, box=None) -> float:
+        """Mean absolute pixel difference between two frames (optionally within `box=(x1,y1,x2,y2)`)."""
+        if box is not None:
+            l, t, r, bot = map(operator.index, box)
+            a, b = a[t:bot, l:r], b[t:bot, l:r]
+        if a.size == 0 or a.shape != b.shape:
+            return 0.0
+        return float(cv2.absdiff(a, b).mean())
+
+    def melody_notes(
+        self,
+        events_or_notes: list[dict],
+        *,
+        min_midi: int = 52,
+        max_midi: int = 96,
+        min_gap_s: float = 0.16,
+        rms_ratio: float = 0.25,
+    ) -> list[dict]:
+        """Extract clean lead-melody note onsets (filters low bass/quiet noise & deduplicates fast re-triggers)."""
+        if not events_or_notes:
+            return []
+        raw = (
+            self._notes.read(events_or_notes)
+            if "kind" in events_or_notes[0]
+            else list(events_or_notes)
+        )
+        out: list[dict] = []
+        for n in raw:
+            midi = n.get("midi")
+            t = n.get("t")
+            if midi is None or t is None:
+                continue
+            m = int(round(float(midi)))
+            tf = float(t)
+            rms = float(n.get("rms") or 0.0)
+            if m < min_midi or m > max_midi:
+                continue
+            if rms > 0 and self._melody_rms:
+                med = float(np.median(list(self._melody_rms)))
+                if rms < rms_ratio * med:
+                    continue
+            if tf - self._melody_last_t < min_gap_s:
+                continue
+            if rms > 0:
+                self._melody_rms.append(rms)
+            self._melody_last_t = tf
+            out.append({**n, "midi": m, "t": tf, "rms": rms})
+        return out
+
+    @staticmethod
+    def match_melody(window, reference, *, transpose: bool = True, tol: int = 0) -> bool:
+        """Return True if the tail of `window` matches `reference` (exact pitches or semitone intervals)."""
+        ref = [int(round(x["midi"])) if isinstance(x, dict) else int(round(x)) for x in reference]
+        win = [int(round(x["midi"])) if isinstance(x, dict) else int(round(x)) for x in window]
+        if not ref or len(win) < len(ref):
+            return False
+        tail = win[-len(ref):]
+        if not transpose:
+            return all(abs(a - b) <= tol for a, b in zip(tail, ref))
+        if len(ref) < 2:
+            return True
+        w_iv = [b - a for a, b in zip(tail, tail[1:])]
+        r_iv = [b - a for a, b in zip(ref, ref[1:])]
+        return all(abs(a - b) <= tol for a, b in zip(w_iv, r_iv))
+
+    def track_blobs(
+        self,
+        tracks: list[dict],
+        blobs: list[dict],
+        *,
+        max_dist: float = 160.0,
+        max_missed: int = 6,
+    ) -> list[dict]:
+        """Constant-velocity multi-object tracker with optimal minimum-cost assignment across swaps/crossings."""
+        if not tracks:
+            out = []
+            for b in sorted(blobs, key=lambda q: (q["x"], q["y"])):
+                tid = self._track_next_id
+                self._track_next_id += 1
+                out.append({
+                    "id": tid, "x": float(b["x"]), "y": float(b["y"]),
+                    "vx": 0.0, "vy": 0.0, "speed": 0.0,
+                    "area": int(b.get("area", 0)), "missed": 0, "blob": b,
+                })
+            return out
+
+        preds = [(tr["x"] + tr.get("vx", 0.0), tr["y"] + tr.get("vy", 0.0)) for tr in tracks]
+        nt, nb = len(tracks), len(blobs)
+        matched_t: dict[int, int] = {}
+        matched_b: set[int] = set()
+
+        if nt > 0 and nb > 0:
+            cost = [
+                [math.hypot(blobs[j]["x"] - preds[i][0], blobs[j]["y"] - preds[i][1]) for j in range(nb)]
+                for i in range(nt)
+            ]
+            if nt <= 8 and nb <= 8:
+                # Exact minimum-cost bipartite matching handles fast swaps/crossings without ID flips.
+                best_score = (0, -1e18)  # (count_matched, -total_cost)
+                best_pairs: list[tuple[int, int]] = []
+                if nt <= nb:
+                    for perm in itertools.permutations(range(nb), nt):
+                        pairs = [(i, perm[i]) for i in range(nt) if cost[i][perm[i]] <= max_dist]
+                        sc = (len(pairs), -sum(cost[i][j] for i, j in pairs))
+                        if sc > best_score:
+                            best_score, best_pairs = sc, pairs
+                else:
+                    for perm in itertools.permutations(range(nt), nb):
+                        pairs = [(perm[j], j) for j in range(nb) if cost[perm[j]][j] <= max_dist]
+                        sc = (len(pairs), -sum(cost[i][j] for i, j in pairs))
+                        if sc > best_score:
+                            best_score, best_pairs = sc, pairs
+                for i, j in best_pairs:
+                    matched_t[i] = j
+                    matched_b.add(j)
+            else:
+                edges = sorted((cost[i][j], i, j) for i in range(nt) for j in range(nb) if cost[i][j] <= max_dist)
+                for _, i, j in edges:
+                    if i not in matched_t and j not in matched_b:
+                        matched_t[i] = j
+                        matched_b.add(j)
+
+        next_tracks: list[dict] = []
+        for i, tr in enumerate(tracks):
+            if i in matched_t:
+                b = blobs[matched_t[i]]
+                nx, ny = float(b["x"]), float(b["y"])
+                dx, dy = nx - tr["x"], ny - tr["y"]
+                pvx, pvy = tr.get("vx", 0.0), tr.get("vy", 0.0)
+                if pvx == 0.0 and pvy == 0.0:
+                    vx, vy = dx, dy
+                else:
+                    vx = 0.75 * dx + 0.25 * pvx
+                    vy = 0.75 * dy + 0.25 * pvy
+                next_tracks.append({
+                    "id": tr["id"], "x": nx, "y": ny, "vx": vx, "vy": vy,
+                    "speed": math.hypot(vx, vy), "area": int(b.get("area", 0)),
+                    "missed": 0, "blob": b,
+                })
+            elif tr.get("missed", 0) + 1 <= max_missed:
+                nx = max(0.0, min(float(self.W - 1), tr["x"] + tr.get("vx", 0.0) * 0.7))
+                ny = max(0.0, min(float(self.H - 1), tr["y"] + tr.get("vy", 0.0) * 0.7))
+                next_tracks.append({
+                    **tr, "x": nx, "y": ny,
+                    "vx": tr.get("vx", 0.0) * 0.7, "vy": tr.get("vy", 0.0) * 0.7,
+                    "speed": math.hypot(tr.get("vx", 0.0), tr.get("vy", 0.0)) * 0.7,
+                    "missed": tr.get("missed", 0) + 1,
+                })
+
+        for j, b in enumerate(blobs):
+            if j not in matched_b:
+                tid = self._track_next_id
+                self._track_next_id += 1
+                next_tracks.append({
+                    "id": tid, "x": float(b["x"]), "y": float(b["y"]),
+                    "vx": 0.0, "vy": 0.0, "speed": 0.0,
+                    "area": int(b.get("area", 0)), "missed": 0, "blob": b,
+                })
+        return next_tracks
 
     # -- General Computer-Vision Helpers -----------------------------------
 

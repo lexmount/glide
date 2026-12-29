@@ -237,9 +237,9 @@ class AudioFeedReader:
                 ts = f"{t:.2f}s" if isinstance(t, (int, float)) else "-"
                 lines.append(f"  [{ts} {tag}] {s.get('text', '')}")
             parts.append("Recent spoken audio:\n" + "\n".join(lines))
-        notes = list(self.detector.recent_notes)[-10:]
+        notes = list(self.detector.recent_notes)[-12:]
         if notes:
-            seq = " ".join(f"{n['note']}@{n['t']:.2f}s" for n in notes)
+            seq = " ".join(f"{n['note']}(m={n['midi']},rms={n.get('rms', 0):.3f})@{n['t']:.2f}s" for n in notes)
             bpm = self.detector.bpm()
             bpm_s = f" (est. {bpm:.0f} BPM)" if bpm else ""
             parts.append(f"Recent musical notes{bpm_s}: {seq}")
