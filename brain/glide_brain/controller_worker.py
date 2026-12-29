@@ -47,9 +47,11 @@ except ImportError:  # pragma: no cover - optional on minimal macOS bundles
 
 if __package__:
     from .audio_dsp import AudioFeedReader, NoteDetector  # noqa: E402
+    from .interruption import classify_utterance  # noqa: E402
     from .ring import SharedFrameReader  # noqa: E402
 else:
     from audio_dsp import AudioFeedReader, NoteDetector  # noqa: E402
+    from interruption import classify_utterance  # noqa: E402
     from ring import SharedFrameReader  # noqa: E402
 
 # Block dangerous imports/calls even before seccomp so macOS/non-root stays safe too.
@@ -96,8 +98,10 @@ class IO:
         self.H = frames.height
         _, t0, _ = frames.latest()
         self.time = t0 or time.time()
-        self._audio = AudioFeedReader(audio_path, live=live_audio)
+        self._audio = AudioFeedReader(audio_path, live=live_audio, lookback_s=45.0)
         self._notes = NoteDetector()
+        if self._audio.enabled and self._audio.history_events:
+            self._notes.read(self._audio.history_events)
         self._wake_audio = False
         self._held_keys: set[str] = set()
 
@@ -115,6 +119,30 @@ class IO:
 
     def intervals(self, last_n: int = 12) -> list[int]:
         return self._notes.intervals(last_n)
+
+    def recent_notes(self, seconds: float = 60.0) -> list[dict]:
+        """All detected notes (including pre-start lookback) within the last `seconds`."""
+        notes = list(self._notes.recent_notes)
+        if not notes:
+            return []
+        cutoff = notes[-1]["t"] - float(seconds)
+        return [n for n in notes if n["t"] >= cutoff]
+
+    def recent_speech(self, seconds: float = 60.0) -> list[dict]:
+        """All speech utterances (including pre-start lookback) within the last `seconds`."""
+        items = self._audio.recent_speech(40)
+        if not items:
+            return []
+        last_t = next((e["t"] for e in reversed(items) if isinstance(e.get("t"), (int, float))), None)
+        if last_t is None:
+            return items
+        cutoff = last_t - float(seconds)
+        return [e for e in items if not isinstance(e.get("t"), (int, float)) or e["t"] >= cutoff]
+
+    @staticmethod
+    def classify_speech(text: str) -> str:
+        """Fast selective interruption verdict: 'stop' | 'redirect' | 'ignore' | 'command'."""
+        return classify_utterance(text)
 
     @staticmethod
     def speech(events: list[dict]) -> list[dict]:

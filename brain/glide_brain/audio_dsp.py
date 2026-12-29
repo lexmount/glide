@@ -138,7 +138,7 @@ class NoteDetector:
 class AudioFeedReader:
     """Non-blocking reader for append-only JSONL desktop audio events."""
 
-    def __init__(self, path: Path | str | None = None, *, live: bool = False) -> None:
+    def __init__(self, path: Path | str | None = None, *, live: bool = False, lookback_s: float = 0.0) -> None:
         self.path = Path(path) if path else DEFAULT_FEED
         self.enabled = self.path.is_file()
         self.live = live
@@ -147,13 +147,38 @@ class AudioFeedReader:
         self._pending: list[dict[str, Any]] = []
         self.detector = NoteDetector()
         self.speech_log: collections.deque[dict[str, Any]] = collections.deque(maxlen=200)
+        self.history_events: list[dict[str, Any]] = []
         if live and self.enabled:
             with self.path.open("rb") as stream:
-                start = max(0, stream.seek(0, 2) - 65536)
+                size = stream.seek(0, 2)
+                window = 262144 if lookback_s > 0 else 65536
+                start = max(0, size - window)
                 stream.seek(start)
                 data = stream.read()
                 pos = data.rfind(b"\n")
                 self.offset = start + pos + 1 if pos >= 0 else start
+                if lookback_s > 0 and data:
+                    lines = data.splitlines()
+                    if start > 0 and lines:
+                        lines = lines[1:]
+                    parsed = []
+                    for raw_line in lines:
+                        try:
+                            ev = json.loads(raw_line)
+                        except ValueError:
+                            continue
+                        if isinstance(ev, dict) and ev.get("kind") in ("sound", "speech"):
+                            parsed.append(ev)
+                    if parsed:
+                        last_t = next((float(e["t"]) for e in reversed(parsed) if isinstance(e.get("t"), (int, float))), None)
+                        if last_t is not None:
+                            cutoff = last_t - float(lookback_s)
+                            parsed = [e for e in parsed if not isinstance(e.get("t"), (int, float)) or float(e["t"]) >= cutoff]
+                        self.history_events = parsed
+                        self.detector.read(parsed)
+                        for ev in parsed:
+                            if ev.get("kind") == "speech" and (ev.get("text") or "").strip():
+                                self._record_speech(ev)
 
     def refresh_enabled(self) -> bool:
         if not self.enabled and self.path.is_file():

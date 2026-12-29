@@ -875,7 +875,7 @@ class RealtimeFront:
                 if aud == "redirect":
                     break
                 kind = act.get("type")
-                if kind in ("reflex", "repeat", "controller") and n > 0 and changed_in_batch:
+                if kind in ("reflex", "repeat", "controller") and n > 0 and changed_in_batch and len(self.steps) <= 1:
                     self.notes.append("（前面的操作已让画面变化，先看清当前最新画面再决定策略）")
                     break
                 if kind in ("reflex", "repeat"):
@@ -1181,10 +1181,12 @@ class RealtimeFront:
                     while not work.done() and not self.recheck and time.perf_counter() < until:
                         aud = self._poll_audio()
                         if aud == "stop":
-                            why = "收到停止语音"
-                            work.cancel()
-                            break
-                        if aud == "redirect":
+                            if not (self.continuous and ctrl.audio_feed_path):
+                                why = "收到停止语音"
+                                work.cancel()
+                                break
+                            self._audio_stopped = False
+                        if aud == "redirect" and not (self.continuous and ctrl.audio_feed_path):
                             break
                         await asyncio.wait({work}, timeout=0.1)
                     self.recheck = False
@@ -1288,7 +1290,10 @@ class RealtimeFront:
             if not self.system2_cfg.get("allow_shell", False):
                 return "shell", "当前模式未启用 shell，请改用界面操作或 solve", True
             cmd = str(act.get("cmd") or "").strip()
-            res = await code_brain.run_shell(cmd)
+            if hasattr(self.hands, "run_shell"):
+                res = await self.hands.run_shell(cmd)
+            else:
+                res = await code_brain.run_shell(cmd)
             self.steps.append(f"执行命令 {cmd[:32]}")
             return f"shell {cmd[:40]}", f"exit={res['exit_code']}:\n{res['output'][:1500]}", not res["ok"]
         if kind == "draw":

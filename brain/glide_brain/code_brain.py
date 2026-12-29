@@ -44,8 +44,11 @@ Available imports/modules ALREADY in scope (do NOT import os/sys/subprocess/sock
 `io` API (coordinates are FULL SCREEN pixels: `0 <= x < io.W`, `0 <= y < io.H`):
   rgb = io.frame(timeout=0.4)           # waits for next live RGB uint8 frame (H, W, 3)
   gray = io.frame_gray(timeout=0.4)     # live grayscale uint8 frame (H, W)
-  events = io.audio()                   # list of {kind:"sound"|"speech", t, hz, rms, text, final}
-  notes = io.notes(events)              # list of {t, midi, note, hz, rms, interval}
+  events = io.audio()                   # new {kind:"sound"|"speech", t, hz, rms, text, final} since last call
+  notes = io.notes(events)              # new {t, midi, note, hz, rms, interval} onsets from events
+  all_notes = io.recent_notes(60.0)     # ALL detected notes in last 60s (INCLUDES notes played before controller started!)
+  all_speech = io.recent_speech(60.0)   # ALL speech transcripts in last 60s (INCLUDES speech before controller started!)
+  verdict = io.classify_speech(text)    # 'stop' | 'redirect' | 'ignore' | 'command' (ignores "don't stop", quotes, other addressees)
   bpm = io.bpm()                        # live tempo estimate or None
   bg = io.background(seconds=1.2)       # median background RGB frame
   blobs = io.changes(rgb, bg, threshold=38, min_area=60, box=(x1,y1,x2,y2))
@@ -56,7 +59,7 @@ Available imports/modules ALREADY in scope (do NOT import os/sys/subprocess/sock
   r, g, b = io.sample_rgb(rgb, x, y)    # exact RGB tuple at (x, y)
   h, s, v = io.sample_hsv(rgb, x, y)    # exact OpenCV HSV tuple at (x, y)
   match = io.template_match(rgb, patch, box=None, threshold=0.72)  # -> (cx, cy, score) or None
-  pts = io.track_points(prev_gray, cur_gray, [(x,y), ...])         # Lucas-Kanade optical flow
+  pts = io.track_points(prev_gray, cur_gray, [(x,y), ...])         # list of (x,y) or None — ALWAYS check `if p is None`!
 
 Actuators (all sub-10ms):
   io.click(x, y) | io.double_click(x, y) | io.right_click(x, y) | io.move(x, y)
@@ -69,10 +72,11 @@ CRITICAL RULES:
 1. Inspect the screenshots and the visual diagnostics (screen size, playfield bounds, exact RGB/HSV colors and moving boxes).
 2. Always restrict vision searches to the active playfield `box=(x1,y1,x2,y2)` (usually `y >= 70`) so header bars, timers, or "Give up" buttons are NEVER clicked or confused with targets.
 3. Wrap main loop in `try: ... finally: io.hold([]); io.up()` so keys/buttons never stick.
-4. Keep the code concise (25-80 lines) and fast (<15 ms per frame). Prefer direct `io.hsv_blobs` / `io.color_blobs` / numpy masks over slow Python pixel loops.
-5. Detect game-over / pass overlay or static end screen cleanly (if playfield stops changing for >4s after acting, call `io.done("scene settled")` and return).
-6. Log brief progress every ~1.5 seconds with `io.log(...)`.
-7. Output ONLY raw Python code starting with `def control(io):` (inside one ```python block or plain code). No extra prose."""
+4. Keep the code concise (25-80 lines) and fast (<15 ms per frame). Prefer direct `io.hsv_blobs` / `io.color_blobs` / `io.changes` over slow Python pixel loops.
+5. Robustness: (a) NEVER hardcode level-1 object counts (e.g., detect ALL matching objects `>= 2` dynamically each round); (b) check `p is not None` on `io.track_points`; (c) when background shares colors with moving objects, intersect color mask with frame-difference `io.changes(rgb, bg)`; (d) for audio/melody matching, read `io.recent_notes()` at startup so pre-start reference melodies are not missed, filter quiet accompaniment using `rms`, and match transposition-invariant semitone intervals.
+6. Detect game-over / pass overlay or static end screen cleanly (if playfield stops changing for >4s after acting, call `io.done("scene settled")` and return).
+7. Log brief progress every ~1.5 seconds with `io.log(...)`.
+8. Output ONLY raw Python code starting with `def control(io):` (inside one ```python block or plain code). No extra prose."""
 
 
 def extract_python_code(text: str) -> str | None:
