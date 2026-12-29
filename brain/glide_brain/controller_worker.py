@@ -141,6 +141,7 @@ class IO:
         self._melody_last_midi = -1
         self._melody_last_rms = 0.0
         self._track_next_id = 1
+        self._text_tmpl_cache: dict[str, list[tuple[np.ndarray, np.ndarray, float]]] = {}
 
     # -- Sensors -----------------------------------------------------------
 
@@ -442,6 +443,106 @@ class IO:
 
     def blobs(self, mask: np.ndarray, min_area: int = 25, dx: int = 0, dy: int = 0) -> list[dict]:
         return self._regions(mask, min_area, dx, dy)
+
+    @staticmethod
+    def _text_silhouette(mask: np.ndarray) -> tuple[np.ndarray, float] | None:
+        pts = cv2.findNonZero(mask)
+        if pts is None:
+            return None
+        x, y, w, h = cv2.boundingRect(pts)
+        if w < 4 or h < 5:
+            return None
+        small = cv2.resize(mask[y : y + h, x : x + w], (64, 20), interpolation=cv2.INTER_AREA)
+        return (small > 80).astype(np.uint8), w / float(h)
+
+    def _word_templates(self, word: str) -> list[tuple[np.ndarray, np.ndarray, float]]:
+        key = word.strip().lower()
+        cached = self._text_tmpl_cache.get(key)
+        if cached is not None:
+            return cached
+        kernel = np.ones((3, 3), np.uint8)
+        forms = dict.fromkeys((word.strip(), word.strip().lower(), word.strip().capitalize(), word.strip().upper()))
+        out: list[tuple[np.ndarray, np.ndarray, float]] = []
+        for form in forms:
+            if not form:
+                continue
+            for font in (cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX):
+                canvas = np.zeros((56, max(120, len(form) * 26 + 24)), dtype=np.uint8)
+                cv2.putText(canvas, form, (4, 40), font, 0.85, 255, 1, cv2.LINE_AA)
+                sil = self._text_silhouette(canvas)
+                if sil is not None:
+                    shape, ratio = sil
+                    out.append((shape, cv2.dilate(shape, kernel), ratio))
+        self._text_tmpl_cache[key] = out
+        return out
+
+    def find_text(
+        self,
+        rgb: np.ndarray,
+        words: list[str] | tuple[str, ...],
+        box=None,
+        threshold: float = 0.66,
+    ) -> list[dict]:
+        """Fast (<3ms) pure-pixel word finder in `rgb[box]` (handles light-on-dark & dark-on-light UI text)."""
+        if not words or cv2 is None or np is None:
+            return []
+        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        crop = rgb[top:bottom, left:right]
+        if crop.size == 0:
+            return []
+        gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+        # Extract both bright-on-dark and dark-on-light text foregrounds cleanly
+        med = float(np.median(gray))
+        masks = []
+        if med < 175:
+            masks.append((gray > max(145, int(med + 45))).astype(np.uint8) * 255)
+        if med > 80:
+            masks.append((gray < min(110, int(med - 45))).astype(np.uint8) * 255)
+        kernel = np.ones((3, 3), np.uint8)
+        join_k = np.ones((2, 6), np.uint8)
+        vocab = [(w, self._word_templates(w)) for w in words if str(w).strip()]
+        hits: list[dict] = []
+        seen_pos: list[tuple[str, float, float]] = []
+        for fg in masks:
+            joined = cv2.dilate(fg, join_k)
+            contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for c in contours:
+                x, y, w, h = cv2.boundingRect(c)
+                if not (8 <= h <= 48 and 12 <= w <= 340):
+                    continue
+                sil = self._text_silhouette(fg[y : y + h, x : x + w])
+                if sil is None:
+                    continue
+                shape, ratio = sil
+                expanded = cv2.dilate(shape, kernel)
+                s_sum = int(shape.sum())
+                if s_sum < 10:
+                    continue
+                best_sc, best_w = 0.0, None
+                for word, tmpls in vocab:
+                    for target, wide, aspect in tmpls:
+                        ar_diff = abs(math.log(max(ratio, 1e-3) / max(aspect, 1e-3)))
+                        if ar_diff > 0.35:
+                            continue
+                        sc = (float((shape * wide).sum()) + float((target * expanded).sum())) / max(1, s_sum + int(target.sum()))
+                        sc -= 0.16 * ar_diff
+                        if sc > best_sc:
+                            best_sc, best_w = sc, word
+                if best_w is not None and best_sc >= threshold:
+                    cx, cy = left + x + w / 2.0, top + y + h / 2.0
+                    if any(pw == best_w.lower() and abs(px - cx) < 16 and abs(py - cy) < 12 for pw, px, py in seen_pos):
+                        continue
+                    seen_pos.append((best_w.lower(), cx, cy))
+                    hits.append({
+                        "word": best_w,
+                        "x": round(cx, 1),
+                        "y": round(cy, 1),
+                        "w": int(w),
+                        "h": int(h),
+                        "score": round(best_sc, 3),
+                    })
+        hits.sort(key=lambda d: -d["score"])
+        return hits
 
     def sample_rgb(self, rgb: np.ndarray, x: float, y: float) -> tuple[int, int, int]:
         h, w = rgb.shape[:2]

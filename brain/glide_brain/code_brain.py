@@ -62,6 +62,7 @@ Available imports/modules ALREADY in scope (do NOT import os/sys/subprocess/sock
   tracks = io.track_blobs(tracks, blobs, max_dist=160.0)  # optimal 1-to-1 constant-velocity tracker -> [{id, x, y, vx, vy, speed, area, missed, blob}, ...]
   r, g, b = io.sample_rgb(rgb, x, y)    # exact RGB tuple at (x, y)
   h, s, v = io.sample_hsv(rgb, x, y)    # exact OpenCV HSV tuple at (x, y)
+  hits = io.find_text(rgb, ["Ready", "Play", "Pick", "Listen"], box=(x1,y1,x2,y2), threshold=0.66)  # fast (<3ms) pure-pixel UI word finder -> [{word, x, y, w, h, score}, ...]
   match = io.template_match(rgb, patch, box=None, threshold=0.72)  # -> (cx, cy, score) or None
   pts = io.track_points(prev_gray, cur_gray, [(x,y), ...])         # list of (x,y) or None — ALWAYS check `if p is None`!
 
@@ -88,7 +89,8 @@ CRITICAL RULES:
        - For call-and-response / rhythm tasks, ignore notes within `0.25s` of your own `key_tap` (or only record during Listen phases) so you never echo yourself!
        - Every audio event's `event["t"]` is the exact onset timestamp on the same monotonic clock (`time.monotonic()`) as frame timestamps; when parsing spoken numeric offsets from ASR, handle common ASR homophones (`"to"/"too" -> 2` before plural nouns like `"pictures"/"items"`) and directional synonyms (`back/before/previous/earlier` vs `next/after/forward/ahead`).
    (f) For speech interruption: ALWAYS trust `io.classify_speech(text) == "stop"` directly (it already handles persona names, other addressees, partial name prefixes, negations like `"don't stop"`, quotes, and noun uses — NEVER write custom `"stop" in text` checks).
-   (g) Continuous physical/drawing/3D control: always detect an on-screen cursor/gripper's live pixel position from the current frame. When keyboard movement keys (`left/right/up/down/w/s`) exist alongside mouse dragging, prefer non-blocking 60Hz `io.hold([...])` combinations over blocking `io.drag(...)` every frame (and throttle any `io.drag` to `>= 0.2s` intervals). When drawing bridges/paths across terrain gaps, draw a smooth flat/gentle deck flush with the top edge of both banks (NEVER a steep upward arch that blocks movement), and redraw if a bridge breaks/disappears!
+   (g) Continuous physical/drawing/3D control: always detect an on-screen cursor/gripper's live pixel position from the current frame. If a screen shows BOTH a 3D main view and a 2D orthographic top-down view, restrict object/cursor/bin tracking strictly to the 2D top-down view `box` (NEVER mix both views into one tracker!). When keyboard movement keys (`left/right/up/down/w/s`) exist alongside mouse dragging, prefer non-blocking 60Hz `io.hold([...])` combinations over blocking `io.drag(...)` every frame (and throttle any `io.drag` to `>= 0.2s` intervals). When drawing bridges/paths across terrain gaps, draw a smooth flat/gentle deck flush with the top edge of both banks (NEVER a steep upward arch that blocks movement), detect gaps up to 500 px wide with generous lighting tolerances, and redraw if a bridge breaks/disappears!
+   (h) Fast UI word/phase detection: when on-screen text cues/badges indicate phases or actions (`Ready`, `Play`, `Pick`, `Listen`, `Echo`, `New`, action labels, etc.), use `io.find_text(rgb, [...], box=...)` directly instead of re-implementing OCR or fragile pixel-diff hacks!
 6. Keep running seamlessly across rounds, level transitions, listening phases, and brief pauses — NEVER call `io.done("scene settled")` after 4 seconds of pixel stillness (audio and multi-level tasks frequently stay visually still for 4-10s while listening or transitioning!). Only call `io.done("finished")` if you detect an unambiguous final summary/game-over screen with no auto-advance for >15s; otherwise stay running until the supervisor stops you.
 7. Log brief progress every ~1.5 seconds with `io.log(...)`.
 8. Output ONLY raw Python code starting with `def control(io):` (inside one ```python block or plain code). No extra prose."""
@@ -265,7 +267,7 @@ async def generate_controller(
         body = {
             "model": model_name,
             "stream": True,
-            "max_tokens": 2200,
+            "max_tokens": 4096,
             "messages": [
                 {"role": "system", "content": CONTROLLER_SYSTEM},
                 {"role": "user", "content": content},
@@ -280,7 +282,7 @@ async def generate_controller(
         body = {
             "model": model_name,
             "stream": True,
-            "max_output_tokens": 2200,
+            "max_output_tokens": 4096,
             "reasoning": {"effort": effort},
             "instructions": CONTROLLER_SYSTEM,
             "input": [{"role": "user", "content": content}],
@@ -295,7 +297,7 @@ async def generate_controller(
                 url,
                 json=body,
                 headers={"Authorization": f"Bearer {llm.key}"},
-                timeout=24.0,
+                timeout=40.0,
             ) as r:
                 if r.status_code != 200:
                     last_err = f"HTTP {r.status_code}: {(await r.aread())[:160]!r}"

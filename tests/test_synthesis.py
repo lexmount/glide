@@ -586,6 +586,34 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
         notes = nd.read(evs)
         self.assertEqual([n["midi"] for n in notes], [71, 76])
 
+    def test_v16_find_text_light_and_dark_ui_words(self):
+        import cv2
+
+        with tempfile.TemporaryDirectory() as d:
+            fpath = str(Path(d) / "frames.bin")
+            w = ring.SharedFrameWriter(fpath, 400, 200)
+            # Dark UI banner with white words "Ready" and "Play"
+            dark = np.full((200, 400, 3), 24, dtype=np.uint8)
+            cv2.putText(dark, "Ready", (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (245, 245, 245), 2, cv2.LINE_AA)
+            cv2.putText(dark, "Play", (230, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (90, 240, 240), 2, cv2.LINE_AA)
+            w.write(dark, 1.0)
+            rd = ring.SharedFrameReader(fpath)
+            io_obj = controller_worker.IO(rd)
+            hits = io_obj.find_text(dark, ["Ready", "Play", "Jump", "Crash"], box=(0, 30, 400, 120))
+            found = {h["word"].lower(): h for h in hits}
+            self.assertIn("ready", found)
+            self.assertIn("play", found)
+            self.assertNotIn("jump", found)
+            self.assertAlmostEqual(found["ready"]["x"], 80.0, delta=25.0)
+            self.assertAlmostEqual(found["play"]["x"], 260.0, delta=25.0)
+            # Light card with dark word "Pick"
+            light = np.full((200, 400, 3), 240, dtype=np.uint8)
+            cv2.putText(light, "Pick", (150, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (20, 20, 20), 2, cv2.LINE_AA)
+            hits2 = io_obj.find_text(light, ["Pick", "Watch", "Wait"], box=(100, 50, 300, 140))
+            self.assertTrue(any(h["word"].lower() == "pick" for h in hits2))
+            rd.close()
+            w.close()
+
     async def test_focused_cell_click_no_change_proceeds_to_type(self):
         f = self._make_front()
         typed = []
