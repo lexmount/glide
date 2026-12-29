@@ -19,7 +19,7 @@ from .asr import REFUSED, Listener, Utterance, refused
 from .hands import Hands
 from .lexicon import Lexicon
 from .captions import CaptionFront, front as make_front
-from .realtime import RealtimeFront
+from .realtime import UNREACHABLE, RealtimeFront, unreachable
 from .llm import LLM
 
 # Noises and backchannel that should not interrupt anything.
@@ -147,7 +147,7 @@ async def serve() -> None:
             heard(text, "push to talk")
         else:
             resume()
-            await hands.status("error", REFUSED if refused(u.error) else u.error or "没听清，再说一次")
+            await hands.status("error", REFUSED if refused(u.error) else UNREACHABLE if unreachable(u.error or "") else u.error or "没听清，再说一次")
 
     def caption_final(text: str) -> None:
         # Realtime mode: speech recognition only shows what was heard; the

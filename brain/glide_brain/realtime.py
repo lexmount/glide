@@ -26,6 +26,7 @@ from . import config, places
 from .agent import STOP_ONLY, describe, fmt_obs, intent
 from .hands import Hands
 from .llm import LLM
+from .line import RECONNECTING, Line
 from .reflex import Reflex, Repeat
 
 INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的通用助手。任何 App、任何界面、任何任务你都能像熟练的人一样完成：打开和切换 App、点击、输入、快捷键、滚动、拖动、在画布上画画和手写、读屏幕回答问题、在 App 之间搬运内容、上网查资料……没见过的界面也一样：看屏幕，判断，动手，看结果，再调整。麦克风一直开着。
@@ -81,7 +82,8 @@ PURE_URL = re.compile(r"^(?:请|帮我|给我)?(?:打开|访问|去|上|进入)(
 OPEN_VERB = re.compile(r"(?:打开|切到|切换到|回到|开一下|启动)\s*([^\s，,。！？!?、]{1,16})")
 
 
-UNREACHABLE = "连不上模型服务：先看网络通不通（公司内部版要连公司网络或 VPN），再到 系统设置 → 隐私与安全性 → 本地网络 里打开 Glide"
+UNREACHABLE = "网络有问题，连不上模型服务，请检查网络后再试。模型在公司内网时，还要连上 VPN，并在 系统设置 → 隐私与安全性 → 本地网络 里打开 Glide"
+TOO_SLOW = "网络连接太慢，没等到结果，请稍后再试"
 
 
 def unreachable(exc: BaseException | str) -> bool:
@@ -150,6 +152,7 @@ class RealtimeFront:
         self.lexicon = lexicon
         self.caption = caption  # what speech recognition heard, for the overlay
         self.vision = LLM(cfg["vision"])
+        self.line = Line(hands, log)
         self.precise = LLM(cfg.get("precise") or cfg["vision"])  # drives _slow
         self.checker = LLM(cfg["planner"])  # fast vision model that checks the claimed result
         self.request = ""
@@ -287,6 +290,8 @@ class RealtimeFront:
         url = f"{self.rt['url']}?model={self.rt['model']}"
         headers = {"Authorization": "Bearer " + (config.secret(self.rt["key"]) or "")}
         while not self.closed:
+            # Only whoever is talking to Glide needs the session, and has to know.
+            late = asyncio.get_running_loop().call_later(4, lambda: self.line.say("session", RECONNECTING if self.listening else ""))
             try:
                 async with websockets.connect(url, additional_headers=headers, proxy=None, open_timeout=15,
                                               max_size=None) as ws:
@@ -310,6 +315,8 @@ class RealtimeFront:
                         self.log(f"realtime: sent {len(self.early) / 10:.1f} s of audio heard while connecting")
                     self.early = []
                     self.t_connected, self.no_line = time.perf_counter(), 0
+                    late.cancel()
+                    self.line.say("session", "")
                     self.log(f"realtime: connected ({self.rt['model']})")
                     if not self.installed:
                         asyncio.create_task(self._load_apps())
@@ -331,6 +338,10 @@ class RealtimeFront:
                 self.no_line += unreachable(exc)
                 if self.no_line == 2:  # say so once, not every second
                     await self.hands.status("error", UNREACHABLE, self.steps)
+            finally:
+                late.cancel()
+            if self.no_line:
+                self.line.say("session", RECONNECTING if self.listening else "")
             if not self.closed:
                 self.log("realtime: session closed, reconnecting")
                 await asyncio.sleep(1)
@@ -415,10 +426,11 @@ class RealtimeFront:
                    else f"\n当前屏幕（截图 {shot['width']}x{shot['height']} 像素）：\n")
                 + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 5000)), scaled=scaled))
         parting, self.parting = self.parting if shot else None, None
-        r = await self.precise.act(self._drive_prompt(), places.reword(text, self.precise.spec, places.CARRY), shot["image"] if shot else None,
+        hard = self.think or self.precise.spec.get("think_extra") and (again or self._repeats() > 2)
+        r = await self.line.during(self.precise.spec["base_url"], self.precise.act(self._drive_prompt(), places.reword(text, self.precise.spec, places.CARRY), shot["image"] if shot else None,
                                    before=parting[1]["image"] if parting else None,
                                    **({"max_tokens": 6000, "effort": self.rt.get("think_effort", "medium"), "late_s": 14}
-                                      if self.think or self.precise.spec.get("think_extra") and (again or self._repeats() > 2) else {}))
+                                      if hard else {})), self.precise.stuck, patient_s=30 if hard else 12)
         if into is None:
             self.obs, self.shot = obs, shot
         else:  # a look ahead: the actions under way still go by the screen they were planned on
@@ -1931,7 +1943,7 @@ class RealtimeFront:
                 if not retry:
                     self.turn += 1
                     self.outbox.put_nowait(_ev("response.cancel"))
-                    await self.hands.status("error", "模型响应太慢，请再说一次", self.steps)
+                    await self.hands.status("error", TOO_SLOW if self.line.was_slow(self.t_ask) else "模型响应太慢，请再说一次", self.steps)
                     return
                 # Ask again once the stuck response has really ended (the
                 # server refuses a second active response).
@@ -1947,7 +1959,7 @@ class RealtimeFront:
                     self.response_active = False
                     self._ask(retry=False)
 
-        asyncio.create_task(watchdog())
+        asyncio.create_task(self.line.during(self.rt["url"], watchdog(), late_s=3, patient_s=7))
         self.outbox.put_nowait(_ev("response.create"))
 
     # -- actions ----------------------------------------------------------
@@ -2197,14 +2209,15 @@ class RealtimeFront:
 
     async def _take_over(self, goal: str, first: list[dict] | None = None) -> None:
         """The strong model does the (rest of the) task, then the usual ending."""
-        turn0 = self.turn
+        turn0, t0 = self.turn, time.perf_counter()
         await self.hands.status("thinking", "看屏幕…", self.steps)
         try:
             finished, seen_done = await self._drive(goal, turn0, first)
         except RuntimeError as exc:
             self.log(f"realtime: drive failed: {exc}")
             self.task_open = False
-            await self.hands.status("error", UNREACHABLE if unreachable(str(exc)) else "模型暂时没有响应，请再说一次", self.steps)
+            await self.hands.status("error", UNREACHABLE if unreachable(str(exc)) else TOO_SLOW if self.line.was_slow(t0)
+                                    else "模型暂时没有响应，请再说一次", self.steps)
             return
         except asyncio.CancelledError:
             raise

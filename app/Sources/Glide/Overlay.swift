@@ -177,6 +177,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
     private var text = ""
     private var state = "idle"
     private var listening = false
+    private var note = ""  // what a wait is due to: a slow connection, a slow model
     private var voice = true  // the keys for it are there
     private var cardOpen = false
     private var revert: DispatchWorkItem?
@@ -316,6 +317,11 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         render()
     }
 
+    func setNote(_ s: String) {
+        note = s
+        render()
+    }
+
     func setVoice(_ on: Bool) {
         voice = on
         render()
@@ -351,9 +357,12 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         stateLabel.isHidden = idle
         textLabel.isHidden = idle
         stateLabel.stringValue = (Self.titles[state] ?? state) + (steps.isEmpty ? "" : " · 第 \(steps.count) 步")
+        let waiting = !note.isEmpty && ["listening", "thinking", "acting"].contains(state)
+        if waiting { stateLabel.stringValue += " · " + note }
+        stateLabel.textColor = waiting ? rgb(0xFBBF24) : NSColor(white: 1, alpha: 0.55)
         textLabel.stringValue = text.isEmpty ? "…" : text
         input.placeholderAttributedString = NSAttributedString(
-            string: listening ? "常听中，直接说话，或在这里输入…" : voice ? "输入指令，或按两下右 Option 说话" : "输入指令",
+            string: listening ? (note.isEmpty ? "常听中，直接说话，或在这里输入…" : note) : voice ? "输入指令，或按两下右 Option 说话" : "输入指令",
             attributes: [.foregroundColor: NSColor(white: 1, alpha: 0.4), .font: NSFont.systemFont(ofSize: 14)])
         orb.setState(idle && listening ? "armed" : (idle ? "idle" : state))
 
