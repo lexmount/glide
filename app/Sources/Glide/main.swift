@@ -74,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         overlay.onQuit = { [weak self] in self?.quit() }
         settings.model.onPick = { [weak self] name in self?.useModels(name) }
         settings.model.onOpenConf = { [weak self] in self?.openConf() }
+        settings.model.onResetPerms = { [weak self] in self?.resetPerms() }
         settings.model.onReload = { [weak self] in self?.restartBrain(then: "配置已重新载入") }
         mic.onChunk = { [weak self] d in
             self?.toBrain(["type": "audio", "pcm": d.base64EncodedString()])
@@ -87,7 +88,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { self?.overlay.setLevel(CGFloat(level)) }
         }
         mic.onInfo = { [weak self] s in self?.toBrain(["type": "log", "text": s]) }
+        Permissions.forgetOtherSigner(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess())
         checkPerms()
+        awaitScreen()
     }
 
     // MARK: brain
@@ -750,6 +753,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startBrain()
     }
 
+    /// Until the screen may be recorded: see when the user turns it on, and open
+    /// Glide again, which is the only way for it to take effect.
+    func awaitScreen() {
+        guard !CGPreflightScreenCaptureAccess() else { return }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { [weak self] in
+            let on = Permissions.screenAllowedNow()
+            DispatchQueue.main.async { if on { self?.reopen() } else { self?.awaitScreen() } }
+        }
+    }
+
+    func reopen() {
+        let d = UserDefaults.standard, key = "glide.reopened", now = Date().timeIntervalSince1970
+        guard now - d.double(forKey: key) > 300 else { return }  // it did not help the last time
+        d.set(now, forKey: key)
+        d.synchronize()
+        overlay.show(state: "done", text: "录屏权限已打开，正在重新打开 Glide", steps: [])
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$0\"", Bundle.main.bundlePath]
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { try? p.run(); self.quit() }
+    }
+
+    func resetPerms() {
+        Permissions.forgetStale(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess())
+        checkPerms()
+    }
+
     @objc func checkPerms() {
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         let axOK = AXIsProcessTrustedWithOptions(opts)
@@ -783,6 +813,7 @@ func withTimeout<T: Sendable>(_ seconds: Double, _ work: @escaping @Sendable () 
     }
 }
 
+if CommandLine.arguments.contains("--screen-allowed") { exit(CGPreflightScreenCaptureAccess() ? 0 : 1) }
 signal(SIGPIPE, SIG_IGN)  // writing to a brain that just exited must not kill the app
 let app = NSApplication.shared
 let delegate = AppDelegate()

@@ -47,6 +47,7 @@ final class SettingsModel: ObservableObject {
     var onPick: (String) -> Void = { _ in }
     var onOpenConf: () -> Void = {}
     var onReload: () -> Void = {}
+    var onResetPerms: () -> Void = {}
 
     func look() {
         let now = (AXIsProcessTrusted(), CGPreflightScreenCaptureAccess(), AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
@@ -93,6 +94,14 @@ struct SettingsView: View {
                 permission("辅助功能", "读取界面、点击和输入", model.ax, "Privacy_Accessibility")
                 permission("录屏与系统录音", "看屏幕", model.screen, "Privacy_ScreenCapture")
                 if s.voiceOff.isEmpty { permission("麦克风", "听你说话", model.mic, "Privacy_Microphone") }
+                if !model.ax || !model.screen {
+                    LabeledContent {
+                        Button("重新授权") { model.onResetPerms() }
+                    } label: {
+                        Text("开关已打开却不生效？")
+                        Text("清掉旧版 Glide 留下的授权，再重新打开开关")
+                    }
+                }
             }
             if !s.managed && !s.conf.isEmpty {
                 Section {
