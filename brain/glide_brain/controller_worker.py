@@ -64,6 +64,29 @@ _FORBIDDEN_MODULES = frozenset({
 _FORBIDDEN_NAMES = frozenset({"open", "exec", "eval", "compile", "__import__", "input", "breakpoint", "globals", "locals"})
 
 
+_ACTUATOR_METHODS = frozenset({
+    "click", "double_click", "right_click", "move", "down", "drag",
+    "key_down", "key_tap", "press", "hold", "type_text", "scroll",
+})
+
+
+def has_actuator_calls(source: str) -> bool:
+    """True if `def control(io):` actually invokes at least one non-cleanup actuator on `io`."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            name = node.func.attr
+            if name not in _ACTUATOR_METHODS:
+                continue
+            if name == "hold" and len(node.args) == 1 and isinstance(node.args[0], (ast.List, ast.Tuple)) and not node.args[0].elts:
+                continue
+            return True
+    return False
+
+
 def validate_controller_ast(source: str) -> None:
     """Reject unsafe constructs in model-generated controller code before execution."""
     tree = ast.parse(source)
@@ -202,7 +225,7 @@ class IO:
         min_midi: int = 52,
         max_midi: int = 96,
         min_gap_s: float = 0.16,
-        rms_ratio: float = 0.25,
+        rms_ratio: float = 0.45,
     ) -> list[dict]:
         """Extract clean lead-melody note onsets (filters low bass/quiet noise & deduplicates fast re-triggers)."""
         if not events_or_notes:
@@ -273,13 +296,32 @@ class IO:
             return out
 
         preds = [(tr["x"] + tr.get("vx", 0.0), tr["y"] + tr.get("vy", 0.0)) for tr in tracks]
-        nt, nb = len(tracks), len(blobs)
+        # When fewer blobs are detected than active tracks, omit abnormally large merged blobs
+        # (two crossing objects temporarily overlapping into one contour) so both tracks coast
+        # smoothly by constant velocity through the 2-3 frame overlap without flipping IDs.
+        active_areas = sorted(tr.get("area", 0) for tr in tracks if tr.get("missed", 0) == 0 and tr.get("area", 0) > 0)
+        active_ws = sorted(
+            int((tr.get("blob") or {}).get("w", 0))
+            for tr in tracks
+            if tr.get("missed", 0) == 0 and (tr.get("blob") or {}).get("w", 0) > 0
+        )
+        med_area = active_areas[len(active_areas) // 2] if len(active_areas) >= 2 else 0
+        med_w = active_ws[len(active_ws) // 2] if len(active_ws) >= 2 else 0
+        match_blobs = blobs
+        if len(blobs) < len(tracks) and med_area > 0:
+            filtered = [
+                b for b in blobs
+                if not (int(b.get("area", 0)) > med_area * 1.55 or (med_w > 0 and int(b.get("w", 0)) > med_w * 1.48))
+            ]
+            if filtered or len(blobs) <= 2:
+                match_blobs = filtered
+        nt, nb = len(tracks), len(match_blobs)
         matched_t: dict[int, int] = {}
         matched_b: set[int] = set()
 
         if nt > 0 and nb > 0:
             cost = [
-                [math.hypot(blobs[j]["x"] - preds[i][0], blobs[j]["y"] - preds[i][1]) for j in range(nb)]
+                [math.hypot(match_blobs[j]["x"] - preds[i][0], match_blobs[j]["y"] - preds[i][1]) for j in range(nb)]
                 for i in range(nt)
             ]
             if nt <= 8 and nb <= 8:
@@ -311,7 +353,7 @@ class IO:
         next_tracks: list[dict] = []
         for i, tr in enumerate(tracks):
             if i in matched_t:
-                b = blobs[matched_t[i]]
+                b = match_blobs[matched_t[i]]
                 nx, ny = float(b["x"]), float(b["y"])
                 dx, dy = nx - tr["x"], ny - tr["y"]
                 pvx, pvy = tr.get("vx", 0.0), tr.get("vy", 0.0)
@@ -326,16 +368,16 @@ class IO:
                     "missed": 0, "blob": b,
                 })
             elif tr.get("missed", 0) + 1 <= max_missed:
-                nx = max(0.0, min(float(self.W - 1), tr["x"] + tr.get("vx", 0.0) * 0.7))
-                ny = max(0.0, min(float(self.H - 1), tr["y"] + tr.get("vy", 0.0) * 0.7))
+                nx = max(0.0, min(float(self.W - 1), tr["x"] + tr.get("vx", 0.0) * 0.90))
+                ny = max(0.0, min(float(self.H - 1), tr["y"] + tr.get("vy", 0.0) * 0.90))
                 next_tracks.append({
                     **tr, "x": nx, "y": ny,
-                    "vx": tr.get("vx", 0.0) * 0.7, "vy": tr.get("vy", 0.0) * 0.7,
-                    "speed": math.hypot(tr.get("vx", 0.0), tr.get("vy", 0.0)) * 0.7,
+                    "vx": tr.get("vx", 0.0) * 0.90, "vy": tr.get("vy", 0.0) * 0.90,
+                    "speed": math.hypot(tr.get("vx", 0.0), tr.get("vy", 0.0)) * 0.90,
                     "missed": tr.get("missed", 0) + 1,
                 })
 
-        for j, b in enumerate(blobs):
+        for j, b in enumerate(match_blobs):
             if j not in matched_b:
                 tid = self._track_next_id
                 self._track_next_id += 1

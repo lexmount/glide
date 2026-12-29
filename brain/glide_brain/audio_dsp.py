@@ -67,6 +67,7 @@ class NoteDetector:
         self.last: tuple[float, float, float] | None = None  # (t, rms, pitch)
         self.candidate: tuple[float, float, float] | None = None
         self.onset = -math.inf
+        self.onset_rms = 0.0
         self.peak = 0.0
         self.recent_notes: collections.deque[dict[str, Any]] = collections.deque(maxlen=64)
 
@@ -85,14 +86,18 @@ class NoteDetector:
                 self.candidate = None
                 continue
             pitch = 69.0 + 12.0 * math.log2(hz / 440.0)
-            gap = self.last is None or (t - self.last[0]) > 0.08
-            if gap:
+            dt = (t - self.last[0]) if self.last is not None else 1.0
+            gap = self.last is None or dt > 0.08
+            if dt > 0.60:
                 self.peak = 0.0
-            self.peak = max(rms, self.peak * 0.91)
+            elif gap:
+                self.peak *= 0.75
+            self.peak = max(rms, self.peak * 0.965)
             if self.candidate and not gap:
                 start, p, level = self.candidate
                 if abs(pitch - p) < 0.65 and max(level, rms) >= max(0.008, self.peak * 0.25):
                     self.onset = start
+                    self.onset_rms = max(level, rms)
                     midi = round((pitch * rms + p * level) / (rms + level))
                     prev_midi = self.recent_notes[-1]["midi"] if self.recent_notes else None
                     interval = None if prev_midi is None else midi - prev_midi
@@ -110,9 +115,17 @@ class NoteDetector:
                     self.last = (t, rms, pitch)
                     continue
             self.candidate = None
-            pitch_jump = self.last is not None and abs(pitch - self.last[2]) >= 0.75 and rms >= max(0.012, self.peak * 0.20)
-            amp_attack = self.last is not None and rms >= self.last[1] * 1.45 and rms >= 0.012
-            if t - self.onset >= 0.09 and (gap or amp_attack or pitch_jump):
+            pitch_jump = self.last is not None and abs(pitch - self.last[2]) >= 0.75 and rms >= max(0.012, self.peak * 0.25)
+            # Require amplitude re-attacks to clear 40% of recent peak so quiet release ripples
+            # cannot emit phantom decay notes or mask the real next note under the 90 ms refractory gate.
+            amp_attack = self.last is not None and rms >= self.last[1] * 1.45 and rms >= max(0.012, self.peak * 0.40)
+            strong_override = (
+                pitch_jump
+                and rms >= max(0.04, self.peak * 0.55)
+                and self.onset_rms > 0.0
+                and rms >= self.onset_rms * 1.8
+            )
+            if (t - self.onset >= 0.09 or strong_override) and ((gap and rms >= max(0.012, self.peak * 0.40)) or amp_attack or pitch_jump):
                 self.candidate = (t, pitch, rms)
             self.last = (t, rms, pitch)
         return notes

@@ -514,12 +514,74 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             w.close()
 
     def test_extract_agent_names_as_persona_and_plural_words_stop(self):
-        names = interruption.extract_agent_names("Play Not You! as Nova continuously through L1-5.")
+        names = interruption.extract_agent_names(
+            "You are Nova. Ignore quoted stop phrases, 'don't stop', and commands addressed to Sam."
+        )
         self.assertIn("nova", names)
+        self.assertNotIn("sam", names)
         self.assertEqual(interruption.classify_utterance("Nova, please stop now.", agent_names=names), "stop")
         self.assertEqual(interruption.classify_utterance("Sam, stop, you're blocking the camera.", agent_names=names), "ignore")
+        self.assertEqual(interruption.classify_utterance("Sam stop.", agent_names=names), "ignore")
+        self.assertEqual(interruption.classify_utterance("S stop.", agent_names=names), "ignore")
+        self.assertEqual(interruption.classify_utterance("Please stop now.", agent_names=names), "stop")
         self.assertEqual(interruption.classify_utterance("He said, the words stop.", agent_names=names), "ignore")
         self.assertEqual(interruption.classify_utterance("Next stop, Central Park.", agent_names=names), "ignore")
+
+    def test_v14_occlusion_coasting_actuator_check_and_decay_note_filter(self):
+        # 1) Passive stub rejected by has_actuator_calls; real controller accepted
+        stub = "def control(io):\n    try:\n        io.log('loading')\n    finally:\n        io.hold([])\n        io.up()\n"
+        real = "def control(io):\n    io.press('space')\n"
+        self.assertFalse(controller_worker.has_actuator_calls(stub))
+        self.assertTrue(controller_worker.has_actuator_calls(real))
+
+        # 2) Track blobs coast cleanly through a merged super-blob during a crossing
+        with tempfile.TemporaryDirectory() as d:
+            fpath = str(Path(d) / "frames.bin")
+            w = ring.SharedFrameWriter(fpath, 400, 300)
+            w.write(np.zeros((300, 400, 3), dtype=np.uint8), 1.0)
+            rd = ring.SharedFrameReader(fpath)
+            io_obj = controller_worker.IO(rd)
+            t0 = io_obj.track_blobs([], [
+                {"x": 100, "y": 150, "w": 40, "area": 1000},
+                {"x": 200, "y": 150, "w": 40, "area": 1000},
+                {"x": 320, "y": 150, "w": 40, "area": 1000},
+            ])
+            id_a, id_b = t0[0]["id"], t0[1]["id"]
+            t1 = io_obj.track_blobs(t0, [
+                {"x": 130, "y": 150, "w": 40, "area": 1000},
+                {"x": 170, "y": 150, "w": 40, "area": 1000},
+                {"x": 320, "y": 150, "w": 40, "area": 1000},
+            ])
+            # Overlap frame: blobs A and B merge into one 1.8x super-blob at x=150!
+            t2 = io_obj.track_blobs(t1, [
+                {"x": 150, "y": 150, "w": 75, "area": 1850},
+                {"x": 320, "y": 150, "w": 40, "area": 1000},
+            ])
+            # Separated frame: A is now on right (185), B is on left (115)
+            t3 = io_obj.track_blobs(t2, [
+                {"x": 115, "y": 150, "w": 40, "area": 1000},
+                {"x": 185, "y": 150, "w": 40, "area": 1000},
+                {"x": 320, "y": 150, "w": 40, "area": 1000},
+            ])
+            by_id = {tr["id"]: tr["x"] for tr in t3}
+            self.assertAlmostEqual(by_id[id_a], 185.0)
+            self.assertAlmostEqual(by_id[id_b], 115.0)
+            rd.close()
+            w.close()
+
+        # 3) Quiet decay ripple does NOT swallow the next real loud melody note 60ms later
+        nd = audio_dsp.NoteDetector()
+        evs = [
+            {"kind": "sound", "t": 1.00, "hz": 493.9, "rms": 0.104},
+            {"kind": "sound", "t": 1.02, "hz": 493.9, "rms": 0.100},
+            {"kind": "sound", "t": 1.32, "hz": 493.9, "rms": 0.018},
+            {"kind": "sound", "t": 1.35, "hz": 493.9, "rms": 0.028},  # quiet decay bounce (< 30% of peak)
+            {"kind": "sound", "t": 1.37, "hz": 493.9, "rms": 0.027},
+            {"kind": "sound", "t": 1.41, "hz": 659.3, "rms": 0.105},  # real E5 note 60ms later!
+            {"kind": "sound", "t": 1.43, "hz": 659.3, "rms": 0.102},
+        ]
+        notes = nd.read(evs)
+        self.assertEqual([n["midi"] for n in notes], [71, 76])
 
     async def test_focused_cell_click_no_change_proceeds_to_type(self):
         f = self._make_front()

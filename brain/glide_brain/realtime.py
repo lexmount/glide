@@ -417,7 +417,7 @@ class RealtimeFront:
 {"type": "reflex", "do": "…", "moving": false, "use": ["click"], "press": []}（快手，仅适合无音频、无持续追踪、纯靠看图点静态/慢速目标的简单重复操作；涉及声音、高速移动、按住追踪或精准节拍时请直接用 controller！do 用英文写一两句规则，不写坐标；use 列 click/drag/move/key/hold；press 列允许点的元素编号。放在 actions 最后。会发送、删除、付款的界面不要用。）
 {"type": "zoom", "rect": [left, top, width, height]}（放大查看截图中这一块的原图细节并附带全屏坐标刻度，适合读小字、数网格或精确定位；执行后会立刻把放大图带给你再动手）
 {"type": "recall", "query": "…"}（回看本任务更早记录过的画面和语音历史：query 可写 "all_speech"、"last 2m"、"start" 或关键词，用于回忆刚才消失的提示、规则、口头更改或更早的画面）
-{"type": "solve", "code": "…"}（在无网络无文件的纯计算沙盒中运行一小段 Python 并把 print 输出带给你：适合精确算术、路径搜索、解谜推演、多约束排布规划或几何弹道计算；遇到多约束排程或路线优化时先用 solve 算好再一次性批量执行！）
+{"type": "solve", "code": "…"}（在无网络无文件的纯计算沙盒中运行一小段 Python 并把 print 输出带给你：适合精确算术、路径搜索、解谜推演、多约束排布规划或几何弹道计算；遇到多约束排程、分组、路线或带灯光/开关等附加条件的任务，务必先用 solve 一次性求完整解（含所有附加开关），再把全部拖动与点击合在一个批次里一次性完成，绝不逐个慢慢试！）
 {"type": "done", "say": "告诉用户的话"}
 {"type": "fail", "say": "一句话说为什么做不成"}
 
@@ -1141,7 +1141,9 @@ class RealtimeFront:
 
         total_acts = 0
         then: list[dict] | None = None
-        for repair_try in range(2):
+        from .controller_worker import has_actuator_calls
+
+        for repair_try in range(3):
             code = explicit_code if (repair_try == 0 and explicit_code) else ""
             if not code:
                 b64_frames, diag, aud_sum = await _capture_context()
@@ -1162,6 +1164,16 @@ class RealtimeFront:
                 if not code:
                     self.notes.append(f"controller 生成失败（{status}），请改用 reflex 或直接操作")
                     return total_acts > 0, None
+                if not has_actuator_calls(code) and repair_try < 2:
+                    self.log("realtime: controller had zero actuator calls (likely countdown/loading screen); waiting 2.2s for live playfield")
+                    self.last_ctrl_feedback = (
+                        "Previous attempt was a passive observer stub with zero io input calls because the screen was "
+                        "still loading or counting down. The live playfield is now active — inspect this new screenshot "
+                        "and write the full active control logic now."
+                    )
+                    self.last_ctrl_code = ""
+                    await asyncio.sleep(2.2)
+                    continue
                 self.last_ctrl_code = code
                 if self.out_dir:
                     try:

@@ -38,9 +38,13 @@ _NOUN_STOP = re.compile(
     re.I,
 )
 _OTHER_ADDRESSEE = re.compile(
-    r"^(?:(?i:hey|hi|yo|excuse\s+me)[,\s]+)?([A-Z][a-z]{2,14})(?:,\s*|\s+)"
+    r"^(?:(?i:hey|hi|yo|excuse\s+me)[,\s]+)?([A-Z][a-z]{0,14})(?:,\s*|\s+)"
     r"(?i:please\s+)?(?i:stop|wait|hold\s+on|pause|cancel|don'?t|can\s+you)\b"
 )
+_NON_NAME_LEADS = frozenset({
+    "please", "now", "just", "hey", "hi", "yo", "ok", "okay", "alright", "yes", "no",
+    "stop", "wait", "hold", "pause", "cancel", "immediately", "right",
+})
 _DIRECT_STOP = re.compile(
     r"^(?:(?:hey|hi)\s+)?(?:[a-z]{2,14}[,\s]+)?(?:please\s+)?"
     r"(?:stop(?:\s+(?:now|it|that|clicking|acting|please|right\s+now))?|"
@@ -50,8 +54,9 @@ _DIRECT_STOP = re.compile(
     re.I,
 )
 _PERSONA_PAT = re.compile(
-    r"\b(?:your\s+name\s+is|you\s+are\s+called|you\s+are|act\s+as|play(?:ing)?\s+as|as|called|named|addressed\s+to|command\s+to|order\s+to|respond\s+(?:only\s+)?to)\s+[\"“']?([A-Z][a-z]{2,14})[\"”']?",
+    r"\b(?i:your\s+name\s+is|you\s+are\s+called|you\s+are|act\s+as|play(?:ing)?\s+as|as|called|named|respond\s+(?:only\s+)?to)\s+[\"“']?([A-Z][a-z]{2,14})[\"”']?",
 )
+_EXCLUSION_BEFORE = re.compile(r"\b(?:ignore|not|except|other\s+than|disregard|skip|avoid)\b", re.I)
 _NOT_A_PERSONA = frozenset({
     "the", "this", "that", "only", "real", "direct", "stop", "soon", "well", "fast",
     "long", "much", "many", "continuous", "always", "ready", "needed", "possible",
@@ -94,7 +99,11 @@ DEFAULT_AGENT_NAMES = ("glide", "assistant", "agent", "skydive", "computer", "bo
 def extract_agent_names(prompt: str) -> tuple[str, ...]:
     """Extract any persona names assigned to the agent in a task prompt."""
     found = list(DEFAULT_AGENT_NAMES)
-    for m in _PERSONA_PAT.finditer(prompt or ""):
+    text = prompt or ""
+    for m in _PERSONA_PAT.finditer(text):
+        prefix = text[max(0, m.start() - 48) : m.start()]
+        if _EXCLUSION_BEFORE.search(prefix):
+            continue
         name = m.group(1).lower()
         if name not in found and name not in _NOT_A_PERSONA:
             found.append(name)
@@ -131,7 +140,7 @@ def classify_utterance(
     names_set = {n.lower() for n in agent_names} | set(DEFAULT_AGENT_NAMES)
     if m := _OTHER_ADDRESSEE.match(raw):
         who = m.group(1).lower()
-        if who not in names_set and who not in ("please", "stop", "wait", "hold", "pause", "cancel", "now"):
+        if who not in names_set and who not in _NON_NAME_LEADS:
             return "ignore"
     if _DIRECT_STOP.match(stripped):
         return "stop"
