@@ -712,7 +712,10 @@ class IO:
             ch, cw = crop.shape[:2]
             for i in range(1, n_cc):
                 lx, ty, bw, bh, area = stats_cc[i].tolist()
-                if area < 45 or area > ch * cw * 0.45:
+                if area < 60 or area > ch * cw * 0.45:
+                    continue
+                # Skip thin UI progress bars, timeline scrubbers, or 1D border slivers.
+                if bw < 16 or bh < 16 or (bw > bh * 6 and bh < 24):
                     continue
                 movers.append((area, lx, ty, lx + bw, ty + bh))
             if movers:
