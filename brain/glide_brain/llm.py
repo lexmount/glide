@@ -82,10 +82,12 @@ class LLM:
         base = self.spec["base_url"].rstrip("/")
         if use_resp:
             url = base + "/responses"
+            effort = (self.spec.get("extra") or {}).get("reasoning_effort", "low")
+            min_out = 128 if effort == "none" else 256
             body = {
                 "model": model,
-                "max_output_tokens": max(128, max_tokens + 64),
-                "reasoning": {"effort": (self.spec.get("extra") or {}).get("reasoning_effort", "low")},
+                "max_output_tokens": max(min_out, max_tokens + (64 if effort == "none" else 192)),
+                "reasoning": {"effort": effort},
                 "input": [{
                     "role": "user",
                     "content": [

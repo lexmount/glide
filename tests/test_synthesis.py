@@ -865,6 +865,105 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             rd.close()
             w.close()
 
+    def test_v34_general_cv_primitives_and_scroll_compensated_vlm(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = str(Path(d) / "frames.bin")
+            w = ring.SharedFrameWriter(p, 1280, 800)
+            frame = np.full((800, 1280, 3), 24, dtype=np.uint8)
+            w.write(frame, 1.0)
+            rd = ring.SharedFrameReader(p)
+            io_obj = controller_worker.IO(rd)
+
+            # 1) io.terrain_gaps: stepped icy banks + floating white cloud at y=440 + stray snowflake in gap
+            ter = np.full((800, 1280, 3), (20, 30, 55), dtype=np.uint8)
+            ter[435:455, 220:320] = (245, 245, 250)      # white cloud ABOVE left bank (must NOT fool surface!)
+            ter[575:695, 50:310] = (170, 225, 245)       # left icy bank, surface y=575
+            ter[570:578, 50:310] = (245, 248, 255)       # left snow top, surface y=570
+            ter[535:695, 480:780] = (170, 225, 245)      # right stepped icy bank, surface y=535
+            ter[530:538, 480:780] = (245, 248, 255)      # right snow top, surface y=530
+            ter[550:556, 390:396] = (255, 255, 255)      # stray snowflake in gap (must NOT mark covered!)
+            gaps = io_obj.terrain_gaps(ter, (30, 430, 1250, 695))
+            self.assertEqual(len(gaps), 1)
+            self.assertFalse(gaps[0]["covered"])
+            self.assertAlmostEqual(gaps[0]["y1"], 570, delta=4)
+            self.assertAlmostEqual(gaps[0]["y2"], 530, delta=4)
+            # Draw bright sloped bridge across gap -> must now report covered=True!
+            cv2.line(ter, (gaps[0]["x1"], gaps[0]["y1"]), (gaps[0]["x2"], gaps[0]["y2"]), (240, 245, 255), 5)
+            gaps2 = io_obj.terrain_gaps(ter, (30, 430, 1250, 695))
+            self.assertTrue(gaps2[0]["covered"])
+
+            # 2) io.row_sweep: local sparkle ignored, wide horizontal bar detected
+            g0 = np.full((800, 1280), 20, dtype=np.uint8)
+            g_spark = g0.copy()
+            g_spark[578:585, 400:460] = 200  # small sparkle (<8% width)
+            hit_s, frac_s, _ = io_obj.row_sweep(g0, g_spark, (212, 575, 1067, 587), col_frac=0.22)
+            self.assertFalse(hit_s)
+            self.assertLess(frac_s, 0.15)
+            g_bar = g0.copy()
+            g_bar[580:582, 230:1040] = 90    # translucent wide horizontal timing line
+            hit_b, frac_b, py = io_obj.row_sweep(g0, g_bar, (212, 575, 1067, 587), col_frac=0.22)
+            self.assertTrue(hit_b)
+            self.assertGreater(frac_b, 0.85)
+            self.assertIn(py, (580, 581))
+
+            # 3) io.ring_cursor: hollow thin cyan ring + green distractor cube must stay locked=False;
+            #    ring turning pure green must report locked=True!
+            rc_img = np.full((800, 1280, 3), 50, dtype=np.uint8)
+            cv2.circle(rc_img, (1040, 465), 11, (60, 220, 240), 2)  # hollow cyan ring
+            rc_img[458:472, 1033:1047] = (40, 200, 60)               # green cube behind cyan ring!
+            # Fixed wrist camera crosshair (still cyan!) + green cube next to it
+            cv2.circle(rc_img, (1080, 205), 16, (60, 225, 245), 3)
+            rc_img[195:210, 1055:1070] = (40, 210, 60)
+            c1 = io_obj.ring_cursor(rc_img, (925, 435, 1235, 575), lock_box=(1050, 180, 1110, 232))
+            self.assertIsNotNone(c1)
+            self.assertAlmostEqual(c1["x"], 1040, delta=4)
+            self.assertAlmostEqual(c1["y"], 465, delta=4)
+            self.assertFalse(c1["locked"])
+            # Now wrist crosshair turns solid green (cyan disappears!) -> locked=True!
+            rc_img[180:232, 1050:1110] = 50
+            cv2.circle(rc_img, (1080, 205), 16, (40, 235, 70), 3)
+            c2 = io_obj.ring_cursor(rc_img, (925, 435, 1235, 575), lock_box=(1050, 180, 1110, 232))
+            self.assertIsNotNone(c2)
+            self.assertTrue(c2["locked"])
+
+            # 4) io.horizontal_bars: single centered progress bar growing past W//2 MUST stay slot=0!
+            hb = np.full((800, 1280, 3), 24, dtype=np.uint8)
+            hb[202:209, 520:760] = (80, 235, 170)  # centered green bar straddling x=640 (cx=640!)
+            bars1 = io_obj.horizontal_bars(hb, (30, 110, 1250, 260))
+            self.assertEqual(len(bars1), 1)
+            self.assertEqual(bars1[0]["slot"], 0)
+            self.assertEqual(bars1[0]["color"], "green")
+            # Two side-by-side bars separated by >200px MUST split into slot=0 and slot=1!
+            hb2 = np.full((800, 1280, 3), 24, dtype=np.uint8)
+            hb2[202:209, 320:460] = (240, 195, 70)
+            hb2[202:209, 760:920] = (80, 235, 170)
+            bars2 = io_obj.horizontal_bars(hb2, (30, 110, 1250, 260))
+            self.assertEqual([(b["slot"], b["color"]) for b in bars2], [(0, "amber"), (1, "green")])
+
+            # 5) Scroll-compensated ask_vlm(prev_rgb=...): background pans left by 12px while a
+            #    local object pops up -> magenta box highlights ONLY the local mover!
+            bg0 = np.full((360, 640, 3), 35, dtype=np.uint8)
+            for bx in range(40, 600, 90):
+                bg0[80:340, bx : bx + 45] = (55, 45, 35)
+                for wy in range(100, 300, 40):
+                    bg0[wy : wy + 18, bx + 12 : bx + 28] = (190, 175, 110)
+            bg1 = np.roll(bg0, -12, axis=1)
+            bg1[:, -12:] = 35
+            bg1[110:155, 290:335] = (200, 95, 45)  # local tilting pot!
+            sent = []
+            io_obj._send = lambda op, **kw: sent.append((op, kw))
+            io_obj._vlm_last_ask.clear()
+            io_obj.ask_vlm(bg1, "event?", box=(0, 0, 640, 360), tag="scroll", prev_rgb=bg0)
+            self.assertEqual(len(sent), 1)
+            dec = cv2.imdecode(np.frombuffer(base64.b64decode(sent[0][1]["image"]), np.uint8), cv2.IMREAD_COLOR)
+            mag = (dec[:, :, 0] > 180) & (dec[:, :, 2] > 180) & (dec[:, :, 1] < 80)
+            self.assertGreater(int(mag.sum()), 20)
+            # Ensure magenta stays localized (not plastered over scrolled buildings!)
+            self.assertLess(int(mag.sum()), 4000)
+
+            rd.close()
+            w.close()
+
 
 if __name__ == "__main__":
     unittest.main()

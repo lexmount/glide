@@ -703,16 +703,37 @@ class IO:
             return 0
         if prev_rgb is not None and prev_rgb.shape == rgb.shape:
             prev_crop = prev_rgb[top:bottom, left:right]
-            diff = np.abs(crop.astype(np.int16) - prev_crop.astype(np.int16)).max(axis=2)
-            # Only annotate local motion boxes on static-camera scenes (<8% pixels changed);
-            # panning/scrolling cameras shift the entire background and would create false boxes.
+            ch, cw = crop.shape[:2]
+            # Compensate for global camera panning/scrolling via fast phase correlation
+            # so locally animating objects still stand out cleanly without false boxes on scenery.
+            aligned_prev = prev_crop
+            margin_x, margin_y = 0, 0
+            if cw >= 64 and ch >= 64:
+                sw, sh = max(32, cw // 4), max(32, ch // 4)
+                g0 = cv2.resize(cv2.cvtColor(prev_crop, cv2.COLOR_RGB2GRAY), (sw, sh)).astype(np.float32)
+                g1 = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY), (sw, sh)).astype(np.float32)
+                (sdx, sdy), resp = cv2.phaseCorrelate(g0, g1)
+                dx, dy = float(sdx) * (cw / float(sw)), float(sdy) * (ch / float(sh))
+                shift = math.hypot(dx, dy)
+                if resp > 0.15 and 0.6 <= shift <= 72.0:
+                    M = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+                    aligned_prev = cv2.warpAffine(prev_crop, M, (cw, ch), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    margin_x = min(cw // 4, int(abs(dx)) + 6)
+                    margin_y = min(ch // 4, int(abs(dy)) + 6)
+            diff = np.abs(crop.astype(np.int16) - aligned_prev.astype(np.int16)).max(axis=2)
+            if margin_x > 0:
+                diff[:, :margin_x] = 0
+                diff[:, cw - margin_x :] = 0
+            if margin_y > 0:
+                diff[:margin_y, :] = 0
+                diff[ch - margin_y :, :] = 0
+            # Only annotate local motion boxes when residual changed area is local (<8% of crop).
             if float(np.mean(diff > 20)) < 0.08:
                 mmask = (diff > 24).astype(np.uint8) * 255
                 k = np.ones((7, 7), np.uint8)
                 mmask = cv2.morphologyEx(mmask, cv2.MORPH_CLOSE, k)
                 n_cc, _, stats_cc, _ = cv2.connectedComponentsWithStats(mmask, connectivity=8)
                 movers = []
-                ch, cw = crop.shape[:2]
                 for i in range(1, n_cc):
                     lx, ty, bw, bh, area = stats_cc[i].tolist()
                     if area < 60 or area > ch * cw * 0.45:
@@ -766,6 +787,212 @@ class IO:
         r, g, b = self.sample_rgb(rgb, x, y)
         hsv = cv2.cvtColor(np.uint8([[[r, g, b]]]), cv2.COLOR_RGB2HSV)[0, 0]
         return (int(hsv[0]), int(hsv[1]), int(hsv[2]))
+
+    def terrain_gaps(
+        self,
+        rgb: np.ndarray,
+        box=None,
+        *,
+        min_bank_w: int = 45,
+        min_gap_w: int = 35,
+        max_gap_w: int = 480,
+        bright_v: int = 175,
+        ice_lo=(80, 35, 145),
+        ice_hi=(120, 255, 255),
+        bridge_v: int = 200,
+    ) -> list[dict]:
+        """General 2D side-scrolling bright/icy terrain bank & sloped-gap detector (bottom-up surface scan)."""
+        if cv2 is None or np is None:
+            return []
+        x0, y0, x1, y1 = (
+            (30, int(self.H * 0.54), max(60, self.W - 30), int(self.H * 0.87))
+            if box is None
+            else tuple(map(operator.index, box))
+        )
+        roi = rgb[y0:y1, x0:x1]
+        if roi.size == 0:
+            return []
+        rh, rw = roi.shape[:2]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
+        ice = cv2.inRange(hsv, tuple(map(int, ice_lo)), tuple(map(int, ice_hi))) > 0
+        snow = (hsv[:, :, 1] <= 55) & (hsv[:, :, 2] >= int(bright_v))
+        ground = ice | snow
+        bot_start = int(rh * 0.55)
+        cols = np.mean(ground[bot_start:, :], axis=0) > 0.35
+        cols = cv2.morphologyEx(cols.astype(np.uint8)[None, :], cv2.MORPH_CLOSE, np.ones((1, 11), np.uint8))[0] > 0
+        edges = np.diff(np.r_[False, cols, False].astype(np.int8))
+        banks = [
+            (int(x0 + a), int(x0 + b))
+            for a, b in zip(np.where(edges == 1)[0], np.where(edges == -1)[0])
+            if (b - a) >= int(min_bank_w)
+        ]
+
+        def _surface(sx: int) -> int:
+            u = max(0, min(rw - 1, sx - x0))
+            lo_u, hi_u = max(0, u - 5), min(rw, u + 6)
+            row_solid = np.mean(ground[:, lo_u:hi_u], axis=1) > 0.45
+            solid_rows = np.flatnonzero(row_solid)
+            if not len(solid_rows):
+                return int(y0 + rh * 0.55)
+            r = int(solid_rows[-1])
+            last_solid = r
+            air = 0
+            while r >= 0:
+                if row_solid[r]:
+                    last_solid = r
+                    air = 0
+                else:
+                    air += 1
+                    if air >= 8:
+                        break
+                r -= 1
+            return int(y0 + last_solid)
+
+        out: list[dict] = []
+        for left, right in zip(banks, banks[1:]):
+            gap_w = right[0] - left[1]
+            if not (int(min_gap_w) <= gap_w <= int(max_gap_w)):
+                continue
+            a = max(x0, left[1] - 14)
+            b = min(x1 - 1, right[0] + 14)
+            ya = _surface(max(left[0] + 4, left[1] - 18))
+            yb = _surface(min(right[1] - 4, right[0] + 18))
+            xs = np.arange(a + 14, b - 13, dtype=int)
+            if len(xs) >= 6:
+                ys = np.interp(xs, [a, b], [ya, yb]).astype(int)
+                yy = np.clip(ys[None, :] + np.arange(-18, 19)[:, None], 0, self.H - 1)
+                cov = float(np.mean(np.any(np.max(rgb[yy, xs[None, :]], axis=2) > int(bridge_v), axis=0)))
+            else:
+                cov = 1.0
+            out.append({
+                "x1": int(a), "y1": int(ya), "x2": int(b), "y2": int(yb),
+                "w": int(gap_w), "covered": bool(cov > 0.55), "coverage": round(cov, 3),
+                "banks": len(banks),
+            })
+        return out
+
+    def row_sweep(
+        self,
+        prev_gray: np.ndarray,
+        cur_gray: np.ndarray,
+        box,
+        *,
+        diff_thresh: int = 10,
+        col_frac: float = 0.22,
+    ) -> tuple[bool, float, int]:
+        """General wide horizontal line/sweep detector inside `box`: returns `(triggered, max_col_frac, peak_y)`."""
+        if np is None or prev_gray is None or cur_gray is None:
+            return (False, 0.0, 0)
+        x1, y1, x2, y2 = map(operator.index, box)
+        a = prev_gray[y1:y2, x1:x2]
+        b = cur_gray[y1:y2, x1:x2]
+        if a.size == 0 or a.shape != b.shape:
+            return (False, 0.0, y1)
+        if a.ndim == 3:
+            diff = np.abs(b.astype(np.int16) - a.astype(np.int16)).max(axis=2)
+        else:
+            diff = np.abs(b.astype(np.int16) - a.astype(np.int16))
+        fracs = np.mean(diff > int(diff_thresh), axis=1)
+        idx = int(np.argmax(fracs))
+        best = float(fracs[idx])
+        return (best >= float(col_frac), round(best, 3), int(y1 + idx))
+
+    def ring_cursor(
+        self,
+        rgb: np.ndarray,
+        box,
+        *,
+        hsv_lo=(38, 45, 110),
+        hsv_hi=(108, 255, 255),
+        close_k: int = 7,
+        min_area: int = 90,
+        max_dim: int = 48,
+        lock_box=None,
+    ) -> dict | None:
+        """General hollow-crosshair/reticle tracker with MORPH_CLOSE + cyan-to-green lock ratio check."""
+        if cv2 is None or np is None:
+            return None
+        x1, y1, x2, y2 = map(operator.index, box)
+        crop = rgb[y1:y2, x1:x2]
+        if crop.size == 0:
+            return None
+        hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+        mask = cv2.inRange(hsv, tuple(map(int, hsv_lo)), tuple(map(int, hsv_hi)))
+        k = max(3, int(close_k))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+        cands = [
+            b for b in self._regions(mask, int(min_area), x1, y1)
+            if 10 <= b["w"] <= int(max_dim)
+            and 10 <= b["h"] <= int(max_dim)
+            and 0.45 <= (b["w"] / float(max(1, b["h"]))) <= 2.2
+        ]
+        if not cands:
+            return None
+        c = cands[0]
+        if lock_box is not None:
+            lx1, ly1, lx2, ly2 = map(operator.index, lock_box)
+            min_green = 90
+        else:
+            cx, cy = int(round(c["x"])), int(round(c["y"]))
+            lx1, ly1 = max(0, cx - 18), max(0, cy - 18)
+            lx2, ly2 = min(self.W, cx + 19), min(self.H, cy + 19)
+            min_green = 25
+        patch = rgb[ly1:ly2, lx1:lx2]
+        if patch.size:
+            phsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+            green_px = int(np.count_nonzero(cv2.inRange(phsv, (42, 80, 130), (80, 255, 255))))
+            cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (84, 70, 130), (110, 255, 255))))
+        else:
+            green_px, cyan_px = 0, 0
+        locked = (green_px >= min_green) and (green_px > cyan_px * 1.5)
+        return {**c, "green_px": green_px, "cyan_px": cyan_px, "locked": bool(locked)}
+
+    def horizontal_bars(
+        self,
+        rgb: np.ndarray,
+        box,
+        *,
+        min_w: int = 28,
+        max_h: int = 20,
+        min_fill: float = 0.65,
+    ) -> list[dict]:
+        """General solid horizontal amber/green cue/progress bar detector with centered-bar-safe slot IDs (0 or 1)."""
+        if cv2 is None or np is None:
+            return []
+        x1, y1, x2, y2 = map(operator.index, box)
+        crop = rgb[y1:y2, x1:x2]
+        if crop.size == 0:
+            return []
+        hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+        raw: list[dict] = []
+        for cname, lo, hi in (
+            ("amber", (14, 75, 140), (36, 255, 255)),
+            ("green", (38, 55, 125), (95, 255, 255)),
+        ):
+            mask = cv2.inRange(hsv, lo, hi)
+            for b in self._regions(mask, max(40, int(min_w) * 2), x1, y1):
+                fill = b["area"] / float(max(1, b["w"] * b["h"]))
+                if (
+                    b["w"] >= int(min_w)
+                    and 3 <= b["h"] <= int(max_h)
+                    and b["w"] >= b["h"] * 4.0
+                    and fill >= float(min_fill)
+                    and b["bottom"] < y2 - 2
+                    and b["top"] > y1 + 1
+                ):
+                    raw.append({**b, "color": cname, "fill": round(fill, 2)})
+        if not raw:
+            return []
+        xs = [b["x"] for b in raw]
+        span = max(xs) - min(xs)
+        mid = (max(xs) + min(xs)) / 2.0
+        for b in raw:
+            if len(raw) >= 2 and span >= 200.0:
+                b["slot"] = 0 if b["x"] < mid else 1
+            else:
+                b["slot"] = 1 if b["left"] > self.W * 0.56 else 0
+        raw.sort(key=lambda b: (b["slot"], b["x"]))
+        return raw
 
     @staticmethod
     def _regions(mask: np.ndarray, min_area: int, dx: int, dy: int) -> list[dict]:
@@ -868,9 +1095,14 @@ class IO:
     def drag(self, points: list[tuple[float, float]], seconds: float = 0.14) -> None:
         if len(points) < 2:
             return
-        self.down(*points[0])
-        step_s = max(0.004, seconds / max(1, len(points) - 1))
-        for p in points[1:]:
+        pts = list(points)
+        if len(pts) == 2 and seconds >= 0.04:
+            (x0, y0), (x1, y1) = pts[0], pts[1]
+            steps = max(2, min(12, int(round(seconds / 0.016))))
+            pts = [(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps) for i in range(steps + 1)]
+        self.down(*pts[0])
+        step_s = max(0.004, seconds / max(1, len(pts) - 1))
+        for p in pts[1:]:
             time.sleep(step_s)
             self.move(*p, force=True)
         time.sleep(0.015)
