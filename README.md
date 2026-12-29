@@ -62,9 +62,13 @@ What happens when you ask for something:
 - **It checks the result.** After acting, Glide looks at the screen again. If the job is unfinished and nothing irreversible has been done, it continues; otherwise it corrects what it told you.
 - **It can point things out.** "Circle the send button" or "show me how to create a note" draws on the screen and leaves the clicking to you.
 
+## Download
+
+[**Download Glide**](https://github.com/lexmount/glide/releases/latest) for Apple silicon Macs with macOS 14 or later. It contains no keys: you add your own in Settings, see step 2 below for which ones. It is not notarized by Apple, so the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
+
 ## Installation (5 minutes)
 
-You need macOS 14 or later, the Xcode command line tools (`xcode-select --install`) and [uv](https://docs.astral.sh/uv/) (`brew install uv`).
+To build it yourself, you need macOS 14 or later, the Xcode command line tools (`xcode-select --install`) and [uv](https://docs.astral.sh/uv/) (`brew install uv`).
 
 1. Clone the repository: `git clone https://github.com/lexmount/glide.git && cd glide`
 2. Run `cp glide.conf.example glide.conf` and fill in your keys. The file is listed in `.gitignore` and will not be committed. If someone gave you a finished `glide.conf`, use that instead. You need not have every key: see [Without some of the keys](#without-some-of-the-keys).
