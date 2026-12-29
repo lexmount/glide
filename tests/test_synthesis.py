@@ -776,8 +776,8 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
                 fired2 = mm.update([{"t": t, "midi": m, "rms": 0.15}], now=t) or fired2
                 t += 0.25
             self.assertFalse(fired2)
-            # Reset to 7-note transposed level
-            mm.reset(length=7, transpose=True)
+            # Reset to 7-note transposed level (also test lookback_s recovery of early notes after silence gap!)
+            mm.reset(length=7, transpose=True, lookback_s=0.0)
             self.assertFalse(mm.armed)
             ref7 = [60, 62, 64, 65, 67, 65, 64]
             t += 2.0
@@ -792,6 +792,24 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
                 fired3 = mm.update([{"t": t, "midi": m, "rms": 0.15}], now=t) or fired3
                 t += 0.12
             self.assertTrue(fired3)
+
+            # Reset with lookback_s=3.5 recovers early notes of new burst after >1.2s silence gap,
+            # while ignoring stale old-level notes played 4s earlier during inter-level silence!
+            mm.reset(length=5, transpose=False, lookback_s=3.5, now=t + 4.5)
+            self.assertEqual(mm.ref, [])
+            io_obj._notes.recent_notes.clear()
+            io_obj._notes.recent_notes.extend([
+                {"t": 50.0, "midi": 72, "rms": 0.15},  # old level note (3.0s before new burst)
+                {"t": 53.0, "midi": 62, "rms": 0.15},  # new level note #1 played before VLM noticed!
+                {"t": 53.3, "midi": 64, "rms": 0.15},  # new level note #2 played before VLM noticed!
+            ])
+            mm.reset(length=5, transpose=False, lookback_s=3.5, now=53.5)
+            self.assertEqual([n["midi"] for n in mm.ref], [62, 64])
+            self.assertFalse(mm.armed)
+            for idx, m in enumerate((67, 69, 71)):
+                mm.update([{"t": 53.6 + 0.3 * idx, "midi": m, "rms": 0.15}], now=53.6 + 0.3 * idx)
+            self.assertTrue(mm.armed)
+            self.assertEqual([n["midi"] for n in mm.ref], [62, 64, 67, 69, 71])
             rd.close()
             w.close()
 

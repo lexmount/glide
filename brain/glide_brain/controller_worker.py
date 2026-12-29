@@ -836,8 +836,16 @@ class MelodyMatcher:
         self.matches = 0
         self._last_t = -1e9
         self._last_fire = -1e9
+        self._history: collections.deque[dict] = collections.deque(maxlen=64)
 
-    def reset(self, *, length: int | None = None, transpose: bool | None = None) -> None:
+    def reset(
+        self,
+        *,
+        length: int | None = None,
+        transpose: bool | None = None,
+        lookback_s: float = 3.5,
+        now: float | None = None,
+    ) -> None:
         if length is not None:
             self.length = max(2, int(length))
         if transpose is not None:
@@ -845,6 +853,36 @@ class MelodyMatcher:
         self.ref = []
         self.window = []
         self.armed = False
+        # Recover early notes of the new sample that already played during VLM level-detection latency:
+        # combine our clean note history with any brand-new notes from io.recent_notes(lookback_s),
+        # keep ONLY the latest burst (after any >gap_s silence) AND ONLY if it is genuinely fresh
+        # (wall-clock age <= 1.8s so notes from a previous level 4s ago are NEVER re-seeded!).
+        if lookback_s and lookback_s > 0:
+            cur_now = time.monotonic() if now is None else float(now)
+            raw = self._io.recent_notes(float(lookback_s))
+            unseen = [n for n in raw if float(n.get("t", 0.0)) > self._last_t + 1e-6]
+            if unseen:
+                for n in self._io.melody_notes(unseen):
+                    nt = float(n.get("t", 0.0))
+                    self._history.append({**n, "_wall": cur_now})
+                    self._last_t = max(self._last_t, nt)
+            if self._history:
+                latest_t = float(self._history[-1].get("t", 0.0))
+                cutoff = latest_t - float(lookback_s)
+                recent = [n for n in self._history if float(n.get("t", 0.0)) >= cutoff]
+                recent.sort(key=lambda n: float(n.get("t", 0.0)))
+                burst: list[dict] = []
+                for n in recent:
+                    t = float(n.get("t", 0.0))
+                    if burst and (t - float(burst[-1]["t"])) > self.gap_s:
+                        burst = []
+                    burst.append(n)
+                if burst and (cur_now - float(burst[-1].get("_wall", cur_now))) <= 1.8:
+                    self.ref = burst[: self.length]
+                    self._last_t = max(self._last_t, float(burst[-1]["t"]))
+                    if len(self.ref) >= self.length:
+                        self.armed = True
+                        self.window = []
 
     def update(self, events_or_notes: list[dict], *, now: float | None = None) -> bool:
         """Feed live audio events or filtered notes; returns True on the exact tick a match completes."""
@@ -866,6 +904,7 @@ class MelodyMatcher:
                 continue
             gap = t - self._last_t if self._last_t > -1e8 else 0.0
             self._last_t = t
+            self._history.append({**n, "_wall": cur_now})
             if not self.armed:
                 if gap > self.gap_s and 0 < len(self.ref) < self.length:
                     self.ref = []
