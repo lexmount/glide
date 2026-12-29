@@ -413,7 +413,7 @@ class RealtimeFront:
 {"type": "copy_window", "app": "App 名"}（把它的窗口截图放进剪贴板）
 {"type": "wait", "ms": 500}
 {"type": "repeat", "do": {"type": "click", "id": 3}, "every_ms": 800, "times": 20}（匀速重复同一个点击或按键，由本机连着做，中间不用你看。times 是总次数；要一直做到用户另有吩咐或画面变了，就不给 times。它做的同时你会隔几秒看一次：还要继续就原样再给一个 repeat，该停或该换就给别的动作。放在 actions 最后。会发送、删除、付款的不能用。）
-{"type": "controller", "goal": "…"}（仅用于需要 30-60 Hz 连续视觉追踪、高速移动目标、物理操控、节拍/音高同步或毫秒级口令急停的实时任务：本地运行沙盒 Python 控制程序，代码大脑会根据 1:1 全屏带刻度截图、精确 RGB/HSV 与实时音频自动编写程序（你也可直接附带 "code": "def control(io): ..." 省去一次调用），你每几秒巡检一次；控制器正常运行中回复 [{"type": "wait", "ms": 4000}] 让它继续跑（保留状态），只有确认出错/卡死才加 "replace": true 替换。切记：(1) 真正需要 60Hz 追踪/节拍/音高/口令急停的任务，点完 Start 进入画面后立刻直接发 controller（不要先 wait），goal 写精炼（60-100 词说清规则、键鼠操控和关键颜色/区域）；(2) 凡是需要阅读表格/文字、填表单、理解复杂口头内容/改动、多约束排班调度或图片语义辨认的任务，不要用 controller（Python 看不到文字语义！），请直接由你自己批量点击/输入/拖动并配合 solve 求解！放在 actions 最后）
+{"type": "controller", "goal": "…"}（仅用于需要 30-60 Hz 连续视觉追踪、高速移动目标、物理操控、节拍/音高同步或毫秒级口令急停的实时任务：本地运行沙盒 Python 控制程序，代码大脑会根据 1:1 全屏带刻度截图、精确 RGB/HSV 与实时音频自动编写程序（你也可直接附带 "code": "def control(io): ..." 省去一次调用），你每几秒巡检一次；控制器正常运行中回复 [{"type": "wait", "ms": 4000}] 让它继续跑（保留状态），只有确认出错/卡死才加 "replace": true 替换。切记：(1) 若开始页已经写清了这类 60Hz 实时任务的规则与操控方式，直接在同一轮把点击 Start 和 {"type": "controller", "goal": "60-100词精炼规则与操控"} 一起发出（系统会先点 Start、等画面展开后立刻截最新实战画面交给代码大脑，绝不浪费第 2 轮！）；若已在实战画面则立刻发 controller（不要先 wait）；(2) 凡是需要阅读表格/文字、填表单、理解复杂口头内容/改动、多约束排班调度或图片语义辨认的任务，不要用 controller（Python 看不到文字语义！），请直接由你自己批量点击/输入/拖动并配合 solve 求解！放在 actions 最后）
 {"type": "reflex", "do": "…", "moving": false, "use": ["click"], "press": []}（快手，仅适合无音频、无持续追踪、纯靠看图点静态/慢速目标的简单重复操作；涉及声音、高速移动、按住追踪或精准节拍时请直接用 controller！do 用英文写一两句规则，不写坐标；use 列 click/drag/move/key/hold；press 列允许点的元素编号。放在 actions 最后。会发送、删除、付款的界面不要用。）
 {"type": "zoom", "rect": [left, top, width, height]}（放大查看截图中这一块的原图细节并附带全屏坐标刻度，适合读小字、数网格或精确定位；执行后会立刻把放大图带给你再动手）
 {"type": "recall", "query": "…"}（回看本任务更早记录过的画面和语音历史：query 可写 "all_speech"、"last 2m"、"start" 或关键词，用于回忆刚才消失的提示、规则、口头更改或更早的画面）
@@ -884,7 +884,7 @@ class RealtimeFront:
                         break
                 if aud == "redirect" and kind != "controller":
                     break
-                if kind in ("reflex", "repeat", "controller") and n > 0 and changed_in_batch and len(self.steps) <= 1:
+                if kind in ("reflex", "repeat") and n > 0 and changed_in_batch and len(self.steps) <= 1:
                     self.notes.append("（前面的操作已让画面变化，先看清当前最新画面再决定策略）")
                     break
                 if kind in ("reflex", "repeat"):
@@ -893,6 +893,8 @@ class RealtimeFront:
                         idle = 0
                     break
                 if kind == "controller":
+                    if n > 0 and changed_in_batch:
+                        await asyncio.sleep(0.55)  # allow post-Start playfield to render before CodeBrain captures 1:1 frame
                     did, then = await self._run_controller(goal, act)
                     if did:
                         idle = 0
@@ -963,6 +965,9 @@ class RealtimeFront:
                         changed_in_batch = True
                 if kind in ("zoom", "recall", "solve", "shell"):
                     break  # immediately re-think with zoomed image / recalled memory / solver / shell output
+                nxt_kind = acts[n + 1].get("type") if n + 1 < len(acts) else None
+                if bad and kind == "click" and nxt_kind == "type" and "画面没有任何变化" in note:
+                    bad = False  # clicking an already-focused input/cell is harmless; proceed to type!
                 if bad and not (again and note.startswith("已执行")):
                     dead.append(sig)
                     doubt = sig

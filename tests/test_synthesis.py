@@ -521,6 +521,32 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(interruption.classify_utterance("He said, the words stop.", agent_names=names), "ignore")
         self.assertEqual(interruption.classify_utterance("Next stop, Central Park.", agent_names=names), "ignore")
 
+    async def test_focused_cell_click_no_change_proceeds_to_type(self):
+        f = self._make_front()
+        typed = []
+
+        async def fake_drive_act(act):
+            if act["type"] == "click":
+                return "点击 位置 (723, 430)", "已执行，但画面没有任何变化：可能它本来就是这个状态", True
+            if act["type"] == "type":
+                typed.append(act["text"])
+                return "输入", "已输入", False
+            return "ok", "ok", False
+
+        f._drive_act = fake_drive_act
+        plan = [
+            [{"type": "click", "x": 723, "y": 430}, {"type": "type", "text": "6492\t229"}, {"type": "done", "say": "filled"}],
+        ]
+
+        async def fake_act(system, text, image, **kwargs):
+            return {"actions": plan.pop(0)}
+
+        f.precise.act = fake_act
+        f.request = "fill spreadsheet"
+        res, _ = await f._drive("fill spreadsheet", 0)
+        self.assertEqual(res, "filled")
+        self.assertEqual(typed, ["6492\t229"])
+
 
 if __name__ == "__main__":
     unittest.main()
