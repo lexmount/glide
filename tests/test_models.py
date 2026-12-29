@@ -48,6 +48,12 @@ class Settings(unittest.TestCase):
         self.assertEqual(cfg["realtime"]["model"], "")
         self.assertEqual(cfg["reflex"]["check_s"], 4)
 
+    def test_internal_uses_only_the_company_gateway(self):
+        cfg, _ = self.load('models = "internal"\n')
+        self.assertEqual({cfg[r]["base_url"] for r in config.ROLES}, {config.PROVIDERS["tokenhub"]["base_url"]})
+        self.assertEqual({cfg[r]["key"] for r in config.ROLES}, {"OPENAI_API_KEY"})
+        self.assertEqual(cfg["realtime"]["model"], "")
+
     def test_provider_set_and_personal_settings(self):
         conf = 'models = "volcano"\n[providers.volcano]\nbase_url = "https://gw/v1"\n[sets.mine.precise]\nprovider = "volcano"\nmodel = "m1"\n'
         cfg, _ = self.load(conf)

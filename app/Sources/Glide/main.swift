@@ -644,7 +644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let f = supportDir.appendingPathComponent("models.json")
         guard let d = try? Data(contentsOf: f), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let all = j["all"] as? [String] else { return }
-        let titles = ["openai": "GPT（默认）", "volcano": "火山引擎（豆包）", "mixed": "GPT 听，豆包操作"]
+        let titles = ["openai": "GPT（默认）", "internal": "公司网关", "volcano": "火山引擎（豆包）", "mixed": "GPT 听，豆包操作"]
         for name in all {
             let i = NSMenuItem(title: titles[name] ?? name, action: #selector(pickModels(_:)), keyEquivalent: "")
             i.target = self

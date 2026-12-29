@@ -120,12 +120,15 @@ A set is a group of models that work together. Choose one under **模型组合**
 | Set | Listens | Works from the screen | Fast hands | Needs |
 | --- | --- | --- | --- | --- |
 | `openai` (default) | GPT realtime | GPT-6.1 Terra | Qwen3.7 Flash | the company gateway |
+| `internal` | Doubao speech recognition | GPT-6.2 Sol | Qwen3.8 Flash | the company gateway, as it is today |
 | `volcano` | Doubao speech recognition | Doubao Seed 2.1 Pro | Doubao Seed 2.0 Lite | Volcano Engine only |
 | `mixed` | GPT realtime | Doubao Seed 2.1 Pro | Qwen3.7 Flash | both |
 
-In a quick check on December 28, 2026, each set tried the same 24 MiniWoB++ tasks once, chosen at random from tasks we had not used while adapting Glide to Doubao: `openai` solved 21, `volcano` 18 and `mixed` 17. The median task took 10.0 s, 5.7 s and 5.7 s. This is far too small to be a benchmark result. The sets with Doubao failed mostly on dragging, on tasks with many conditions, and on moving targets.
+**On the company network, use `internal`.** The gateway (`token.dev.lexmount.net`) does not offer our key GPT realtime, GPT-6.1 Terra or Qwen3.7 Flash, so `openai` and `mixed` do not run on it. The published benchmark scores were made with `openai`.
 
-How `volcano` differs:
+In a quick check on December 28, 2026, each set tried the same 24 MiniWoB++ tasks once, chosen at random from tasks we had not used while adapting Glide to Doubao: `openai` solved 21, `volcano` 18 and `mixed` 17. The median task took 10.0 s, 5.7 s and 5.7 s. This is far too small to be a benchmark result. On December 29, `internal` solved 22 of the same tasks, with a median of 6.1 s. The sets with Doubao failed mostly on dragging, on tasks with many conditions, and on moving targets.
+
+How `volcano` differs from the default (`internal` shares the first point):
 
 - **No realtime model.** Doubao recognition writes down each sentence, a small model decides whether it was meant for Glide, and Doubao Seed looks at the screen at the same time. Interrupting, correcting, "uh-huh" and "stop" work as in the default set.
 - **Thinking is off** until Glide is stuck or the task needs it. Leaving it on made each look about three times slower without solving more tasks.
