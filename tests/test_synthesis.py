@@ -846,6 +846,22 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             diag = code_brain.visual_diagnostics([frame])
             self.assertIn("Upper stage thin colored horizontal bars", diag)
             self.assertIn("box=(356,202,576,208)", diag)
+
+            # Motion-annotated ask_vlm(prev_rgb=...) draws magenta box around moving region
+            import base64
+            import cv2 as _cv2
+            prev = np.full((800, 1280, 3), 30, dtype=np.uint8)
+            cur = prev.copy()
+            cur[300:360, 400:460] = (220, 180, 60)
+            sent_cmds = []
+            io_obj._send = lambda op, **kw: sent_cmds.append((op, kw))
+            req_id = io_obj.ask_vlm(cur, "what moved?", box=(0, 0, 1280, 800), tag="m", prev_rgb=prev)
+            self.assertEqual(req_id, 1)
+            self.assertEqual(sent_cmds[0][0], "vlm_ask")
+            dec = _cv2.imdecode(np.frombuffer(base64.b64decode(sent_cmds[0][1]["image"]), np.uint8), _cv2.IMREAD_COLOR)
+            # BGR magenta has high B and R, low G around the moving box border
+            mag = (dec[:, :, 0] > 180) & (dec[:, :, 2] > 180) & (dec[:, :, 1] < 80)
+            self.assertGreater(int(mag.sum()), 20)
             rd.close()
             w.close()
 

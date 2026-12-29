@@ -674,8 +674,22 @@ class IO:
         t = threading.Thread(target=_loop, daemon=True)
         t.start()
 
-    def ask_vlm(self, rgb: np.ndarray, prompt: str, *, box=None, tag: str = "default", min_interval_s: float = 0.30) -> int:
-        """Non-blocking (~1ms) async fast-VLM visual query! Poll result via `io.vlm_result(tag)`."""
+    def ask_vlm(
+        self,
+        rgb: np.ndarray,
+        prompt: str,
+        *,
+        box=None,
+        tag: str = "default",
+        min_interval_s: float = 0.30,
+        prev_rgb: np.ndarray | None = None,
+    ) -> int:
+        """Non-blocking (~1ms) async fast-VLM visual query! Poll result via `io.vlm_result(tag)`.
+
+        When `prev_rgb` (an earlier RGB frame) is provided, automatically highlights the top
+        moving regions inside `box` with crisp magenta bounding boxes so a single-frame VLM
+        immediately sees which objects are currently animating or changing.
+        """
         if cv2 is None or np is None:
             return 0
         self._ensure_vlm_reader()
@@ -687,6 +701,25 @@ class IO:
         crop = rgb[top:bottom, left:right]
         if crop.size == 0:
             return 0
+        if prev_rgb is not None and prev_rgb.shape == rgb.shape:
+            prev_crop = prev_rgb[top:bottom, left:right]
+            diff = np.abs(crop.astype(np.int16) - prev_crop.astype(np.int16)).max(axis=2)
+            mmask = (diff > 24).astype(np.uint8) * 255
+            k = np.ones((7, 7), np.uint8)
+            mmask = cv2.morphologyEx(mmask, cv2.MORPH_CLOSE, k)
+            n_cc, _, stats_cc, _ = cv2.connectedComponentsWithStats(mmask, connectivity=8)
+            movers = []
+            ch, cw = crop.shape[:2]
+            for i in range(1, n_cc):
+                lx, ty, bw, bh, area = stats_cc[i].tolist()
+                if area < 45 or area > ch * cw * 0.45:
+                    continue
+                movers.append((area, lx, ty, lx + bw, ty + bh))
+            if movers:
+                movers.sort(reverse=True)
+                crop = crop.copy()
+                for _, lx, ty, rx, by in movers[:3]:
+                    cv2.rectangle(crop, (max(0, lx - 4), max(0, ty - 4)), (min(cw - 1, rx + 4), min(ch - 1, by + 4)), (255, 0, 255), 3)
         h, w = crop.shape[:2]
         if max(w, h) > 512:
             scale = 512.0 / float(max(w, h))

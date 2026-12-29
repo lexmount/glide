@@ -179,6 +179,17 @@ class LLM:
                     if err.startswith(("thinks aloud", "no JSON")) and self.spec.get("think_extra"):
                         # It has something to work out: let it, where that belongs.
                         body = {**plain, **self.spec["think_extra"], "max_tokens": max(max_tokens, 6000)}
+                    elif err.startswith(("thinks aloud", "no JSON")):
+                        nudge = "\n\nIMPORTANT: Your previous attempt was not valid JSON. Reply ONLY with a single raw JSON object {\"actions\": [...]}. Do not write prose or markdown."
+                        if "input" in body and body["input"]:
+                            inp = [dict(body["input"][0])]
+                            c0 = list(inp[0].get("content") or [])
+                            if c0 and c0[0].get("type") == "input_text" and "Reply ONLY with a single raw JSON" not in c0[0].get("text", ""):
+                                c0[0] = {**c0[0], "text": c0[0]["text"] + nudge}
+                                inp[0]["content"] = c0
+                                body = {**body, "input": inp}
+                        elif "messages" in body:
+                            body = {**plain, "messages": [*plain["messages"], {"role": "user", "content": nudge.strip()}]}
                     elif err == TOO_LONG:  # enough of that
                         body = {**plain, "messages": [*plain["messages"], {"role": "user", "content": "不要再推理了，现在就只回复 JSON，给出最有把握的下一步。"}]}
                 if not tries and sent < 4:
