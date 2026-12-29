@@ -197,7 +197,8 @@ class VisionController:
                 # (never drop mid-drag moves or intentional multi-step actuator sequences after io.sleep()).
                 if self._screen_reader and op in ("move", "down", "key_down"):
                     ref_t = sent if isinstance(sent, float) else observed
-                    if isinstance(ref_t, float) and (time.monotonic() - ref_t) > STALE_S:
+                    max_age = 1.5 if (op == "move" and self.mouse_down) else STALE_S
+                    if isinstance(ref_t, float) and (time.monotonic() - ref_t) > max_age:
                         self.gone += 1
                         continue
                     if op in ("down", "key_down") and not self.mouse_down and isinstance(frame, int) and frame > 0:

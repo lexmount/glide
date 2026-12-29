@@ -149,6 +149,7 @@ class IO:
         self._vlm_last_ask: dict[str, float] = {}
         self._vlm_seq = 0
         self._vlm_reader_started = False
+        self._last_move: tuple[float, float, float] = (-1e9, -1e9, -1e9)
 
     def melody_matcher(
         self,
@@ -728,17 +729,25 @@ class IO:
         sys.stdout.write(json.dumps({"op": op, **args}, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 
-    def move(self, x: float, y: float) -> None:
-        self._send("move", x=float(x), y=float(y))
+    def move(self, x: float, y: float, *, force: bool = False) -> None:
+        fx, fy = float(x), float(y)
+        now = time.monotonic()
+        lx, ly, lt = self._last_move
+        if not force:
+            dt = now - lt
+            if dt < 0.018 or (dt < 0.05 and math.hypot(fx - lx, fy - ly) < 2.0):
+                return
+        self._last_move = (fx, fy, now)
+        self._send("move", x=fx, y=fy)
 
     def down(self, x: float | None = None, y: float | None = None, button: int = 1) -> None:
         if x is not None and y is not None:
-            self.move(x, y)
+            self.move(x, y, force=True)
         self._send("down", button=int(button))
 
     def up(self, x: float | None = None, y: float | None = None, button: int = 1) -> None:
         if x is not None and y is not None:
-            self.move(x, y)
+            self.move(x, y, force=True)
         self._send("up", button=int(button))
 
     def click(self, x: float, y: float, seconds: float = 0.018) -> None:
