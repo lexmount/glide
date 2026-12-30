@@ -23,6 +23,8 @@ from .realtime import UNREACHABLE, RealtimeFront, unreachable
 from .llm import LLM
 
 # Noises and backchannel that should not interrupt anything.
+END_S = 2.0  # so long without a new word, and the sentence begun with the button is over
+NOTHING_S = 8.0  # the same, when nothing was said at all
 FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好的?|对|是|ok)$", re.I)
 PAUSE_TIMEOUT_S = 8
 BAD_CONF = 78  # exit status: starting again is no use before the conf file is put right
@@ -59,6 +61,7 @@ async def serve() -> None:
     t_speech = 0.0
     t_listen = 0.0  # when always listening was switched on
     pressed: asyncio.TimerHandle | None = None  # push to talk
+    ending: asyncio.Task | None = None  # noqa: F841 - kept, or it may be collected
     asyncio.create_task(lexicon.refresh_feishu(log))
     if cfg["realtime"].get("enabled"):
         # One realtime session for typed, push-to-talk and always-listening requests,
@@ -137,6 +140,18 @@ async def serve() -> None:
 
     def partial(text: str) -> None:
         asyncio.create_task(hands.status("listening", text or "…"))
+
+    async def until_said(u: Utterance) -> None:
+        """Begun with the button, not a key to let go of: it is over when no more
+        words come. Words, not loudness: a noisy room would never be quiet."""
+        said, since = "", time.perf_counter()
+        while u is utt:
+            await asyncio.sleep(0.1)
+            if u.text != said:
+                said, since = u.text, time.perf_counter()
+            if u.error or time.perf_counter() - since > (END_S if said else NOTHING_S):
+                await hands.call("/talked")
+                return
 
     async def push_to_talk_done(u: Utterance) -> None:
         t = time.perf_counter()
@@ -238,10 +253,12 @@ async def serve() -> None:
         elif kind == "ptt_down":
             if front:
                 front.hush()
-                pressed = loop.call_later(0.3, front.key_down)  # (sooner it may be half of a double tap)
+                pressed = loop.call_later(0 if msg.get("click") else 0.3, front.key_down)  # (sooner it may be half of a double tap)
             pause()
             utt = Utterance(cfg, lexicon.corpus(), partial)
             utt.start()
+            if msg.get("click"):
+                ending = asyncio.create_task(until_said(utt))
         elif kind == "ptt_up" and utt:
             u, utt = utt, None
             if front and pressed.when() > loop.time() and not pressed.cancelled():
