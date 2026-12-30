@@ -40,7 +40,7 @@ async def serve() -> None:
     try:
         cfg = config.fit(config.load())
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        why = f"配置文件有错：{exc if isinstance(exc, ValueError) else f'{type(exc).__name__} {exc}'}"
+        why = f"Invalid config file: {exc if isinstance(exc, ValueError) else f'{type(exc).__name__} {exc}'}"
         log(why)
         await hands.setup({"error": why, "conf": str(config.CONF_PATH), "managed": config.CONF_PATH not in config.conf_files()})
         sys.exit(BAD_CONF)
@@ -106,12 +106,12 @@ async def serve() -> None:
         if busy():
             running.cancel()
         resume()
-        asyncio.create_task(hands.status("stopped", "已停止"))
+        asyncio.create_task(hands.status("stopped", "Stopped"))
 
     def ignore() -> None:
         resume()
         if not busy():
-            asyncio.create_task(hands.status("idle", "常听中" if listener else ""))
+            asyncio.create_task(hands.status("idle", "Listening" if listener else ""))
 
     def heard(text: str, how: str) -> None:
         log(f"heard ({how}, {(time.perf_counter() - t_speech) * 1000:.0f} ms after speech start): {text!r}")
@@ -160,7 +160,7 @@ async def serve() -> None:
         if not text:
             await hands.status(
                 "error",
-                REFUSED if refused(u.error) else UNREACHABLE if unreachable(u.error or "") else u.error or "没听清，再说一次",
+                REFUSED if refused(u.error) else UNREACHABLE if unreachable(u.error or "") else u.error or "Didn't catch that, please repeat",
             )
 
     def caption_final(text: str) -> None:
@@ -294,7 +294,7 @@ async def serve() -> None:
         elif kind == "stop":
             if front:
                 front.halt()
-                asyncio.create_task(hands.status("stopped", "已停止", front.steps))
+                asyncio.create_task(hands.status("stopped", "Stopped", front.steps))
             if busy():
                 running.cancel()
                 log("stopped by Esc")
@@ -319,7 +319,7 @@ async def hotwords() -> None:
     await lex.refresh_contacts(log)
     words = lex.hotwords()
     print(f"{len(words)} dynamic hotwords ({len(lex.contacts)} contacts, {len(lex.screen)} seen on screen):")
-    print("、".join(words[:200]))
+    print(", ".join(words[:200]))
 
 
 async def check() -> None:
@@ -329,15 +329,15 @@ async def check() -> None:
     def line(good: bool, what: str, detail: str = "") -> None:
         nonlocal ok
         ok = ok and good
-        print(f"{'✓' if good else '✗'} {what}" + (f"：{detail}" if detail else ""))
+        print(f"{'OK' if good else 'FAIL'} {what}" + (f": {detail}" if detail else ""))
 
     used = [p for p in config.conf_files() if p.is_file()]
-    line(bool(used), "配置文件", "、".join(map(str, used)) or f"没有 {config.CONF_PATH}")
-    line(True, "模型组合", cfg["models"])
+    line(bool(used), "Config file", ", ".join(map(str, used)) or f"missing {config.CONF_PATH}")
+    line(True, "Model profile", cfg["models"])
     for f in cfg["setup"]["features"]:
         if f["state"] != "on":
-            print(f"○ {f['name']}：{'关，' if f['state'] == 'off' else ''}{f['note']}")
-    line("tasks" not in off, "做任务", config.why_off(cfg, "tasks"))
+            print(f"WARN {f['name']}: {'off, ' if f['state'] == 'off' else ''}{f['note']}")
+    line("tasks" not in off, "Tasks", config.why_off(cfg, "tasks"))
     for role in config.ROLES:
         spec = cfg[role]
         if not spec["model"] or not config.secret(spec["key"]):
@@ -373,23 +373,23 @@ async def check() -> None:
         u.start()
         u.feed(b"\x00\x00" * 16000)
         await u.finish()
-        line(u.error is None, "语音识别", u.error or "连接正常")
+        line(u.error is None, "Speech recognition", u.error or "connected")
     try:
         h = await Hands().call("/health")
         miss = [
             n
-            for k, n in (("ax", "辅助功能"), ("screen", "屏幕录制"), ("mic", "麦克风"))
+            for k, n in (("ax", "Accessibility"), ("screen", "Screen Recording"), ("mic", "Microphone"))
             if not h.get(k) and not (k == "mic" and "voice" in off)
         ]
-        line(not miss, "Glide.app 权限", "缺少 " + "、".join(miss) if miss else "需要的都已开启")
+        line(not miss, "Glide.app permissions", "Missing " + ", ".join(miss) if miss else "all granted")
     except Exception:  # noqa: BLE001
-        line(False, "Glide.app", "没有在运行（先 make app）")
+        line(False, "Glide.app", "not running (run make app first)")
     print(
-        "有问题，见上面的 ✗"
+        "Issues found (see FAIL lines above)"
         if not ok
-        else "正常，标 ○ 的功能补上 key 才会完整"
+        else "Ready (add keys for WARN features to enable everything)"
         if any(f["state"] != "on" for f in cfg["setup"]["features"])
-        else "全部正常"
+        else "All checks passed"
     )
 
 
@@ -462,7 +462,7 @@ async def run_headless(argv: list[str]) -> None:
             rem_s = max(5.0, float(args.minutes) * 60.0 - (time.perf_counter() - t0))
             ok_ver, why_ver = await asyncio.wait_for(front._verify(args.task, finished), timeout=min(45.0, rem_s))
             if not ok_ver and why_ver:
-                front.notes.append(f"（核查发现未完成：{why_ver}）")
+                front.notes.append(f"(Verification found incomplete result: {why_ver})")
                 rem_s = max(5.0, float(args.minutes) * 60.0 - (time.perf_counter() - t0))
                 finished, seen_done = await asyncio.wait_for(front._drive(args.task, 0), timeout=rem_s)
     except (TimeoutError, asyncio.TimeoutError):

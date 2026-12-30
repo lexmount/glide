@@ -35,7 +35,6 @@ _CONTROL_ROLES = frozenset({
     "button", "link", "menuitem", "tab", "checkbox", "radio", "radiobutton",
     "slider", "combobox", "disclosuretriangle", "triangle", "icon",
     "textfield", "textarea", "searchfield", "popupbutton", "menubutton",
-    "按钮", "链接", "输入框", "下拉框",
 })
 
 
@@ -117,7 +116,7 @@ class Reflex:
             keys = {"key", "hold"} if {"key", "hold"} & set(map(str, use)) else set()
             self.use = [k for k in WAYS if k in use or k in keys]
             if not self.use:
-                raise ValueError("use 里没有可用的动作")
+                raise ValueError("no supported actions in use")
         if isinstance(act.get("press"), list):
             named = {tuple(x) for x in act["press"] if isinstance(x, (list, tuple)) and len(x) == 2}
             self.may = named | {(e.get("role"), e.get("name")) for e in self.obs.get("elements") or [] if e.get("id") in act["press"]}
@@ -244,14 +243,14 @@ class Reflex:
                 fresh, self.held = keys != self.held, keys
                 await self.hands.act({"op": "hold", "keys": keys, **self._where()})
                 if fresh:
-                    self._note("hold", " ".join(keys), t0, f"按住 {'+'.join(keys)}")
+                    self._note("hold", " ".join(keys), t0, f"Hold {'+'.join(keys)}")
                 return keys
             if kind == "key":
                 k = _parse_single_key(rest)
                 if not k or self._repeats("key", k, t0):
                     return None
                 r = await self.hands.act({"op": "key", "combo": k, **self._where()})
-                self._note("key", k, t0, f"按 {k}" + ("" if r.get("ok") else f"（失败：{r.get('error')}）"))
+                self._note("key", k, t0, f"Key {k}" + ("" if r.get("ok") else f" (failed: {r.get('error')})"))
                 return None
             v = extract_numbers(rest)
             w, h, k = shot["width"], shot["height"], shot["pt_per_px"]
@@ -278,7 +277,7 @@ class Reflex:
                 if self._keep_off(at):
                     return None
                 await self.hands.act({"op": "drag", "path": pts, "step_us": 1500})
-            self._note(kind, at, t0, {"click": "点击", "move": "移到", "drag": "划过"}[kind] + f" ({v[0]:.0f}, {v[1]:.0f})")
+            self._note(kind, at, t0, {"click": "Click", "move": "Move", "drag": "Drag"}[kind] + f" ({v[0]:.0f}, {v[1]:.0f})")
         return None
 
     def _where(self) -> dict:
@@ -343,14 +342,14 @@ class Reflex:
 
     def report(self) -> str:
         now = time.perf_counter()
-        last = [f"{now - when:.1f} 秒前 {label}" for when, _, _, label in list(self.did)[-8:]]
+        last = [f"{now - when:.1f}s ago {label}" for when, _, _, label in list(self.did)[-8:]]
         late = sum(self.ms) / len(self.ms) if self.ms else 0
         return (
-            f"看了 {self.looks} 次，动手 {self.acts} 次（从看到到动手平均 {late / 1000:.1f} 秒），"
-            f"{self.gone} 次因为目标已经不在而没动。"
-            + (f"没让它做的：{'、'.join(f'{k} ×{n}' for k, n in self.kept_off.most_common(4))}。" if self.kept_off else "")
-            + "最近："
-            + ("；".join(last) or "还没动过手")
+            f"Observed {self.looks} times, acted {self.acts} times (avg latency {late / 1000:.1f}s), "
+            f"skipped {self.gone} stale targets. "
+            + (f"Blocked: {', '.join(f'{k} x{n}' for k, n in self.kept_off.most_common(4))}. " if self.kept_off else "")
+            + "Recent: "
+            + ("; ".join(last) or "none yet")
         )
 
 
@@ -380,18 +379,18 @@ class Repeat:
                 None,
             )
             if not e:
-                raise ValueError("没有这个编号")
+                raise ValueError("unknown element id")
             self.at, self.who = [float(e["x"]), float(e["y"])], (e.get("role"), e.get("name"))
-            self.what = f"点击 {str(e.get('name') or '')[:24] or do['id']}"
+            self.what = f"Click {str(e.get('name') or '')[:24] or do['id']}"
         elif kind == "click" and do.get("x") is not None and do.get("y") is not None:
             p = self.front._point({"x": do["x"], "y": do["y"]})
-            self.at, self.who, self.what = [p["x"], p["y"]], None, f"点击 位置 ({do['x']}, {do['y']})"
+            self.at, self.who, self.what = [p["x"], p["y"]], None, f"Click point ({do['x']}, {do['y']})"
         elif kind == "key" and do.get("combo"):
-            self.at, self.who, self.what = None, None, f"按 {do['combo']}"
+            self.at, self.who, self.what = None, None, f"Key {do['combo']}"
         else:
-            raise ValueError("只能重复点击或按键")
+            raise ValueError("repeat only supports click or key")
         if do.get("irreversible") is not False or act.get("irreversible") is True:
-            raise ValueError("不可撤回或未明确标记为可逆的操作不能连着重复")
+            raise ValueError("irreversible or unverified actions cannot be repeated")
         self.act = {**act, **({"who": list(self.who)} if self.who else {})}
         self.every_ms = int(act.get("every_ms") or 800)
         self.every = min(10.0, max(0.12, float(self.every_ms) / 1000))
@@ -444,11 +443,11 @@ class Repeat:
 
     def report(self) -> str:
         return (
-            f"每 {self.every * 1000:.0f} 毫秒一次，已经做了 {self.acts} 次"
-            + (f"，共要 {self.times} 次" if self.times else "")
-            + (f"，停在：{self.why_not}" if self.why_not else "")
+            f"Every {self.every * 1000:.0f} ms, executed {self.acts} times"
+            + (f" of {self.times}" if self.times else "")
+            + (f", stopped: {self.why_not}" if self.why_not else "")
         )
 
     @property
     def do(self) -> str:
-        return "重复" + self.what
+        return "Repeat " + self.what

@@ -33,14 +33,14 @@ struct Setup {
     }
 
     static let titles = [
-        "deepseek": "DeepSeek V4.1 Flash（默认・极速）",
+        "deepseek": "DeepSeek V4.1 Flash (Default, Fast)",
         "openai": "OpenAI Realtime + DeepSeek",
-        "volcano": "火山引擎（豆包）",
-        "mixed": "Realtime 听，豆包操作",
+        "volcano": "Volcano Engine (Doubao Seed)",
+        "mixed": "Realtime Voice + Doubao Seed",
     ]
 
     static func title(_ s: Models) -> String {
-        (titles[s.name] ?? s.name) + (s.missing.isEmpty ? "" : "（缺 key）")
+        (titles[s.name] ?? s.name) + (s.missing.isEmpty ? "" : " (missing key)")
     }
 }
 
@@ -85,9 +85,9 @@ struct SettingsView: View {
                 Section { Label(s.error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).textSelection(.enabled) }
             }
             if !s.features.isEmpty {
-                Section("功能") {
+                Section("Features") {
                     ForEach(s.features, id: \.name) { f in
-                        row(f.name, f.note, ["on": "可用", "part": "可用"][f.state] ?? "未开启",
+                        row(f.name, f.note, ["on": "Active", "part": "Partial"][f.state] ?? "Off",
                             f.state == "on" ? .green : f.state == "part" ? .orange : .secondary, on: f.state != "off")
                     }
                 }
@@ -95,34 +95,34 @@ struct SettingsView: View {
             if !s.keys.isEmpty {
                 Section {
                     ForEach(s.keys, id: \.name) { k in
-                        row(k.name, "用于：" + k.use, k.set ? "已填写" : "未填写", k.set ? .green : .secondary, on: k.set, code: true)
+                        row(k.name, "For: " + k.use, k.set ? "Set" : "Missing", k.set ? .green : .secondary, on: k.set, code: true)
                     }
-                } header: { Text("Key（当前模型组合用到的）") } footer: {
-                    Text("只看有没有填写，不验证 key 是否有效。填在配置文件的 [keys] 里，改完点“重新载入”。")
+                } header: { Text("API Keys (for active profile)") } footer: {
+                    Text("Checks presence only. Add keys under [keys] in the config file and click Reload.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
             if !s.sets.isEmpty {
-                Section("模型") {
-                    Picker("模型组合", selection: Binding(get: { s.models }, set: { model.onPick($0) })) {
+                Section("Models") {
+                    Picker("Model Profile", selection: Binding(get: { s.models }, set: { model.onPick($0) })) {
                         ForEach(s.sets, id: \.name) { Text(Setup.title($0)).tag($0.name) }
                     }
                 }
             }
-            Section("权限") {
-                let missing = [model.ax ? nil : Permission.ax.title, model.screen ? nil : "录屏", model.mic || !s.voiceOff.isEmpty ? nil : "麦克风"].compactMap { $0 }
+            Section("Permissions") {
+                let missing = [model.ax ? nil : Permission.ax.title, model.screen ? nil : "Screen Recording", model.mic || !s.voiceOff.isEmpty ? nil : "Microphone"].compactMap { $0 }
                 LabeledContent {
-                    Button("查看…") { model.onPermissions() }
+                    Button("Review...") { model.onPermissions() }
                 } label: {
-                    Text(missing.isEmpty ? "需要的都已开启" : "未开启：" + missing.joined(separator: "、"))
+                    Text(missing.isEmpty ? "All required permissions granted" : "Missing: " + missing.joined(separator: ", "))
                 }
             }
             if !s.managed && !s.conf.isEmpty {
                 Section {
                     HStack {
-                        Button("打开配置文件") { model.onOpenConf() }
+                        Button("Open Config File") { model.onOpenConf() }
                         Spacer()
-                        Button("重新载入") { model.onReload() }
+                        Button("Reload") { model.onReload() }
                     }
                 }
             }
@@ -165,7 +165,7 @@ final class SettingsWindow {
             let host = NSHostingController(rootView: SettingsView(model: model))
             host.sizingOptions = []
             let w = NSWindow(contentViewController: host)
-            w.title = "Glide 设置"
+            w.title = "Glide Settings"
             w.styleMask = [.titled, .closable]
             w.isReleasedWhenClosed = false
             window = w

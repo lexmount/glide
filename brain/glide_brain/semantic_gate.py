@@ -141,23 +141,23 @@ Intent definitions:
   3. Noun or place uses ("next stop Central Park", "bus stop", "Stop Central") -> SIDE_TALK/BACKGROUND (addressed: false), or QUESTION if asking the assistant about it.
   4. Addressed to a DIFFERENT person whose name does NOT match the assistant's persona/name(s) in the task context ("Sam, stop blocking the camera", "Alex, wait", "Nina, can you...") -> SIDE_TALK (addressed: false).
   5. Actionable commands targeting an external domain object ("cancel my meeting", "cancel that store order", "stop the music") -> COMMAND (addressed: true), NOT STOP. Note: interpret polysemous words in ANY language using the active task context — if an unrelated task (e.g. drafting an email) is actively running and the user asks to cancel "this command/action" (such as French "Annule cette commande" while drafting email), that means STOP; in a shopping/commerce context it means COMMAND.
-- CORRECTION: User revises or replaces part of the ongoing task.
-- APPEND: User adds an extra requirement to the ongoing task without cancelling earlier parts.
+- CORRECTION: User revises a parameter, wording, or target location/app while keeping the same underlying ongoing goal (must relate to the active task, target app, or visible screen).
+- APPEND: User adds an extra requirement to the ongoing task without cancelling earlier parts (must relate to the active task or visible screen).
 - UNDO: User asks to revert a specific action while keeping the rest.
-- SWITCH: User abandons the ongoing task to perform a different task.
-- INSERT: User asks to do an urgent subtask first and then return to the original task.
+- SWITCH: User abandons the ongoing goal entirely to start an unrelated, self-contained computer task (such as launching or switching to another application, opening a different site, or giving a new actionable command). Never classify an explicit app-open or task-switch command as BACKCHANNEL.
+- INSERT: User asks to handle an urgent subtask or question first and then return to the original task.
 - QUESTION: User asks a factual, screen-content, or progress question.
-- BACKCHANNEL: Brief acknowledgement, nod, filler, encouragement to continue, or gratitude not starting a new action.
+- BACKCHANNEL: Brief acknowledgement, nod, filler, encouragement to continue, or gratitude that does not request a new action (in any language).
   Note: If the assistant just asked the user a direct question (awaiting_answer=true), a brief confirmation/answer IS addressed COMMAND, not BACKCHANNEL.
-- SIDE_TALK: Speech directed at another human or off-topic human logistics (lunch, coffee, projector, phone call) not meant for the assistant.
-- BACKGROUND: Overheard ambient voice, radio/TV, or distant speaker (especially when acoustic rel_db <= -7.5 dB and not an unmistakable direct command).
+- SIDE_TALK: Speech directed at another human, off-topic human logistics, or overheard multi-party office conversation discussing off-screen work or objects that have no connection to `Active task` or `Current page/app` and do not address the assistant or issue a self-contained computer command -> addressed: false.
+- BACKGROUND: Overheard ambient voice, media audio, or distant speaker (especially when acoustic rel_db <= -7.5 dB and not an unmistakable direct command).
 - COMMAND: Direct actionable instruction or request addressed to the assistant.
 
 ASR & completeness guidance:
 - If both a live partial transcript and final transcript are given, account for minor ASR homophone slips in the final pass when the partial and context make the intent clear.
 - complete: judge semantic/grammatical completeness of the utterance, IGNORING any trailing period/punctuation that ASR inserts at pauses. Return false if the utterance clearly breaks off mid-clause expecting a required object, recipient, value, or continuation; return true if it is a complete thought or command.
 - If acoustic rel_db <= -7.8 dB and the utterance is not an unmistakable direct stop addressed to the assistant, strongly prefer BACKGROUND (addressed: false).
-- If the utterance is clearly about the active app/task at normal foreground loudness (rel_db > -5 dB), never dismiss a real revision, question, or stop as SIDE_TALK."""
+- If the utterance clearly references the active app/task or explicitly directs the computer to act or stop at normal foreground loudness (rel_db > -5 dB or unspecified), never dismiss it as SIDE_TALK or BACKCHANNEL."""
 
 
 _EOU_SYSTEM = """You are a semantic end-of-utterance (EOU) detector for a real-time voice computer-use agent.
@@ -187,8 +187,8 @@ Decide whether the user's request is:
      navigation/cancel -> "escape", "up", "down", "left", "right", "pageup", "pagedown", "home", "end":
      {"op": "key", "combo": "<exact chord>"}
 2) Direct answer without looking at the screen (ONLY for:
-   - pure general-knowledge/conceptual/advice questions needing NO screen inspection, e.g. "What is the difference between TCP and UDP?", OR
-   - direct conversational greetings / voice mic checks like "可以听到吗？" / "你能听到我吗？" / "Can you hear me?" / "你在吗？" — when Input mode is voice, confirm warmly & briefly that you CAN hear them, e.g. "能听到，请说！" / "Yes, I can hear you — go ahead!", NEVER claim you have no microphone!):
+   - pure general-knowledge/conceptual/advice questions needing NO screen inspection, OR
+   - direct conversational greetings / voice-availability checks in any language asking whether the assistant is present or can hear the user — when Input mode is voice, confirm warmly and briefly in the user's language that you CAN hear them, and NEVER claim you lack a microphone!):
    {"mode": "answer", "answer": "<concise, direct answer in the user's language respecting any length constraint>"}
 3) Full vision-action planner (ANY screen-dependent question like "what is this window title/status", multi-step task, negated command like "don't open X", dictation/writing, clicking UI elements, searching, closing windows/tabs, undo, quitting an app, sending/deleting, or ambiguous request):
    {"mode": "plan", "prefetch_app": "<exact name from installed_apps ONLY if the user positively asks to open/switch to that app as step 1 AND it is NOT already front_app, else empty string>"}
@@ -215,15 +215,17 @@ In ONE single JSON object, classify the newly heard utterance AND (when addresse
 }
 
 Turn classification rules:
-- STOP: User directly tells the assistant to halt/abort the ongoing task. NEVER classify negated stops ("don't stop", "别停继续"), quoted/reported speech ("he said stop"), nouns ("bus stop"), speech to another person ("Sam, stop"), or actionable commands ("cancel my meeting", "取消订单") as STOP. Context matters: cancelling "this command/action" during an unrelated task IS STOP.
-- CORRECTION / APPEND / UNDO / SWITCH / INSERT / QUESTION / BACKCHANNEL / SIDE_TALK / BACKGROUND / COMMAND follow standard full-duplex semantics.
+- STOP: User directly tells the assistant to halt/abort the ongoing task. NEVER classify negated stops, quoted/reported speech, nouns, speech directed to another person, or domain-object commands (e.g. cancelling a meeting or store order) as STOP. Context matters: cancelling the current agent action during an unrelated task IS STOP.
+- SWITCH: Explicit command to open/switch to another app or start a distinct new computer task. NEVER classify an explicit app or site command as BACKCHANNEL.
+- SIDE_TALK / BACKGROUND: Overheard human conversation discussing off-screen topics unrelated to Front app and Active task without addressing the assistant or naming a computer action -> addressed=false.
+- CORRECTION / APPEND / UNDO / INSERT / QUESTION / BACKCHANNEL / COMMAND follow standard full-duplex semantics.
 - If awaiting_answer=true, a brief reply/confirmation is addressed COMMAND, not BACKCHANNEL.
 - Ignore trailing ASR punctuation when setting complete; set complete=false if the utterance cuts off mid-clause expecting an object/recipient.
 - When acoustic rel_db <= -7.8 dB and not an unmistakable direct stop, prefer BACKGROUND (addressed=false).
 
 Routing rules (ONLY apply when addressed=true and intent is COMMAND or QUESTION and Active task is idle; otherwise set mode="plan", op=null, prefetch_app="", answer=""):
 - mode="instant": ONLY for a single safe unambiguous atomic OS op (open an installed app, open http/https URL, scroll, or safe non-destructive shortcut: ctrl+tab, ctrl+shift+tab, <mod>+t, <mod>+r, <mod>+=, <mod>+-, cmd+[/cmd+] or alt+left/alt+right, escape/arrows/pageup/pagedown/home/end). NEVER instant for negations, multi-step tasks, closing tabs/windows, undo, or quitting apps.
-- mode="answer": ONLY for pure general-knowledge questions needing ZERO screen inspection OR direct voice mic/presence checks & greetings ("可以听到吗？", "你能听到我吗？", "Can you hear me?", "你在吗？" -> confirm warmly & briefly that you hear them, e.g. "能听到，请说！", NEVER claim you lack a microphone!). Any question about the screen, window, emails, or files MUST use mode="plan".
+- mode="answer": ONLY for pure general-knowledge questions needing ZERO screen inspection OR direct voice availability checks and greetings in any language (confirm warmly and briefly in the user's language that you can hear them; NEVER claim you lack a microphone). Any question about the screen, window, emails, or files MUST use mode="plan".
 - mode="plan": all multi-step, screen-dependent, or mid-task turns. Set prefetch_app ONLY if step 1 opens an installed app different from front_app."""
 
 
@@ -490,6 +492,7 @@ class SemanticGate:
         agent_names: tuple[str, ...] = DEFAULT_AGENT_NAMES,
         acoustic_rel_db: float | None = None,
         partial_hint: str = "",
+        page_title: str = "",
         awaiting_answer: bool = False,
         installed_apps: list[str] | tuple[str, ...] = (),
         front_app: str = "",
@@ -513,6 +516,7 @@ class SemanticGate:
             f"Platform: {plat} (primary modifier: {mod})",
             "Input mode: voice (received via live microphone ASR)",
             f"Front app: {front_app or '(none)'}",
+            *( [f"Current page/window: {page_title[:120]}"] if page_title else [] ),
             f"Installed apps: {json.dumps(list(apps_sample), ensure_ascii=False)}",
             f"Active task: {active_task[:400] if active_task else '(idle)'}",
         ]

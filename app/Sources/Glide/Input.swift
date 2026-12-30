@@ -327,6 +327,99 @@ enum Input {
         }
     }
 
+    /// Renders an SVG document (or base64 PNG) natively via AppKit into a crisp
+    /// white-backed retina PNG + TIFF, pastes it into the focused document/note
+    /// with cmd+v, and restores the user's previous clipboard asynchronously.
+    static func pasteImage(svg: String? = nil, pngBase64: String? = nil, width: CGFloat = 512, height: CGFloat = 512) -> String? {
+        let rawImage: NSImage?
+        if let svg = svg?.trimmingCharacters(in: .whitespacesAndNewlines), !svg.isEmpty {
+            guard let data = svg.data(using: .utf8), let img = NSImage(data: data) else {
+                return "invalid SVG markup"
+            }
+            rawImage = img
+        } else if let b64 = pngBase64?.trimmingCharacters(in: .whitespacesAndNewlines), !b64.isEmpty,
+                  let data = Data(base64Encoded: b64), let img = NSImage(data: data) {
+            rawImage = img
+        } else {
+            return "paste_image requires svg or png"
+        }
+        guard let img = rawImage else { return "could not decode image" }
+        let w = max(64, min(2048, Int(width > 0 ? width : max(img.size.width, 512))))
+        let h = max(64, min(2048, Int(height > 0 ? height : max(img.size.height, 512))))
+        let rendered: (png: Data, tiff: Data)? = onMain {
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: w,
+                pixelsHigh: h,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ) else { return nil }
+            rep.size = NSSize(width: w, height: h)
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.current = ctx
+                NSColor.white.setFill()
+                NSRect(x: 0, y: 0, width: w, height: h).fill()
+                img.draw(in: NSRect(x: 0, y: 0, width: w, height: h), from: .zero, operation: .sourceOver, fraction: 1.0)
+                ctx.flushGraphics()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            guard let png = rep.representation(using: .png, properties: [:]),
+                  let tiff = rep.tiffRepresentation else { return nil }
+            return (png, tiff)
+        }
+        guard let out = rendered else { return "could not rasterize image" }
+
+        pasteLock.lock()
+        let pb = NSPasteboard.general
+        let saved: [[NSPasteboard.PasteboardType: Data]]
+        if let prev = savedClipboard, pb.changeCount == prev.mine {
+            saved = prev.items
+        } else {
+            saved = (pb.pasteboardItems ?? []).map { item in
+                var d: [NSPasteboard.PasteboardType: Data] = [:]
+                for t in item.types { if let v = item.data(forType: t) { d[t] = v } }
+                return d
+            }
+        }
+        pb.clearContents()
+        let pbItem = NSPasteboardItem()
+        pbItem.setData(out.png, forType: .png)
+        pbItem.setData(out.tiff, forType: .tiff)
+        pb.writeObjects([pbItem])
+        let mine = pb.changeCount
+        savedClipboard = (saved, mine)
+        usleep(35_000)
+        if !abort { _ = key("cmd+v") }
+        usleep(80_000)
+        pasteLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.45) {
+            pasteLock.lock()
+            defer { pasteLock.unlock() }
+            guard let curSaved = savedClipboard, curSaved.mine == mine else { return }
+            let cur = NSPasteboard.general
+            guard cur.changeCount == mine else {
+                savedClipboard = nil
+                return
+            }
+            cur.clearContents()
+            if !curSaved.items.isEmpty {
+                cur.writeObjects(curSaved.items.map { d -> NSPasteboardItem in
+                    let item = NSPasteboardItem()
+                    for (t, v) in d { item.setData(v, forType: t) }
+                    return item
+                })
+            }
+            savedClipboard = nil
+        }
+        return nil
+    }
+
     /// Whose window a click at `p` would land on, when it is one of the system's
     /// own permission prompts. Allowing or refusing is the user's to decide.
     static func permissionPrompt(at p: CGPoint?) -> Bool {
@@ -403,7 +496,7 @@ enum Input {
                 let path = (dir as NSString).appendingPathComponent(it)
                 if it.hasSuffix(".app") {
                     names.insert(String(it.dropLast(4)))
-                    // Spotlight's display name follows the user's language (备忘录 for Notes.app).
+                    // Spotlight's display name follows the user's system locale.
                     if let md = MDItemCreate(nil, path as CFString),
                        let dn = MDItemCopyAttribute(md, kMDItemDisplayName) as? String {
                         names.insert(dn.hasSuffix(".app") ? String(dn.dropLast(4)) : dn)
@@ -422,7 +515,7 @@ enum Input {
             let u = URL(fileURLWithPath: dir).appendingPathComponent(name + ".app")
             if fm.fileExists(atPath: u.path) { return u }
         }
-        // Localized display names (飞书 is Lark.app or Feishu.app on disk).
+        // Resolve localized display names via Spotlight metadata when bundle filename differs.
         let q = "kMDItemContentType == 'com.apple.application-bundle' && kMDItemDisplayName == '\(name.replacingOccurrences(of: "'", with: ""))*'cd"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")

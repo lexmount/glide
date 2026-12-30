@@ -216,12 +216,12 @@ def load(models: str | None = None) -> dict:
 
 
 PARTS = {
-    "precise": "看屏幕做任务",
-    "realtime": "听你说话",
-    "asr": "语音识别",
-    "reflex": "快手",
-    "planner": "语义路由与意图判断",
-    "vision": "核对结果",
+    "precise": "Visual task execution",
+    "realtime": "Live voice session",
+    "asr": "Speech recognition",
+    "reflex": "Fast reflex hands",
+    "planner": "Semantic routing & intent gate",
+    "vision": "Visual verification",
 }
 
 
@@ -260,22 +260,22 @@ def fit(cfg: dict) -> dict:
         cfg["system2"] = {**cfg["precise"], **flags}
 
     def missing(keys: list[str]) -> str:
-        return "缺少 " + "、".join(keys)
+        return "Missing " + ", ".join(keys)
 
     def row(name: str, gone: list[str], other: str = "") -> dict:
         return {"name": name, "state": "off" if gone else "part" if other else "on", "note": missing(gone) if gone else other}
 
     def by(role: str) -> str:
-        return f"{missing(lack[role])}，由 {instead[role]} 代做" if role in instead else ""
+        return f"{missing(lack[role])}; handled by {instead[role]}" if role in instead else ""
 
     rows = [
-        row("打字做任务", off["tasks"]),
-        row("语音", off["voice"], f"{missing(deaf)}，改由语音识别来听" if deaf else ""),
+        row("Typed tasks", off["tasks"]),
+        row("Voice", off["voice"], f"{missing(deaf)}; falling back to ASR" if deaf else ""),
     ]
     if not off["tasks"]:
-        rows += [row("快手（跟上自己在动的画面）", off["fast"]), row("做完后核对结果", [], by("vision"))]
+        rows += [row("Reflex (fast motion)", off["fast"]), row("Post-action visual check", [], by("vision"))]
         if not off["voice"]:
-            rows.append(row("分辨是不是在对 Glide 说话", [], by("planner")))
+            rows.append(row("Semantic turn detection", [], by("planner")))
     sets = []
     for name in cfg["sets"]:
         try:
@@ -293,7 +293,7 @@ def fit(cfg: dict) -> dict:
         "sets": sets,
         "features": rows,
         "conf": str(CONF_PATH),
-        "keys": [{"name": k, "set": has(k), "for": "、".join(v)} for k, v in parts.items()],
+        "keys": [{"name": k, "set": has(k), "for": ", ".join(v)} for k, v in parts.items()],
         "tasks_off": why_off(cfg, "tasks"),
         "voice_off": why_off(cfg, "voice"),
     }
@@ -306,10 +306,10 @@ def why_off(cfg: dict, what: str) -> str:
     gone = cfg.get("off", {}).get(what)
     if not gone:
         return ""
-    why = "这个安装包没有配好" if managed() else f"没有配置 {'、'.join(gone)}（菜单栏 ◉ → 设置）"
+    why = "App bundle is not configured" if managed() else f"Missing {', '.join(gone)} (Menu Bar -> Settings)"
     if what == "tasks":
-        return f"还不能做任务：{why}"
-    return f"语音用不了：{why}" + ("" if "tasks" in cfg["off"] else "。可以照常打字")
+        return f"Tasks unavailable: {why}"
+    return f"Voice unavailable: {why}" + ("" if "tasks" in cfg["off"] else ". Typing still works")
 
 
 def secret(name: str) -> str | None:

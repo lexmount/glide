@@ -9,23 +9,23 @@ from __future__ import annotations
 from .text_utils import extract_numbers
 
 POINT = [
-    ("清单里没有的用截图像素坐标 x,y）", "清单里没有的用它在截图上的位置 at，写成 \"<point>横 纵</point>\"，横向从左到右、纵向从上到下都是 0 到 1000）"),
+    ("use screenshot pixel coordinates x,y)", 'use normalized coordinates at as "<point>x y</point>" on a 0..1000 scale)'),
     ('{"type": "click", "x": 0, "y": 0}', '{"type": "click", "at": "<point>0 0</point>"}'),
-    ("也可以给 x,y；", "也可以给 at；"),
+    ("or x,y;", "or at;"),
     (
-        '{"type": "scroll", "id": 3, "dy": -5}（或 x,y 指明在哪个区域滚；负数向下，5 约半屏，要直接到底给 -200）',
-        '{"type": "scroll", "id": 3, "dir": "down", "lines": 5}（或 at 指明在哪个区域滚；dir 是 down 往下看、up 往上看，5 行约半屏，要直接到底给 200）',
+        '{"type": "scroll", "id": 3, "dy": -5} (or x,y for region; negative scrolls down, 5 ~ half screen, -200 to bottom)',
+        '{"type": "scroll", "id": 3, "dir": "down", "lines": 5} (or at for region; dir is down/up, 5 ~ half screen, 200 to bottom)',
     ),
     ('"path": [[x, y], [x, y]]', '"path": ["<point>x y</point>", "<point>x y</point>"]'),
-    ('{"ellipse": [cx, cy, rx, ry], "arc"', '{"ellipse": ["<point>左上角</point>", "<point>右下角</point>"], "arc"'),
-    ('{"points": [[x, y], …]', '{"points": ["<point>x y</point>", …]'),
-    ('{"type": "hover", "id": 3} 或给 x,y', '{"type": "hover", "id": 3} 或给 at'),
-    ('"text": "说明"} 或给 x,y', '"text": "说明"} 或给 at'),
+    ('{"ellipse": [cx, cy, rx, ry], "arc"', '{"ellipse": ["<point>top_left</point>", "<point>bottom_right</point>"], "arc"'),
+    ('{"points": [[x, y], ...]', '{"points": ["<point>x y</point>", ...]'),
+    ('{"type": "hover", "id": 3} or x,y', '{"type": "hover", "id": 3} or at'),
+    ('"text": "note"} or x,y', '"text": "note"} or at'),
 ]
 CARRY = [
     (
-        '"now": [它现在的中心 x, y], "to": [要它到的中心 x, y]',
-        '"now": "<point>它现在的中心</point>", "to": "<point>要它到的中心</point>"',
+        '"now": [current center x, y], "to": [target center x, y]',
+        '"now": "<point>current center</point>", "to": "<point>target center</point>"',
     )
 ]
 

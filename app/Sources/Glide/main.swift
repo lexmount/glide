@@ -54,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var optionDown = false
     var optionDownAt = Date.distantPast
     var lastTap = Date.distantPast
-    let listenItem = NSMenuItem(title: "一直听着（连按两下右 Option）", action: #selector(toggleListening), keyEquivalent: "")
+    let listenItem = NSMenuItem(title: "Always Listening (Double-tap Right Option)", action: #selector(toggleListening), keyEquivalent: "")
     let modelMenu = NSMenu()
     let settings = SettingsWindow()
     lazy var permissions = PermissionsWindow(model: settings.model)
@@ -76,18 +76,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "◉"
         let menu = NSMenu()
-        menu.addItem(withTitle: "输入任务…", action: #selector(askTask), keyEquivalent: "")
+        menu.addItem(withTitle: "Run Task...", action: #selector(askTask), keyEquivalent: "")
         listenItem.target = self
         menu.addItem(listenItem)
-        menu.addItem(withTitle: "显示浮条", action: #selector(showBar), keyEquivalent: "")
-        menu.addItem(withTitle: "权限…", action: #selector(openPermissions), keyEquivalent: "")
-        let models = NSMenuItem(title: "模型组合", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Show Bar", action: #selector(showBar), keyEquivalent: "")
+        menu.addItem(withTitle: "Permissions...", action: #selector(openPermissions), keyEquivalent: "")
+        let models = NSMenuItem(title: "Model Profile", action: nil, keyEquivalent: "")
         modelMenu.delegate = self
         models.submenu = modelMenu
         menu.addItem(models)
-        menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        menu.addItem(withTitle: "Settings...", action: #selector(openSettings), keyEquivalent: ",")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 Glide", action: #selector(quit), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit Glide", action: #selector(quit), keyEquivalent: "q")
         status.menu = menu
 
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
@@ -108,7 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.model.onPermissions = { [weak self] in self?.openPermissions() }
         settings.model.onAsk = { [weak self] p in self?.permissions.ask(p) }
         settings.model.onResetPerms = { [weak self] in self?.resetPerms() }
-        settings.model.onReload = { [weak self] in self?.restartBrain(then: "配置已重新载入") }
+        settings.model.onReload = { [weak self] in self?.restartBrain(then: "Configuration reloaded") }
         mic.onChunk = { [weak self] d in
             self?.toBrain(["type": "audio", "pcm": d.base64EncodedString()])
             // Voice level for the orb: RMS of the chunk, scaled so speech reaches ~1.
@@ -151,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let data = try? Data(contentsOf: cfg),
                   let j = try? JSONSerialization.jsonObject(with: data) as? [String: String],
                   let py = j["python"], let root = j["root"] else {
-                overlay.show(state: "error", text: "找不到大脑：在 glide 目录运行 make app", steps: nil)
+                overlay.show(state: "error", text: "Brain not found: run `make app` in the glide directory", steps: nil)
                 return
             }
             p.executableURL = URL(fileURLWithPath: py)
@@ -170,9 +170,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.standardOutput = fh
         p.standardError = fh
         p.terminationHandler = { [weak self] proc in
-            if proc.terminationStatus == 78 { return }  // a slip in the conf file: it said so, and waits for "重新载入"
+            if proc.terminationStatus == 78 { return }  // invalid config: wait for Reload
             DispatchQueue.main.async {
-                self?.overlay.show(state: "error", text: "大脑退出了（\(proc.terminationStatus)），2 秒后重启", steps: nil)
+                self?.overlay.show(state: "error", text: "Brain exited (\(proc.terminationStatus)), restarting in 2s", steps: nil)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.startBrain() }
             }
         }
@@ -182,7 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             brainIn = inPipe.fileHandleForWriting
             if listening { toBrain(["type": "listen", "on": true]) }  // brain restarted
         } catch {
-            overlay.show(state: "error", text: "大脑启动失败：\(error.localizedDescription)", steps: nil)
+            overlay.show(state: "error", text: "Failed to start brain: \(error.localizedDescription)", steps: nil)
         }
     }
 
@@ -329,7 +329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toBrain(["type": "ptt_down", "click": byClick])
         mic.start()
         overlay.setTalking(true)
-        overlay.show(state: "listening", text: byClick ? "请说，说完会自动开始" : "请说，说完松手", steps: [])
+        overlay.show(state: "listening", text: byClick ? "Listening..." : "Speak, then release Option", steps: [])
     }
 
     func endTalk(cancelled: Bool = false) {
@@ -379,7 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         listening = on
         toBrain(["type": "listen", "on": on])
         if on { mic.start() } else { mic.stop() }
-        status.button?.title = on ? "◉ 听" : "◉"
+        status.button?.title = on ? "◉ Live" : "◉"
         listenItem.state = on ? .on : .off
         overlay.setListening(on)
         overlay.show(state: "idle", text: "", steps: [])
@@ -393,7 +393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = Input.hold([])
             endTalk(cancelled: true)
             toBrain(["type": "stop"])
-            overlay.show(state: "stopped", text: "已停止", steps: nil)
+            overlay.show(state: "stopped", text: "Stopped", steps: nil)
             lastEsc = .distantPast
         } else {
             lastEsc = Date()
@@ -418,7 +418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return await self.route(path, body)
             }
         } catch {
-            overlay.show(state: "error", text: "端口 \(port) 被占用", steps: nil)
+            overlay.show(state: "error", text: "Port \(port) is already in use", steps: nil)
         }
     }
 
@@ -547,7 +547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // Keys and typing go to the app the task is working in, never to one that
         // came forward by itself (a stray switch, a window that popped up).
-        if ["type", "key"].contains(op) || op == "hold" && !((b["keys"] as? [String])?.isEmpty ?? true), let want = b["expect_pid"] as? Int, want != 0, let f = front,
+        if ["type", "key", "paste_image"].contains(op) || op == "hold" && !((b["keys"] as? [String])?.isEmpty ?? true), let want = b["expect_pid"] as? Int, want != 0, let f = front,
            Int(f.processIdentifier) != want, f.processIdentifier != getpid() {
             let wanted = NSRunningApplication(processIdentifier: pid_t(want))?.localizedName ?? "the app you were working in"
             return ["ok": false, "error": "refused: \(f.localizedName ?? "another app") is in front, not \(wanted); open_app the app you mean to type in first"]
@@ -688,6 +688,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Input.nudge(p)
         case "capture_window":
             do { err = try await Shot.windowToClipboard(app: b["app"] as? String ?? "") } catch { err = "\(error)" }
+        case "paste_image":
+            let svg = b["svg"] as? String
+            let png = b["png"] as? String
+            let w = CGFloat(b["width"] as? Double ?? Double(b["width"] as? Int ?? 512))
+            let h = CGFloat(b["height"] as? Double ?? Double(b["height"] as? Int ?? 512))
+            err = Input.pasteImage(svg: svg, pngBase64: png, width: w, height: h)
         default:
             err = "unknown op \(op)"
         }
@@ -720,15 +726,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let appItem = NSMenuItem()
         appItem.submenu = NSMenu(title: "Glide")
         main.addItem(appItem)
-        let edit = NSMenu(title: "编辑")
-        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
-        let redo = edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
         redo.keyEquivalentModifierMask = [.command, .shift]
         edit.addItem(.separator())
-        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         let editItem = NSMenuItem()
         editItem.submenu = edit
         main.addItem(editItem)
@@ -739,11 +745,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let prev = NSWorkspace.shared.frontmostApplication
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
-        a.messageText = "让 Glide 做什么？"
+        a.messageText = "What should Glide do?"
         let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
         a.accessoryView = f
-        a.addButton(withTitle: "开始")
-        a.addButton(withTitle: "取消")
+        a.addButton(withTitle: "Run")
+        a.addButton(withTitle: "Cancel")
         a.window.initialFirstResponder = f
         let r = a.runModal()
         prev?.activate()
@@ -774,7 +780,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let d = try? Data(contentsOf: f) {
             // Settings of the user's own that cannot be read are not to be written over.
             guard let old = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
-                overlay.show(state: "error", text: "~/.config/glide/config.json 格式不对，没有切换", steps: nil)
+                overlay.show(state: "error", text: "Invalid JSON in ~/.config/glide/config.json; profile unchanged", steps: nil)
                 return
             }
             j = old
@@ -784,10 +790,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try FileManager.default.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]).write(to: f, options: .atomic)
         } catch {
-            overlay.show(state: "error", text: "没有切换：\(error.localizedDescription)", steps: nil)
+            overlay.show(state: "error", text: "Failed to switch profile: \(error.localizedDescription)", steps: nil)
             return
         }
-        restartBrain(then: "已切换到 \(Setup.titles[name] ?? name)")
+        restartBrain(then: "Switched to \(Setup.titles[name] ?? name)")
     }
 
     // MARK: settings
@@ -840,7 +846,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// through it once (macOS may open Glide again in the middle).
     func startPermissions() {
         let d = UserDefaults.standard, again = Date().timeIntervalSince1970 - d.double(forKey: "glide.reopened") < 20
-        let cleared = d.bool(forKey: "glide.permissions.cleared")  // by "重新授权", just now
+        let cleared = d.bool(forKey: "glide.permissions.cleared")  // set by Reset Permissions
         d.removeObject(forKey: "glide.permissions.cleared")
         permissions.onClosed = { d.set(true, forKey: "glide.permissions.seen") }
         if !Permissions.misplaced { Permissions.forgetOtherSigner(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess()) }
@@ -885,14 +891,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func micReady() -> Bool {
         let now = AVCaptureDevice.authorizationStatus(for: .audio)
         if now == .authorized { return true }
-        overlay.show(state: "error", text: "先允许 Glide 使用麦克风，再说一次", steps: [])
+        overlay.show(state: "error", text: "Grant Microphone access to Glide and try again", steps: [])
         if now == .notDetermined { permissions.ask(.mic) } else { openPermissions() }
         return false
     }
 
     func give(_ task: String) {
         guard mayWork else {
-            overlay.show(state: "error", text: "先完成授权，才能做任务", steps: [])
+            overlay.show(state: "error", text: "Complete required permissions before running tasks", steps: [])
             openPermissions()
             return
         }

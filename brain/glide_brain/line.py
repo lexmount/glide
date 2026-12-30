@@ -9,9 +9,9 @@ import time
 from collections.abc import Awaitable, Callable
 from urllib.parse import urlparse
 
-SLOW = "网络连接较慢"
-BUSY = "模型响应较慢"
-RECONNECTING = "网络连接较慢，正在重连…"
+SLOW = "Network connection is slow"
+BUSY = "Model response is slow"
+RECONNECTING = "Network is slow, reconnecting..."
 SLOW_S = 2.0  # opening a connection takes well under a second on a good network
 
 

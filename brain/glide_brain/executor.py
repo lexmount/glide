@@ -139,31 +139,35 @@ class ActionExecutorMixin:
         if op.get("op") == "type":
             want, now = op.get("text", ""), r.get("value")
             if now is None and not op.get("enter"):
-                return "已输入（读不到这里的内容，看画面确认）", False
+                return "Typed (field value unreadable; verify on screen)", False
             if want and op.get("enter") and now is not None and not now.strip():
-                return "已输入并按了回车，但按回车前输入框里读不到这些字，看画面确认有没有进去，不要直接重发", False
+                return "Typed and pressed Enter, though field value read empty before Enter; verify on screen before resending", False
             if not want or op.get("enter"):
-                return "已输入", False
+                return "Typed", False
             if is_masked_password(now, want):
-                return f"已输入，这里只显示圆点，现在有 {len(now)} 个字符（输入了 {len(want)} 个）", False
+                return f"Typed into masked field ({len(now)} masked chars for {len(want)} input chars)", False
             flat_want = "".join(want.split())
             flat_now = "".join(now.split())
             if flat_want[:60] in flat_now or (flat_now[:60] and flat_now[:60] in flat_want):
-                return f"已输入，输入框现在是「{now[:60]}」", False
-            return f"没有输入进去：输入框现在是「{now[:60]}」", True
+                return f"Typed; field now contains '{now[:60]}'", False
+            return f"Text did not enter; field currently contains '{now[:60]}'", True
         if before is None:
-            return "成功", False
+            return "OK", False
         cur = after if after is not None else await self._grid(240, rect)
         n = self._moved(before, cur)
         if n == 0:
             if op.get("op") == "scroll":
-                return "没有滚动：画面没有任何变化。可能已经到头，或者要用 id/what 指明在哪个列表里滚", True
+                return "No scroll effect: screen unchanged (may be at end or needs target region)", True
+            if op.get("op") == "paste_image":
+                return "Graphic did not paste: focus an editable document body first", True
             if op.get("op") == "key":
-                return "已按，画面没有变化", False
+                return "Pressed key; screen unchanged", False
             if op.get("op") == "release":
-                return "已松手", False
-            return "已执行，但画面没有任何变化：可能它本来就是这个状态，也可能没点中或点了没有作用", True
-        return "成功，画面有变化", False
+                return "Released", False
+            return "Executed, but screen did not change (target may already be active or click missed)", True
+        if op.get("op") == "paste_image":
+            return "Graphic pasted; screen changed", False
+        return "OK; screen changed", False
 
     def _landing(self, op: dict) -> list[float] | None:
         if op.get("op") == "drag" and op.get("path"):
@@ -224,7 +228,7 @@ class ActionExecutorMixin:
     def _strokes(self, a: dict) -> tuple[list[list[list[float]]], str]:
         s = self.shot or {}
         if not s.get("pt_per_px"):
-            return [], "还没有截图"
+            return [], "no screenshot available"
         k = s["pt_per_px"]
         f = self.obs.get("frame") or []
         safe = None
@@ -236,7 +240,7 @@ class ActionExecutorMixin:
                 (f[1] + f[3] - s["origin_y"]) / k - 55,
             )
         paths = []
-        for n, st in enumerate((a.get("strokes") or [])[:3], 1):
+        for n, st in enumerate((a.get("strokes") or [])[:24], 1):
             try:
                 if st.get("ellipse"):
                     cx, cy, rx, ry = (float(v) for v in st["ellipse"][:4])
@@ -258,17 +262,17 @@ class ActionExecutorMixin:
                 else:
                     continue
             except (TypeError, ValueError):
-                return [], f"第 {n} 笔参数不对"
+                return [], f"invalid stroke #{n} parameters"
             if len(px) < 2:
                 continue
             if safe and not all(safe[0] <= x <= safe[2] and safe[1] <= y <= safe[3] for x, y in px):
                 kx, ky = (1000 / s["width"], 1000 / s["height"]) if places.scaled(self.precise.spec) else (1, 1)
                 return [], (
-                    f"第 {n} 笔超出了画布（最前面窗口的可画范围约 x {safe[0] * kx:.0f}~{safe[2] * kx:.0f}、"
-                    f"y {safe[1] * ky:.0f}~{safe[3] * ky:.0f}，还要避开工具条），这次一笔都没画，缩小或移动后再画"
+                    f"stroke #{n} exceeds canvas bounds (drawable area x {safe[0] * kx:.0f}..{safe[2] * kx:.0f}, "
+                    f"y {safe[1] * ky:.0f}..{safe[3] * ky:.0f}; avoid toolbars); nothing drawn, scale or shift"
                 )
             paths.append([[round(s["origin_x"] + x * k, 1), round(s["origin_y"] + y * k, 1)] for x, y in px])
-        return paths, "" if paths else "没有可画的笔画"
+        return paths, "" if paths else "no drawable strokes"
 
     def _risky(self, op: dict, flagged: bool = False) -> str | None:
         """Trust the planner's structured `irreversible` flag rather than regexing user prose."""
@@ -279,8 +283,8 @@ class ActionExecutorMixin:
             name = next((e.get("name") or "" for e in self.obs.get("elements", []) if e["id"] == op["id"]), "")
         t = op.get("text", "")
         if op.get("op") == "type":
-            return f"提交「{t[:12]}{'…' if len(t) > 12 else ''}」"
-        return f"执行「{name[:12] or op.get('combo') or '这一步'}」（无法撤回）"
+            return f"submit '{t[:12]}{'...' if len(t) > 12 else ''}'"
+        return f"execute '{name[:12] or op.get('combo') or 'action'}' (irreversible)"
 
     async def _perform(self, op: dict, irreversible: bool = False) -> tuple[bool, str, bool]:
         """Run one desktop action with minimal latency and screen-change verification."""
@@ -288,8 +292,8 @@ class ActionExecutorMixin:
         if gate is not None and not gate.is_set():
             await gate.wait()
         if getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False):
-            return False, "已停止", False
-        if op["op"] in ("type", "key") and self.work_pid:
+            return False, "Stopped", False
+        if op["op"] in ("type", "key", "paste_image") and self.work_pid:
             op["expect_pid"] = self.work_pid
         label = describe(op, self.obs)
         risky = self._risky(op, irreversible) if op["op"] not in ("hover", "select", "scroll", "mark") else None
@@ -298,17 +302,17 @@ class ActionExecutorMixin:
             self.did_risky = True
             if confirm_s > 0:
                 self.log(f"realtime: pausing {confirm_s:.1f}s before {risky}")
-                await self.hands.status("acting", f"即将{risky} · Esc 取消", self.steps + [label])
+                await self.hands.status("acting", f"About to {risky} - press Esc to cancel", self.steps + [label])
                 await asyncio.sleep(confirm_s)
                 if getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False):
-                    return False, "已停止", False
+                    return False, "Stopped", False
         # Always display the actual accepted action label — never stale overheard ASR caption text!
         await self.hands.status("acting", label, self.steps + [label])
         if not self.t_first_action:
             self.t_first_action = time.perf_counter()
             self.log(f"realtime: first action {(self.t_first_action - self.t_stop) * 1000:.0f} ms after speech end")
         rect = self._win_rect()
-        need_grid = op["op"] in ("click", "press", "double", "right", "scroll", "drag")
+        need_grid = op["op"] in ("click", "press", "double", "right", "scroll", "drag", "paste_image")
         before = await self._grid(240, rect) if need_grid else None
         grabbing = op["op"] == "drag" and op.get("hold") and not self.held
         look = await self._look_of(op["path"][0]) if grabbing else None
@@ -332,10 +336,10 @@ class ActionExecutorMixin:
             self.work_pid = int(r["pid"])
         elif ok and op["op"] in ("press", "click", "double", "right"):
             await self._follow_front()
-        self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
+        self.steps.append(label + ("" if ok else f" (failed: {r.get('error')})"))
         if not ok:
-            self.notes.append(f"{label}：失败，{r.get('error')}")
-            return False, f"失败：{r.get('error')}", False
+            self.notes.append(f"{label}: failed, {r.get('error')}")
+            return False, f"failed: {r.get('error')}", False
         settled: bytes | None = None
         if op["op"] == "open" or op.get("enter") or op.get("combo") in ("return", "enter"):
             settled = await self._settle(0.18 if self.continuous else 0.35)
@@ -352,15 +356,15 @@ class ActionExecutorMixin:
         note, dead = await self._effect(op, r, before, rect, after=after_grid)
         self.faint = self.faint and not dead
         if self.faint:
-            note = "画面只有很小的变化，可能只是鼠标停在上面的样子，看清楚有没有真的生效"
+            note = "Minimal visual change (possibly hover only); verify whether it took effect"
         if self.held:
             note, dead = (
-                "还按着没松手：拖着的东西没有跟到指针（红十字）这里。看清它现在在哪，用 "
-                '{"type": "carry", "now": [它现在的中心 x, y], "to": [要它到的中心 x, y]} 继续带着走，可以多次；'
-                '已经到位就 {"type": "release"} 松手',
+                "Button still held: dragged item did not reach pointer (red cross). Inspect its location and use "
+                '{"type": "carry", "now": [current center x, y], "to": [target center x, y]} to continue, '
+                'or {"type": "release"} when in place',
                 False,
             )
-        self.notes.append(f"{label}：{note}")
+        self.notes.append(f"{label}: {note}")
         self.no_use = label if dead else ""
         return True, note, dead
 
@@ -376,20 +380,20 @@ class ActionExecutorMixin:
             end_t = time.perf_counter() + wait_s
             while time.perf_counter() < end_t:
                 if getattr(self, "_audio_stopped", False) or getattr(self, "_audio_redirect", False):
-                    return "等待", "收到停止/新语音，已中断等待", False
+                    return "Wait", "Interrupted wait due to stop/new speech", False
                 if self.audio_feed:
                     ev_res = await self._poll_audio()
                     if ev_res == "stop":
-                        return "等待", "收到停止语音，已中断等待", False
+                        return "Wait", "Interrupted wait due to stop speech", False
                     if ev_res == "redirect":
                         self._audio_redirect = True
-                        return "等待", "收到新语音，立刻继续", False
+                        return "Wait", "Interrupted wait due to new speech", False
                 await asyncio.sleep(min(0.10, max(0.01, end_t - time.perf_counter())))
-            return "等待", "等了一下", False
+            return "Wait", "Waited briefly", False
         if kind == "zoom":
             rect = act.get("rect")
             if not isinstance(rect, list) or len(rect) != 4:
-                return "放大", "需要 rect=[left, top, width, height]", True
+                return "Zoom", "requires rect=[left, top, width, height]", True
             try:
                 import cv2
                 import numpy as np
@@ -409,55 +413,64 @@ class ActionExecutorMixin:
                         rgb = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
                     rect_native = [float(v) for v in rect]
                 if rgb is None:
-                    return "放大", "当前没有可用图像", True
+                    return "Zoom", "no image available", True
                 self.zoom_region = make_zoom(rgb, rect_native)
-                return f"放大 {rect}", "已截取局部放大图并附带全屏坐标刻度，请看放大图再操作", False
+                return f"Zoom {rect}", "Captured magnified crop with full-screen coordinate ticks; inspect before acting", False
             except Exception as exc:
-                return "放大", f"失败：{exc}", True
+                return "Zoom", f"failed: {exc}", True
         if kind == "recall":
             q = str(act.get("query") or "all_speech").strip()
             res = self.history_store.recall(q, max_frames=3)
             self.recall_context = (res.format_text(), res.images)
-            return f"回看 {q[:30]}", f"已检索到 {len(res.lines)} 条记录与 {len(res.images)} 张历史截图", False
+            return f"Recall {q[:30]}", f"Retrieved {len(res.lines)} entries and {len(res.images)} keyframes", False
         if kind == "solve":
             if not self.system2_cfg.get("allow_solve", True):
-                return "求解", "当前未启用 solve", True
+                return "Solve", "solve is disabled in current mode", True
             try:
                 out = await code_brain.run_solve_async(str(act.get("code") or ""), timeout_s=3.0)
-                return "纯计算求解", f"输出：\n{out}", False
+                return "Solve", f"Output:\n{out}", False
             except Exception as exc:
-                return "纯计算求解", f"出错：{exc}", True
+                return "Solve", f"error: {exc}", True
         if kind == "shell":
             if not self.system2_cfg.get("allow_shell", False):
-                return "shell", "当前模式未启用 shell，请改用界面操作或 solve", True
+                return "shell", "shell is disabled in current mode; use GUI actions or solve instead", True
             cmd = str(act.get("cmd") or "").strip()
             if hasattr(self.hands, "run_shell"):
                 res = await self.hands.run_shell(cmd)
             else:
                 res = await code_brain.run_shell(cmd)
-            self.steps.append(f"执行命令 {cmd[:32]}")
+            self.steps.append(f"Shell {cmd[:32]}")
             return f"shell {cmd[:40]}", f"exit={res['exit_code']}:\n{res['output'][:1500]}", not res["ok"]
         if kind == "draw":
             paths, why = self._strokes({"strokes": act.get("strokes") or []})
             if not paths:
-                return "画", "没画：" + why, True
+                return "Draw", "not drawn: " + why, True
             blank = False
             for path in paths:
                 r = await self.hands.act({"op": "drag", "path": path, "check": True})
                 self.last_point = path[-1]
                 blank = blank or r.get("marked") is False
-            self.steps.append(f"画 {len(paths)} 笔")
-            return f"画 {len(paths)} 笔", "没有留下痕迹，这里现在不能画" if blank else "画上了", blank
+            self.steps.append(f"Draw {len(paths)} strokes")
+            return f"Draw {len(paths)} strokes", "No mark appeared; area is not drawable right now" if blank else "Drawn", blank
+        if kind == "paste_svg":
+            svg = str(act.get("svg") or "").strip()
+            if not svg or "<svg" not in svg.lower():
+                return "Paste graphic", "missing valid <svg>...</svg> markup", True
+            w = max(128, min(1600, int(act.get("width") or 512)))
+            h = max(128, min(1600, int(act.get("height") or 512)))
+            op = {"op": "paste_image", "svg": svg, "width": w, "height": h}
+            ok, note, dead = await self._perform(op, False)
+            return "Paste graphic", note, dead or not ok
         if kind == "click":
             if not tgt:
-                return "点击", "没说点哪里", True
+                return "Click", "missing target", True
             op = (
                 {"op": "right" if act.get("right") else "press" if not act.get("double") else "double", **tgt}
                 if eid is not None
                 else {
                     "op": "right" if act.get("right") else "double" if act.get("double") else "click",
                     **tgt,
-                    "name_hint": f"位置 ({self._told_at(act)})",
+                    "name_hint": f"point ({self._told_at(act)})",
                 }
             )
         elif kind == "type":
@@ -474,22 +487,24 @@ class ActionExecutorMixin:
         elif kind == "key":
             combo = str(act.get("combo") or "").strip()
             if not combo:
-                return "按键", "缺少快捷键 combo，未执行", True
+                return "Key", "missing combo; not executed", True
             op = {"op": "key", "combo": combo, "times": max(1, min(100, int(act.get("times") or 1)))}
         elif kind == "scroll":
             op = {"op": "scroll", "dy": max(-300, min(300, int(act.get("dy") or -5))), **tgt}
         elif kind == "drag":
             pts = [self._point({"x": q[0], "y": q[1]}) for q in act.get("path") or [] if len(q) >= 2]
             if len(pts) < 2:
-                return "拖动", "至少要两个点", True
-            default_hold = isinstance(self.hands, Hands)
-            op = {"op": "drag", "path": [[q["x"], q["y"]] for q in pts], "step_us": 3000, "hold": bool(act.get("hold", default_hold))}
+                return "Drag", "needs at least 2 points", True
+            # Release cleanly at the end by default (like a real human drag) so board games,
+            # sliders, and drag-and-drop never get stuck holding the mouse button hostage;
+            # keep hold=True only when explicitly requested by the planner.
+            op = {"op": "drag", "path": [[q["x"], q["y"]] for q in pts], "step_us": 3000, "hold": bool(act.get("hold", False))}
         elif kind == "carry":
             if not self.held:
-                return "带着走", "现在没有按住东西，用 drag", True
+                return "Carry", "nothing is currently held; use drag", True
             now, to = act.get("now") or [], act.get("to") or []
             if len(now) < 2 or len(to) < 2:
-                return "带着走", "要给 now 和 to", True
+                return "Carry", "requires now and to", True
             now, to = (self._point({"x": q[0], "y": q[1]}) for q in (now, to))
             op = {"op": "drag", "path": [self._carry([now["x"], now["y"]], [to["x"], to["y"]])], "step_us": 3000, "hold": True}
         elif kind == "release":
@@ -501,7 +516,7 @@ class ActionExecutorMixin:
         elif kind == "open":
             app_name = str(act.get("app") or "").strip()
             if not app_name:
-                return "打开", "缺少 App 名称，未执行", True
+                return "Open", "missing app name; not executed", True
             if self.installed and app_name not in self.installed:
                 norm = normalize_key(app_name)
                 hit = next((n for n in self.installed if normalize_key(n) == norm), None)
@@ -509,13 +524,13 @@ class ActionExecutorMixin:
                     app_name = hit
             front_now = str(self.obs.get("app") or "").strip()
             if front_now and front_now.lower() == app_name.lower() and self.obs.get("window"):
-                return f"打开 {app_name}", "已在前台，无需重开", False
+                return f"Open {app_name}", "already frontmost", False
             op = {"op": "open", "app": app_name}
         elif kind == "point":
             op = {"op": "mark", "text": str(act.get("text") or "")[:20], "ttl": 7.0, **tgt}
         elif kind == "copy_window":
             op = {"op": "capture_window", "app": str(act.get("app") or "")}
         else:
-            return str(kind), "没有这种动作", True
+            return str(kind), "unknown action type", True
         ok, note, dead = await self._perform(op, bool(act.get("irreversible")))
         return describe(op, self.obs), note, dead or not ok

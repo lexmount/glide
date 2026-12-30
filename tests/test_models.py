@@ -132,7 +132,7 @@ class Fit(unittest.IsolatedAsyncioTestCase):
             cfg = self.fit("openai", GPT, *keys)
             self.assertEqual(cfg["off"], {"voice": [k for k in ASR if k not in keys]})
             self.assertEqual((cfg["realtime"]["model"], cfg["precise"]["model"]), ("", config.DEFAULTS["precise"]["model"]))
-            self.assertIn("可以照常打字", cfg["setup"]["voice_off"])
+            self.assertIn("Typing still works", cfg["setup"]["voice_off"])
             self.assertEqual(self.states(cfg), "+-++")
 
     def test_no_optional_reflex_key(self):
@@ -146,7 +146,7 @@ class Fit(unittest.IsolatedAsyncioTestCase):
         cfg = self.fit("openai", QWEN, *ASR)
         self.assertEqual(cfg["off"], {"tasks": [GPT], "voice": [GPT], "fast": [GPT]})
         self.assertIn(GPT, cfg["setup"]["tasks_off"])
-        self.assertNotIn("打字", cfg["setup"]["voice_off"])
+        self.assertNotIn("Typing", cfg["setup"]["voice_off"])
         self.assertEqual(self.states(cfg), "--")
         self.assertEqual(self.fit("openai")["off"]["tasks"], [GPT])
         missing = {s["name"]: s["missing"] for s in self.fit("openai", ARK, *ASR)["setup"]["sets"]}
@@ -191,7 +191,7 @@ class Places(unittest.TestCase):
         said = places.reword(RealtimeFront.DRIVE_PROMPT, self.POINT)
         self.assertNotIn("x,y", said)
         self.assertNotIn('"x"', said)
-        self.assertNotIn("像素坐标", said)
+        self.assertNotIn("pixel coordinates", said)
         self.assertEqual(places.reword(RealtimeFront.DRIVE_PROMPT, {}), RealtimeFront.DRIVE_PROMPT)
 
     def test_to_pixels(self):
@@ -646,7 +646,7 @@ class Aloud(unittest.TestCase):
         self.assertEqual(realtime.aloud("Pi is about 3.14. It never ends."), "Pi is about 3.14. It never ends.")
         long = "".join(f"这是第{n}句，说得不长也不短，刚刚好。" for n in range(20))
         said = realtime.aloud(long)
-        self.assertTrue(said.startswith("这是第0句") and said.endswith("刚刚好。其余的在浮窗里。") and len(said) < 125, said)
+        self.assertTrue(said.startswith("这是第0句") and said.endswith("刚刚好。 ...") and len(said) < 125, said)
         self.assertLess(len(realtime.aloud("长" * 500)), 125)
 
 
@@ -679,7 +679,7 @@ class Rambling(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(llm, "THINK_S", 0.05):
                 self.assertEqual(await llm_.act("s", "t", None, effort=effort), {"actions": []})
             self.assertEqual([b["thinking"] for b in bodies], ["on", "off"] if effort else ["off", "on", "off"])
-            self.assertIn("不要再推理了", bodies[-1]["messages"][-1]["content"])
+            self.assertIn("Stop reasoning", bodies[-1]["messages"][-1]["content"])
 
 
 class Hands:

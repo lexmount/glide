@@ -24,17 +24,12 @@ except ImportError:
 
 
 class TestZeroCoreRegexGuard(unittest.TestCase):
-    """Static AST guard: core agent modules must never use regex as processing logic."""
+    """Static AST & hygiene guards: zero regexes, zero CJK in production code, zero case overfitting."""
 
     def test_no_re_import_in_core_modules(self):
         brain_dir = Path(__file__).resolve().parent.parent / "brain" / "glide_brain"
-        # Only `controller_worker.py` is permitted to import `re` solely to expose a
-        # safe proxy to sandboxed user/model-generated vision scripts.
-        allowed = {"controller_worker.py"}
         violations = []
         for py in sorted(brain_dir.glob("*.py")):
-            if py.name in allowed:
-                continue
             tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -43,7 +38,31 @@ class TestZeroCoreRegexGuard(unittest.TestCase):
                             violations.append(f"{py.name}:{node.lineno} imports {alias.name}")
                 elif isinstance(node, ast.ImportFrom) and (node.module or "") == "re":
                     violations.append(f"{py.name}:{node.lineno} imports from re")
-        self.assertEqual(violations, [], "Core agent modules must not use regexes: " + "; ".join(violations))
+        self.assertEqual(violations, [], "Production modules must not import re: " + "; ".join(violations))
+
+    def test_no_cjk_in_production_source(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        targets = [
+            *sorted((repo_root / "brain" / "glide_brain").glob("*.py")),
+            *sorted((repo_root / "app" / "Sources" / "Glide").glob("*.swift")),
+        ]
+        violations = []
+        for path in targets:
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if any("\u4e00" <= ch <= "\u9fff" for ch in line):
+                    violations.append(f"{path.name}:{lineno}")
+        self.assertEqual(violations, [], "Production source must remain clean English (no CJK): " + ", ".join(violations[:12]))
+
+    def test_no_case_overfitting_in_prompts(self):
+        brain_dir = Path(__file__).resolve().parent.parent / "brain" / "glide_brain"
+        forbidden = ("chess.com", "feishu", "freeform", "pig head", "ring chart", "ppt cover")
+        violations = []
+        for name in ("semantic_gate.py", "realtime.py", "captions.py", "executor.py", "agent.py", "duplex_server.py"):
+            low = (brain_dir / name).read_text(encoding="utf-8").lower()
+            for term in forbidden:
+                if term in low:
+                    violations.append(f"{name} contains case-specific term {term!r}")
+        self.assertEqual(violations, [], "Prompts must stay general (no case overfitting): " + "; ".join(violations))
 
     def test_instant_regex_module_removed(self):
         brain_dir = Path(__file__).resolve().parent.parent / "brain" / "glide_brain"
@@ -330,7 +349,7 @@ class TestHardenedConcurrencyAndSafety(unittest.IsolatedAsyncioTestCase):
             )
             await inj
             self.assertFalse(seen_done)
-            self.assertEqual(summary, "已停止")
+            self.assertEqual(summary, "Stopped")
             self.assertEqual(acted, [])
 
     async def test_duplex_backchannel_finishing_during_stop_never_reopens_gate(self):
@@ -698,6 +717,166 @@ class TestHardenedConcurrencyAndSafety(unittest.IsolatedAsyncioTestCase):
         f._drive = stopped_drive
         await f._take_over("demo")
         self.assertEqual(statuses[-1][0], "stopped")
+
+    async def test_llm_reasoning_content_sets_started_json_mode_and_dsml_recovery(self):
+        import httpx
+        from glide_brain.llm import LLM, parse_json
+
+        # 1. DSML markup recovery without regex
+        dsml = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="click">\n<｜DSML｜ parameter name="id">12</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
+        parsed = parse_json(dsml)
+        self.assertEqual(parsed, {"actions": [{"type": "click", "id": 12}]})
+
+        # 2. Streaming reasoning_content marks progress (preventing premature hedged retry) and sends json_object
+        calls = 0
+        captured: list[dict] = []
+
+        async def handler(req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            captured.append(json.loads(req.content))
+
+            class _SlowReasonStream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    yield b'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n'
+                    await asyncio.sleep(0.18)
+                    yield b'data: {"choices":[{"delta":{"content":"{\\"actions\\":[{\\"type\\":\\"done\\",\\"say\\":\\"ok\\"}]}"}}]}\n\n'
+                    yield b"data: [DONE]\n\n"
+
+            return httpx.Response(200, stream=_SlowReasonStream(), headers={"content-type": "text/event-stream"})
+
+        llm = LLM(
+            {
+                "model": "deepseek-v4.1-flash-1214",
+                "api": "chat",
+                "base_url": "https://example.local/v1",
+                "key": "TEST",
+                "extra": {"reasoning_effort": "low"},
+            }
+        )
+        llm.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            res = await llm.act("sys", "usr", None, late_s=0.06)
+            self.assertEqual(res["actions"][0]["type"], "done")
+            # Must NOT have fired a duplicate hedged request while reasoning_content was streaming!
+            self.assertEqual(calls, 1)
+            self.assertEqual(captured[0].get("response_format"), {"type": "json_object"})
+        finally:
+            await llm.aclose()
+
+    async def test_midtask_queue_preserves_user_correction_under_trailing_noise_and_tracks_rel_db(self):
+        import array
+        from glide_brain import captions, config
+
+        submitted: list[str] = []
+
+        class StubHands:
+            async def observe(self, **kw):
+                return {"app": "Freeform", "window": "Untitled", "pid": 9, "elements": []}
+
+            async def act(self, op):
+                return {"ok": True}
+
+            async def status(self, *a, **kw):
+                return {"ok": True}
+
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+        cfg["realtime"].update(model="", speak=False, stream=False, verify=False, prewarm=False)
+        f = captions.front(cfg, StubHands(), lambda m: None)
+        f.obs = {"app": "Freeform", "window": "Untitled", "pid": 9}
+        f.task_open = True
+        f.request = "画一个猪头。"
+        f.exec_task = asyncio.create_task(asyncio.sleep(5))
+
+        # Calibrate foreground RMS (~0.20) and feed distant noise (~0.04 -> ~ -14 dB)
+        f._update_fg_baseline(0.20)
+        quiet_pcm = array.array("h", [int(0.04 * 32767)] * 640).tobytes()
+        f._begin()
+        f.feed(quiet_pcm)
+        rel_db, _ = f._measure_utterance_rel_db()
+        self.assertIsNotNone(rel_db)
+        self.assertLess(rel_db, -10.0)
+        f._end()
+
+        seen_order: list[str] = []
+
+        async def fake_classify(said, **kw):
+            seen_order.append(said)
+            if "备忘录" in said:
+                await asyncio.sleep(0.06)
+                return semantic_gate.TurnVerdict("CORRECTION", True, True, "draw in Notes")
+            return semantic_gate.TurnVerdict("SIDE_TALK", False, True, "noise")
+
+        async def fake_submit(text, t, show="", **kw):
+            submitted.append(text)
+
+        f._classify_utterance = fake_classify
+        f._submit_text = fake_submit
+        f._speech_frozen = True
+        f.heard("我让你在备忘录中画。")
+        await asyncio.sleep(0.01)
+        # Trailing noise arrives while the user's real correction is still classifying!
+        f.heard("你好，嗯，再见。")
+        await asyncio.sleep(0.15)
+        f.exec_task.cancel()
+        self.assertEqual(seen_order, ["我让你在备忘录中画。", "你好，嗯，再见。"])
+        self.assertTrue(any("备忘录" in s for s in submitted), submitted)
+
+    async def test_drag_releases_by_default_paste_svg_and_sustained_manual_takeover_halts(self):
+        from glide_brain import captions, config
+
+        ops: list[dict] = []
+        statuses: list[tuple[str, str]] = []
+
+        class StubHands:
+            async def observe(self, **kw):
+                return {"app": "Notes", "window": "Notes", "pid": 7, "elements": []}
+
+            async def act(self, op):
+                ops.append(op)
+                return {"ok": True}
+
+            async def call(self, path, body=None):
+                return {"grid": "AA" * 64}
+
+            async def status(self, state, text=None, steps=None):
+                statuses.append((state, str(text or "")))
+                return {"ok": True}
+
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+        cfg["realtime"].update(model="", speak=False, stream=False, verify=False, prewarm=False)
+        f = captions.front(cfg, StubHands(), lambda m: None)
+        f.shot = {"width": 1000, "height": 1000, "origin_x": 0, "origin_y": 0, "pt_per_px": 1.0}
+        f.obs = {"app": "Notes", "window": "Notes", "pid": 7, "elements": [], "frame": [0, 0, 1000, 1000]}
+        f.work_pid = 7
+
+        # 1. drag releases cleanly by default (hold=False)
+        await f._drive_act({"type": "drag", "path": [[200, 200], [200, 350]]})
+        drag_ops = [o for o in ops if o.get("op") == "drag"]
+        self.assertTrue(drag_ops)
+        self.assertFalse(drag_ops[-1].get("hold"))
+
+        # 2. draw supports >3 strokes (up to 24)
+        paths, why = f._strokes({"strokes": [{"points": [[100 + i * 10, 200], [100 + i * 10, 260]]} for i in range(8)]})
+        self.assertEqual(why, "")
+        self.assertEqual(len(paths), 8)
+
+        # 3. paste_svg dispatches paste_image with expect_pid
+        lbl, note, bad = await f._drive_act({"type": "paste_svg", "svg": "<svg width='256' height='256'><circle cx='128' cy='128' r='80'/></svg>"})
+        p_ops = [o for o in ops if o.get("op") == "paste_image"]
+        self.assertTrue(p_ops)
+        self.assertEqual(p_ops[-1].get("expect_pid"), 7)
+        self.assertEqual(lbl, "Paste graphic")
+
+        # 4. Sustained manual takeover halts cleanly instead of fighting user
+        f.task_open = True
+        f.t_first_action = time.perf_counter() - 5.0
+        f.t_task = time.perf_counter() - 6.0
+        f.user_input("click")
+        f.user_input("key")
+        await asyncio.sleep(0.05)
+        self.assertFalse(f.task_open)
+        self.assertTrue(any(st == "stopped" and "Manual takeover" in txt for st, txt in statuses), statuses)
 
 
 if __name__ == "__main__":

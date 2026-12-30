@@ -17,7 +17,7 @@ import websockets
 from . import config
 from .text_utils import is_auth_or_quota_error
 
-REFUSED = "语音识别服务拒绝了请求：额度用完了，或同时用的人太多，或 key 无效。可以照常打字"
+REFUSED = "Speech recognition request was refused (quota exceeded, rate limit, or invalid key). Typing still works."
 
 
 def refused(error: str | None) -> bool:

@@ -350,7 +350,7 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
         # Prompt #2 sees solve output "42"; Prompt #3 sees recalled "9421"; Prompt #4 sees shell refused
         self.assertIn("42", seen_prompts[1])
         self.assertIn("9421", seen_prompts[2])
-        self.assertIn("未启用 shell", seen_prompts[3])
+        self.assertIn("shell is disabled", seen_prompts[3])
 
         # With allow_shell=True, shell runs and prompt mentions shell action
         f2 = self._make_front(allow_shell=True)
@@ -616,10 +616,10 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
 
         async def fake_drive_act(act):
             if act["type"] == "click":
-                return "点击 位置 (723, 430)", "已执行，但画面没有任何变化：可能它本来就是这个状态", True
+                return "Click point (723, 430)", "Executed, but screen did not change (target may already be active or click missed)", True
             if act["type"] == "type":
                 typed.append(act["text"])
-                return "输入", "已输入", False
+                return "Type", "Typed", False
             return "ok", "ok", False
 
         f._drive_act = fake_drive_act
@@ -1134,9 +1134,9 @@ class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
         front._perform = _fake_perform
         await front._drive_act({"type": "drag", "path": [[10, 20], [100, 120]]})
         self.assertEqual(len(sent_ops), 1)
-        self.assertTrue(sent_ops[0]["hold"])
-        await front._drive_act({"type": "drag", "path": [[10, 20], [100, 120]], "hold": False})
-        self.assertFalse(sent_ops[1]["hold"])
+        self.assertFalse(sent_ops[0]["hold"])
+        await front._drive_act({"type": "drag", "path": [[10, 20], [100, 120]], "hold": True})
+        self.assertTrue(sent_ops[1]["hold"])
 
     async def test_controller_worker_blocks_io_and_module_escapes(self):
         if not HAS_CV:

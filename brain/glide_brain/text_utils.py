@@ -192,11 +192,11 @@ def aloud(text: str, most: int = 110) -> str:
     out = ""
     for piece in parts:
         if out and len(out) + len(piece) > limit:
-            return out + (" The rest is in the bar." if english else "其余的在浮窗里。")
+            return out + (" The rest is in the bar." if english else " ...")
         if len(piece) > limit:
-            cut = max(piece.rfind(c, 0, limit) for c in "，、,:： ")
+            cut = max(piece.rfind(c, 0, limit) for c in ",:; ")
             return piece[: cut if cut > 20 else limit] + (
-                ". The rest is in the bar." if english else "。其余的在浮窗里。"
+                ". The rest is in the bar." if english else "..."
             )
         if not out:
             out = piece

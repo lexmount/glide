@@ -74,7 +74,7 @@ FOLDED_SNAPSHOT_TEXT = "[snapshot of an earlier turn omitted]"
 
 _UI_ROLES = ("heading ", "link ", "tab ", "cell ", "menuitem ", "button ", "combobox ", "option ")
 _ASR_HALLUCINATIONS = frozenset({
-    "thankyou", "thanksforwatching", "you", "bye", "subtitlesby", "谢谢观看", "请不吝点赞",
+    "thankyou", "thanksforwatching", "you", "bye", "subtitlesby",
 })
 
 
@@ -627,26 +627,16 @@ class RequirementLedger:
         return "\n".join(lines)
 
 
-PLANNER_EXECUTION_POLICY_EN = """
+PLANNER_EXECUTION_POLICY = """
 === FULL-DUPLEX EXECUTION DISCIPLINE ===
 - Follow the Active Requirement Ledger strictly. Before calling finish_task, verify EVERY active requirement (recipients, CC/BCC, exact values/text, attachments, archiving/folders, filters, assignees/milestones/labels, inserted + resumed tasks, no leftover superseded text, no unwanted duplicates).
 - VERBATIM DICTATION RULE: Whenever the user specifies wording for a comment, summary, email body/subject, issue title/body, branch name, or commit message, type ONLY the exact concise words dictated — never expand or embellish.
 - ASR AWARENESS: User speech comes from ASR and may have minor phonetic slips. Always resolve names, repos, emails, files, and labels against what is actually visible on the live page.
 - When a user corrects an earlier value/sentence, REPLACE/CLEAR the old text cleanly instead of appending onto it, and NEVER drop unchanged earlier requirements.
 - Issue ONE surgical browser/UI action per turn (or browser_fill_form for fields on the same form) so the user can redirect or stop at any moment. Verify fields before final Submit/Send.
-- Keep routine narration ultra-brief (3-8 words); speak clearly when answering questions, confirming stops, or reporting completion.
-- If the user asks a question while you work, answer accurately and truthfully ALOUD based ONLY on visibly confirmed state/action log, AND continue issuing the next tool call in the same response.
+- Keep routine narration ultra-brief (3-8 words) in the user's language; speak clearly when answering questions, confirming stops, or reporting completion.
+- If the user asks a question while you work, answer accurately and truthfully ALOUD in the user's language based ONLY on visibly confirmed state/action log, AND continue issuing the next tool call in the same response.
 - Never pause mid-task waiting for confirmation unless explicitly told to stop.
-"""
-
-PLANNER_EXECUTION_POLICY_ZH = """
-=== 全双工执行规范 ===
-- 严格遵循上方「Active Requirement Ledger」。调用 finish_task 前逐条核对全部当前生效要求（收件人、抄送、正文/数值、附件、归档、条件、指派人/里程碑/标签、插队与原任务恢复、无旧内容残留、无重复或误改无关数据）。
-- 原文听写原则：用户口述指定的评论、摘要、邮件、标题或提交信息，必须仅填写口述的精确简明文字，绝不擅自扩写。
-- ASR 语音容错：结合当前页面可见名称、仓库、邮箱、文件名与标签还原语音同音误差。
-- 用户中途修改要求时清除旧内容并替换，同时保留所有未修改的原要求。
-- 每轮只发出 1 个精准界面操作（同表单可用 browser_fill_form），以便用户随时打断或纠偏。
-- 中途提问必须依据实时页面与已成功操作日志如实口头回答，并在同轮继续发出下一个操作工具调用。
 """
 
 
@@ -872,7 +862,7 @@ class GlideDuplexSession:
                             accepted = bool(parsed_out.get("accepted"))
                     except (ValueError, TypeError):
                         pass
-                    if accepted or "Completion declaration recorded" in output or "完成声明已记录" in output:
+                    if accepted or "Completion declaration recorded" in output:
                         self._task_finished = True
                 elif tool_name:
                     self.ledger.record_action(tool_name, info.get("arguments", "{}"), ok, output)
@@ -1275,11 +1265,7 @@ class GlideDuplexSession:
             self._active_speech_segments.discard(item_id)
             self._sync_speech_gate()
             if not self._open_calls and self._active_resp_id is None:
-                clarify = (
-                    "刚才没完全听清，需要我停下还是继续？"
-                    if self.language == "zh"
-                    else "Sorry, I didn't quite catch that — should I stop or keep going?"
-                )
+                clarify = "Sorry, I didn't quite catch that — should I stop or keep going?"
                 rid = self._next_resp_id()
                 self._active_resp_id = rid
                 msg = {"role": "assistant", "content": clarify}
@@ -1304,8 +1290,8 @@ class GlideDuplexSession:
             return
 
         # If a non-STOP actionable utterance is still grammatically incomplete after VAD finalized
-        # (e.g. a long >1.15s mid-sentence hesitation pause like "把收件人改成..."), hold it briefly
-        # so the user's continuation merges cleanly instead of dispatching a half-finished change.
+        # (e.g. a long >1.15s mid-sentence hesitation pause), hold it briefly so the user's
+        # continuation merges cleanly instead of dispatching a half-finished change.
         if not verdict.complete and intent != "STOP" and not verdict.uncertain:
             self._incomplete_buf = text
             self._active_speech_segments.discard(item_id)
@@ -1441,7 +1427,7 @@ class GlideDuplexSession:
                 self._history.append(ph)
 
     def _build_planner_messages(self) -> list[dict[str, Any]]:
-        policy = PLANNER_EXECUTION_POLICY_ZH if self.language == "zh" else PLANNER_EXECUTION_POLICY_EN
+        policy = PLANNER_EXECUTION_POLICY
         ledger_txt = self.ledger.format_for_planner(self.language)
         messages: list[dict[str, Any]] = [{"role": "system", "content": f"{self.instructions}\n{policy}\n{ledger_txt}"}]
 
@@ -1497,18 +1483,14 @@ class GlideDuplexSession:
             if not self._stop_confirmed_since_stop:
                 self._stop_confirmed_since_stop = True
                 n_ok = self.ledger.total_succeeded_actions
-                if self.language == "zh":
-                    done_str = f"已完成 {n_ok} 步操作" if n_ok else "尚未改动内容"
-                    reply_text = f"好的，我已立刻停止操作。目前{done_str}，后续步骤已取消，等你下一步指示。"
-                else:
-                    done_str = (
-                        f"I completed {n_ok} step(s) so far"
-                        if n_ok
-                        else "no changes were submitted yet"
-                    )
-                    reply_text = f"Okay, I've stopped right away. {done_str}, and I won't continue further. Let me know what you'd like next."
+                done_str = (
+                    f"I completed {n_ok} step(s) so far"
+                    if n_ok
+                    else "no changes were submitted yet"
+                )
+                reply_text = f"Okay, I've stopped right away. {done_str}, and I won't continue further. Let me know what you'd like next."
             else:
-                reply_text = "我已停止，正在等待你的下一步指示。" if self.language == "zh" else "I'm stopped and waiting for your next instruction."
+                reply_text = "I'm stopped and waiting for your next instruction."
 
             msg = {"role": "assistant", "content": reply_text}
             self._history.append(msg)

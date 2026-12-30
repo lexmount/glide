@@ -16,7 +16,7 @@ struct PermissionsCard: View {
         let steps = model.steps, done = steps.filter(\.1).count, ready = model.ax && model.screen
         VStack(spacing: 12) {
             HStack {
-                Text(ready ? "可以用了" : "开始使用 Glide").font(.system(size: 20, weight: .bold))
+                Text(ready ? "Ready" : "Set Up Glide").font(.system(size: 20, weight: .bold))
                 Spacer()
                 if !model.misplaced {
                     Text("\(done) / \(steps.count)").font(.system(size: 12.5, weight: .bold)).monospacedDigit()
@@ -26,20 +26,20 @@ struct PermissionsCard: View {
             if model.misplaced {
                 moveFirst
             } else {
-                Text(model.reopening ? "正在重新打开 Glide，让权限生效…" : ready ? (done == steps.count ? "点浮条上的麦克风说话，或者打字，让 Glide 做事。" : "可以打字让 Glide 做事了。想说话，再开麦克风。")
-                     : "macOS 要你亲自允许下面几项，一项一项来。用 Glide 时，屏幕截图和你的语音会发送到在线 AI 服务。")
+                Text(model.reopening ? "Reopening Glide to apply permissions..." : ready ? (done == steps.count ? "Click the microphone on the bar to speak, or type a task for Glide." : "Typing tasks are ready. Enable Microphone to use voice.")
+                     : "macOS requires granting these permissions one by one. Screen captures and voice audio are sent to your configured AI endpoint.")
                     .font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.62)).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 ForEach(Array(steps.enumerated()), id: \.offset) { i, s in row(i + 1, s.0, s.1) }
             }
             HStack(spacing: 4) {
                 if model.asking != nil || (!ready && !model.misplaced && done > 0) {
-                    Text("已经允许了，这里却没变？").foregroundStyle(.white.opacity(0.5))
-                    Button("重新授权") { model.onResetPerms() }.buttonStyle(.plain).foregroundStyle(green)
-                        .help("清掉旧版 Glide 留下的授权，重新打开 Glide 再来一次")
+                    Text("Already enabled but still stuck?").foregroundStyle(.white.opacity(0.5))
+                    Button("Reset Permissions") { model.onResetPerms() }.buttonStyle(.plain).foregroundStyle(green)
+                        .help("Clear stale permission entries and reopen Glide")
                 }
                 Spacer()
-                Button(done == steps.count ? "完成" : ready ? "先不用语音" : "稍后") { onDone() }
+                Button(done == steps.count ? "Done" : ready ? "Skip Voice" : "Later") { onDone() }
                     .buttonStyle(Pill(fill: .white.opacity(0.13), ink: .white)).focusEffectDisabled()
             }
             .font(.system(size: 12)).padding(.top, 2)
@@ -56,10 +56,10 @@ struct PermissionsCard: View {
     private var moveFirst: some View {
         card(false) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("先把 Glide 放进“应用程序”").font(.system(size: 14.5, weight: .semibold))
-                Text("现在是直接从安装包或下载文件夹里打开的，这样授权留不住。请退出，把 Glide 拖进“应用程序”，再从那里打开。")
+                Text("Move Glide to Applications First").font(.system(size: 14.5, weight: .semibold))
+                Text("Glide is running from a disk image or Downloads, where macOS will not persist permissions. Quit, drag Glide into Applications, and reopen it from there.")
                     .font(.system(size: 12)).foregroundStyle(.white.opacity(0.62)).fixedSize(horizontal: false, vertical: true)
-                Button("退出 Glide") { NSApp.terminate(nil) }.buttonStyle(Pill(fill: lilac, ink: Color(red: 0.12, green: 0.11, blue: 0.29)))
+                Button("Quit Glide") { NSApp.terminate(nil) }.buttonStyle(Pill(fill: lilac, ink: Color(red: 0.12, green: 0.11, blue: 0.29)))
             }
         }
     }
@@ -83,7 +83,7 @@ struct PermissionsCard: View {
                         HStack(spacing: 7) {
                             Text("\(n). \(p.title)").font(.system(size: 14.5, weight: .semibold))
                             if p == .mic {
-                                Text("可选").font(.system(size: 10.5, weight: .semibold)).padding(.horizontal, 7).padding(.vertical, 2)
+                                Text("Optional").font(.system(size: 10.5, weight: .semibold)).padding(.horizontal, 7).padding(.vertical, 2)
                                     .foregroundStyle(.white.opacity(0.7)).background(.white.opacity(0.12), in: Capsule())
                             }
                         }
@@ -91,24 +91,24 @@ struct PermissionsCard: View {
                     }
                     Spacer(minLength: 6)
                     if on {
-                        Text("已开启").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(green)
+                        Text("Enabled").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(green)
                             .padding(.horizontal, 11).padding(.vertical, 5).background(green.opacity(0.18), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     } else if now {
-                        Button(model.asking == p ? "再打开一次" : "去开启") { model.onAsk(p) }
+                        Button(model.asking == p ? "Open Again" : "Enable") { model.onAsk(p) }
                             .buttonStyle(Pill(fill: lilac, ink: Color(red: 0.12, green: 0.11, blue: 0.29)))
-                            .accessibilityLabel("开启\(p.title)")
+                            .accessibilityLabel("Enable \(p.title)")
                     }
                 }
                 if now && model.asking == p && p == .ax && override {
                     VStack(alignment: .leading, spacing: 7) {
-                        howTo("1", "在“系统设置”这一页的左下角点“+”，从“最近请求”里选 Glide。没有就点“选取App…”，在“应用程序”里选它。")
-                        howTo("2", "选“覆盖系统保护”。如果直接弹出了窗口，从这一步开始。")
-                        howTo("3", "红色的几条逐条点“好”，再点“允许系统与App保护覆盖”。能操作电脑的 App 都会有这些提醒。")
+                        howTo("1", "Click '+' at the bottom-left of System Settings and pick Glide from Recent Requests (or Applications).")
+                        howTo("2", "Choose Override System Protection if prompted.")
+                        howTo("3", "Confirm each prompt and allow System & App Protection Override for desktop control.")
                     }
                 } else if now && model.asking == p && p != .mic {
                     HStack(spacing: 12) {
                         AppIcon().frame(width: 44, height: 44)
-                        Text("在“系统设置”的列表里，打开 Glide 右边的开关。\n列表里没有 Glide？把左边的图标拖进列表。")
+                        Text("Turn on the switch next to Glide in System Settings.\nMissing from the list? Drag the icon on the left into the list.")
                             .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8)).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -154,7 +154,7 @@ private struct AppIcon: NSViewRepresentable {
         v.image = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
         v.imageScaling = .scaleProportionallyUpOrDown
         v.unregisterDraggedTypes()
-        v.toolTip = "拖进“系统设置”的列表"
+        v.toolTip = "Drag into the System Settings list"
         return v
     }
 
@@ -164,12 +164,12 @@ private struct AppIcon: NSViewRepresentable {
 enum Permission {
     case ax, screen, mic
 
-    var title: String { switch self { case .ax: Permissions.byOverride ? "操作这台 Mac" : "辅助功能"; case .screen: "录屏"; case .mic: "麦克风" } }
+    var title: String { switch self { case .ax: Permissions.byOverride ? "Control This Mac" : "Accessibility"; case .screen: "Screen Recording"; case .mic: "Microphone" } }
     var why: String {
         switch self {
-        case .ax: Permissions.byOverride ? "点击和输入，系统里叫“系统与App保护覆盖”" : "点击和输入，替你操作电脑"
-        case .screen: "看屏幕上的内容，才知道该点哪里"
-        case .mic: "说话下指令，只打字可以跳过"
+        case .ax: Permissions.byOverride ? "Click and type via System & App Protection Override" : "Click and type to operate apps for you"
+        case .screen: "See screen content so Glide knows where to act"
+        case .mic: "Speak commands aloud (optional if typing only)"
         }
     }
     var icon: String { switch self { case .ax: "cursorarrow.click.2"; case .screen: "rectangle.dashed.badge.record"; case .mic: "mic.fill" } }
@@ -197,7 +197,7 @@ final class PermissionsWindow {
             host.sizingOptions = [.preferredContentSize]
             host.safeAreaRegions = []  // no room for a title bar that is not shown
             let w = NSWindow(contentViewController: host)
-            w.title = "Glide 权限"
+            w.title = "Glide Permissions"
             w.styleMask = [.titled, .closable, .fullSizeContentView]
             w.titleVisibility = .hidden
             w.titlebarAppearsTransparent = true

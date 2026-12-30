@@ -175,7 +175,7 @@ class GeminiLiveFront(RealtimeFront):
             cls = turn_v.interruption_kind
             if cls == "stop":
                 self.halt()
-                await self.hands.status("stopped", "已停止", self.steps)
+                await self.hands.status("stopped", "Stopped", self.steps)
                 return
             if cls != "ignore":
                 self.said = it

@@ -3,7 +3,7 @@ import QuartzCore
 
 /// On-screen annotations: rings and short labels drawn over everything,
 /// click-through, fading out after a few seconds. Used to show the user
-/// where something is ("圈出发送按钮", "教我怎么新建文档") without clicking.
+/// Highlights UI locations on screen without clicking (visual pointer/annotation).
 /// Coordinates are global screen points with the origin at the top left
 /// (the same space as accessibility and CGEvent).
 final class Marks {

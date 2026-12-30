@@ -12,7 +12,10 @@ Replaces the double-hop Realtime->Precise pipeline with one fast, zero-regex loo
 
 from __future__ import annotations
 
+import array
 import asyncio
+import collections
+import math
 import time
 
 from .agent import intent
@@ -41,6 +44,34 @@ class CaptionFront(RealtimeFront):
         self.lost: asyncio.TimerHandle | None = None
         self._speech_frozen = False
         self._frozen_task: asyncio.Task | None = None
+        self._midtask_q: asyncio.Queue[tuple[str, str, float, float | None]] = asyncio.Queue()
+        self._midtask_worker: asyncio.Task | None = None
+        # Rolling acoustic proximity tracker (16kHz PCM16 RMS) so distant office voices
+        # (-8..-20 dB quieter than the close-mic user) are cleanly rejected as BACKGROUND.
+        self._pcm_ring: collections.deque[float] = collections.deque(maxlen=25)
+        self._utt_rms: list[float] = []
+        self._fg_rms: float = 0.0
+        self._last_utt_rel_db: float | None = None
+
+    def _current_page_title(self) -> str:
+        app = str((self.obs or {}).get("app") or "").strip()
+        win = str((self.obs or {}).get("window") or "").strip()
+        if app and win and win.lower() != app.lower():
+            return f"{app} - {win}"
+        return app or win
+
+    def _clear_midtask_queue(self) -> None:
+        while not self._midtask_q.empty():
+            try:
+                self._midtask_q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    def halt(self) -> None:
+        self._clear_midtask_queue()
+        self._speech_frozen = False
+        self._audio_gate.set()
+        super().halt()
 
     async def _run(self) -> None:
         self.ws, self.t_connected = _NoSession(), float("inf")
@@ -68,7 +99,46 @@ class CaptionFront(RealtimeFront):
                 await self.hands.status("error", UNREACHABLE, [])
 
     def feed(self, pcm16k: bytes) -> None:
-        pass
+        if len(pcm16k) < 4:
+            return
+        n_samples = len(pcm16k) // 2
+        samples = array.array("h")
+        samples.frombytes(pcm16k[: n_samples * 2])
+        if not samples:
+            return
+        # Fast subsampled RMS (every 4th sample is plenty for 16 kHz loudness tracking).
+        sq = 0.0
+        cnt = 0
+        for s in samples[::4]:
+            sq += s * s
+            cnt += 1
+        rms = math.sqrt(sq / max(1, cnt)) / 32768.0
+        self._pcm_ring.append(rms)
+        if self.talking and rms > 0.004:
+            self._utt_rms.append(rms)
+
+    def _measure_utterance_rel_db(self) -> tuple[float | None, float]:
+        """Compute utterance speech RMS and relative dB vs calibrated foreground user."""
+        vals = [v for v in (self._utt_rms or list(self._pcm_ring)) if v > 0.004]
+        if not vals:
+            return None, 0.0
+        vals.sort()
+        # 75th percentile captures active speech peak without transient click spikes.
+        utt_rms = vals[int(0.75 * (len(vals) - 1))]
+        if self._fg_rms <= 0.0:
+            return None, utt_rms
+        rel_db = 20.0 * math.log10(max(utt_rms, 1e-6) / max(self._fg_rms, 1e-6))
+        return rel_db, utt_rms
+
+    def _update_fg_baseline(self, utt_rms: float) -> None:
+        if utt_rms <= 0.012:
+            return
+        if self._fg_rms <= 0.0:
+            self._fg_rms = utt_rms
+        else:
+            # Smooth EMA weighted toward foreground loudness without drifting down to distant talkers.
+            alpha = 0.25 if utt_rms >= self._fg_rms * 0.6 else 0.06
+            self._fg_rms = (1.0 - alpha) * self._fg_rms + alpha * utt_rms
 
     # -- turns ----------------------------------------------------------
 
@@ -76,6 +146,7 @@ class CaptionFront(RealtimeFront):
         if not self.talking:
             self.talking = True
             self.early_opened, self.so_far = set(), ""
+            self._utt_rms = [v for v in list(self._pcm_ring)[-8:] if v > 0.004]
             busy = bool(self.exec_task and not self.exec_task.done() and self.task_open and self.request)
             if busy:
                 # Full-duplex freeze-actuation-preserve-inference: immediately lock desktop
@@ -113,7 +184,7 @@ class CaptionFront(RealtimeFront):
             self.ahead = None
         if not await self._pick_up():
             self.task_open = False
-            await self.hands.status("idle", "常听中" if self.listening else "")
+            await self.hands.status("idle", "Listening" if self.listening else "")
 
     def partial(self, text: str) -> None:
         self._begin()
@@ -123,60 +194,87 @@ class CaptionFront(RealtimeFront):
     def heard(self, text: str) -> None:
         self._begin()
         self._end()
+        rel_db, utt_rms = self._measure_utterance_rel_db()
+        self._last_utt_rel_db = rel_db
+        self._last_utt_rms = utt_rms
         self.caption_at = time.perf_counter()
         self._speech_stopped()
         if self.last_said and is_echo(text, self.last_said):
             self.log(f"realtime: {text!r} is Glide's own voice, ignored")
             if self._speech_frozen:
-                self._speech_frozen = False
-                self._audio_gate.set()
+                if self._midtask_q.empty() and (not self._midtask_worker or self._midtask_worker.done()):
+                    self._speech_frozen = False
+                    self._audio_gate.set()
                 return
             self.exec_task = asyncio.create_task(self._not_for_us())
             return
 
         if self._speech_frozen:
-            if self._frozen_task and not self._frozen_task.done():
-                self._frozen_task.cancel()
-            self._frozen_task = asyncio.create_task(self._handle_midtask_speech(text.strip(), self.so_far, self.t_stop))
+            # NEVER cancel an in-flight mid-task classification when trailing background noise
+            # arrives: serialize in FIFO order so real user corrections are never dropped!
+            self._midtask_q.put_nowait((text.strip(), self.so_far, self.t_stop, rel_db))
+            if not self._midtask_worker or self._midtask_worker.done():
+                self._midtask_worker = asyncio.create_task(self._drain_midtask_queue())
+            self._frozen_task = self._midtask_worker
             return
 
         self.unjudged = True
         self._speech_taken()
 
-    async def _handle_midtask_speech(self, said: str, partial_hint: str, t_stop: float) -> None:
+    async def _drain_midtask_queue(self) -> None:
+        """Process queued mid-task utterances strictly in order without dropping user corrections."""
+        try:
+            while not self._midtask_q.empty():
+                said, partial_hint, t_stop, rel_db = self._midtask_q.get_nowait()
+                await self._handle_midtask_speech(said, partial_hint, t_stop, rel_db)
+        finally:
+            if self._midtask_q.empty() and self._speech_frozen:
+                self._speech_frozen = False
+                self._audio_gate.set()
+
+    async def _handle_midtask_speech(
+        self,
+        said: str,
+        partial_hint: str,
+        t_stop: float,
+        acoustic_rel_db: float | None = None,
+    ) -> None:
         """Classify ambient mid-task speech while desktop actuation stays safely frozen."""
         if not bare_alnum(said):
-            self._speech_frozen = False
-            self._audio_gate.set()
             return
-        past = "\n".join(f"- 用户：{p['request']} → {p['result']}" for p in self.past[-3:])
+        past = "\n".join(f"- User: {p['request']} -> {p['result']}" for p in self.past[-3:])
         verdict = await self._classify_utterance(
             said,
             active_task=self.request,
             recent_tasks=past,
             partial_hint=partial_hint,
             awaiting_answer=self.asked,
+            acoustic_rel_db=acoustic_rel_db,
         )
-        self.log(f"realtime: mid-task speech {said!r} -> {verdict.intent} (addr={verdict.addressed}, uncertain={verdict.uncertain})")
+        db_note = f", rel_db={acoustic_rel_db:.1f}" if acoustic_rel_db is not None else ""
+        self.log(
+            f"realtime: mid-task speech {said!r} -> {verdict.intent} "
+            f"(addr={verdict.addressed}, uncertain={verdict.uncertain}{db_note})"
+        )
 
         # 1. Ignored backchannel / side-talk / background -> instant zero-hiccup resume!
         if not verdict.addressed or verdict.intent in ("BACKCHANNEL", "SIDE_TALK", "BACKGROUND"):
-            self._speech_frozen = False
-            self._audio_gate.set()
             return
 
-        # 2. Uncertain classification -> never fabricate a fake STOP; keep safe and ask briefly.
+        if getattr(self, "_last_utt_rms", 0.0) > 0:
+            self._update_fg_baseline(self._last_utt_rms)
+
+        # 2. Uncertain classification -> never fabricate a fake STOP; keep safe.
         if verdict.uncertain or verdict.intent == "UNCERTAIN":
-            self._speech_frozen = False
-            self._audio_gate.set()
             return
 
         # 3. Confirmed STOP -> immediately cancel in-flight task and report stopped.
         if verdict.intent == "STOP":
+            self._clear_midtask_queue()
             self._speech_frozen = False
             self.halt()
             self._audio_gate.set()
-            await self.hands.status("stopped", "已停止", self.steps)
+            await self.hands.status("stopped", "Stopped", self.steps)
             return
 
         # 4. INSERT / QUESTION -> keep original task actuation FROZEN, answer the detour/question
@@ -194,13 +292,14 @@ class CaptionFront(RealtimeFront):
             answer = await self._answer_detour_now(said)
             if not answer:
                 self.log(f"realtime: detour answer unavailable for {said!r}; pausing task safely")
+                self._clear_midtask_queue()
                 self._speech_frozen = False
                 self.halt()
                 self._audio_gate.set()
-                await self.hands.status("stopped", "暂时没能回答你的插队问题，已暂停原任务避免误操作", self.steps)
+                await self.hands.status("stopped", "Could not answer detour question; paused task safely", self.steps)
                 return
             self.log(f"realtime: detour answered first ({verdict.intent}): {answer[:120]!r}")
-            self.notes.append(f"（已先口头回答用户插队问题「{said}」：{answer}；现在继续完成原任务）")
+            self.notes.append(f"(Answered detour question '{said}': {answer}; resuming original task)")
             await self.hands.status("done", answer, self.steps)
             asyncio.create_task(self.speak(answer))
             if same_q_no_work:
@@ -210,8 +309,9 @@ class CaptionFront(RealtimeFront):
                 return
             # Brief readable dwell so the user actually sees the detour answer before the next acting pill.
             await asyncio.sleep(0.35)
-            self._speech_frozen = False
-            self._audio_gate.set()
+            if self._midtask_q.empty():
+                self._speech_frozen = False
+                self._audio_gate.set()
             if (not self.exec_task or self.exec_task.done()) and self.task_open and self.request:
                 self.exec_task = asyncio.create_task(self._take_over(self.request))
             return
@@ -221,9 +321,13 @@ class CaptionFront(RealtimeFront):
         self._speech_frozen = False
         self.interrupt()
         self._audio_gate.set()
-        new_goal = said if verdict.intent == "SWITCH" else self._cut_into(old_req, said)
         self.said = said
-        await self._submit_text(new_goal, t_stop, show=said)
+        if verdict.intent == "SWITCH":
+            # Fast-route direct app/site switches without full vision roundtrips.
+            await self._route_and_submit(said, t_stop)
+            return
+        new_goal = self._cut_into(old_req, said)
+        await self._submit_text(new_goal, t_stop, show=said, by_voice=True)
 
     async def _answer_detour_now(self, question: str) -> str:
         """Fast single-turn visual+text answer for mid-task INSERT/QUESTION detours."""
@@ -291,6 +395,7 @@ class CaptionFront(RealtimeFront):
         recent_tasks: str = "",
         partial_hint: str = "",
         awaiting_answer: bool = False,
+        acoustic_rel_db: float | None = None,
     ) -> TurnVerdict:
         # Preserve monkeypatched `captions.intent` for legacy unit tests while giving
         # production full 11-way `TurnVerdict` (preserving INSERT, QUESTION, CORRECTION, etc.)!
@@ -316,6 +421,8 @@ class CaptionFront(RealtimeFront):
             recent_tasks=recent_tasks,
             last_spoken=self.last_said,
             partial_hint=partial_hint or self.so_far,
+            page_title=self._current_page_title(),
+            acoustic_rel_db=acoustic_rel_db,
             awaiting_answer=awaiting_answer,
         )
         self.log(f"realtime: {said!r} -> {verdict.intent} ({self.checker.last_ms:.0f} ms)")
@@ -332,6 +439,7 @@ class CaptionFront(RealtimeFront):
         front_app: str = "",
     ) -> TurnRoute:
         """Single-call unified voice classification + fast routing (cuts voice TTFA in half)."""
+        rel_db = getattr(self, "_last_utt_rel_db", None)
         if intent is not _DEFAULT_INTENT:
             verdict = await self._classify_utterance(
                 said,
@@ -339,6 +447,7 @@ class CaptionFront(RealtimeFront):
                 recent_tasks=recent_tasks,
                 partial_hint=partial_hint,
                 awaiting_answer=awaiting_answer,
+                acoustic_rel_db=rel_db,
             )
             return TurnRoute(verdict, FastRoute("plan"))
         res = await self.semantic_gate.classify_and_route(
@@ -347,10 +456,14 @@ class CaptionFront(RealtimeFront):
             recent_tasks=recent_tasks,
             last_spoken=self.last_said,
             partial_hint=partial_hint or self.so_far,
+            page_title=self._current_page_title(),
+            acoustic_rel_db=rel_db,
             awaiting_answer=awaiting_answer,
             installed_apps=self.installed,
             front_app=front_app,
         )
+        if res.verdict.addressed and res.verdict.intent in ("COMMAND", "QUESTION", "SWITCH") and getattr(self, "_last_utt_rms", 0.0) > 0:
+            self._update_fg_baseline(self._last_utt_rms)
         self.log(f"realtime: voice unified {said!r} -> {res.verdict.intent}/{res.route.mode} ({self.checker.last_ms:.0f} ms)")
         return res
 
@@ -363,7 +476,7 @@ class CaptionFront(RealtimeFront):
                 kind = pre[1].legacy_kind
             else:
                 doing = (self.set_aside or {}).get("request")
-                past = "\n".join(f"- 用户：{p['request']} → {p['result']}" for p in self.past[-3:])
+                past = "\n".join(f"- User: {p['request']} -> {p['result']}" for p in self.past[-3:])
                 verdict = await self._classify_utterance(
                     self.said or self.request,
                     active_task=str(doing or ""),
@@ -374,7 +487,7 @@ class CaptionFront(RealtimeFront):
                 kind = verdict.legacy_kind
             if kind == "stop":
                 self.halt()
-                await self.hands.status("stopped", "已停止", self.steps)
+                await self.hands.status("stopped", "Stopped", self.steps)
                 return
             if kind == "chat":
                 await self._not_for_us()

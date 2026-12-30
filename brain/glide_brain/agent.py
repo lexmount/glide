@@ -51,35 +51,36 @@ def fmt_obs(obs: dict, shot: dict | None = None, limit_chars: int = 9000, scaled
     kx, ky = (k * shot["width"] / 1000, k * shot["height"] / 1000) if shot and scaled else (k, k)
     ox, oy = (shot["origin_x"], shot["origin_y"]) if shot else (0, 0)
     now = time.localtime()
+    weekdays = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
     lines = [
-        f"现在是 {time.strftime('%Y-%m-%d %H:%M', now)}，星期{'一二三四五六日'[now.tm_wday]}",
-        f"最前面的 App：{obs.get('app')}（{obs.get('bundle')}） 窗口：{obs.get('window') or '-'}",
-        "正在运行：" + "、".join(obs.get("apps", [])[:30]),
-        "元素清单（编号 角色 名称 [当前值] @中心坐标）：",
+        f"Time: {time.strftime('%Y-%m-%d %H:%M', now)} ({weekdays[now.tm_wday]})",
+        f"Front app: {obs.get('app')} ({obs.get('bundle')}) | Window: {obs.get('window') or '-'}",
+        "Running apps: " + ", ".join(obs.get("apps", [])[:30]),
+        "Elements (id role name [value] @center):",
     ]
     used = 0
     web_page = any(e.get("web") for e in obs.get("elements", []))
     if web_page:
-        lines[-1] += "  标“App界面”的是浏览器/App 自己的按钮（后退、地址栏、标签页等），其余在网页内容里"
+        lines[-1] += "  [AppChrome] marks browser/app chrome controls; remaining items are inside page content."
     below = False
     for e in obs.get("elements", []):
         if e.get("off") and not below:
             below = True
-            lines.append("—— 下面这些在可视区域外（要滚动才看得到），可以直接按编号操作，会自动滚过去 ——")
-        s = f"[{e['id']}] {'App界面 ' if web_page and not e.get('web') else ''}{e['role']} {json.dumps(e.get('name', ''), ensure_ascii=False)}"
+            lines.append("-- Offscreen elements below (operating by id auto-scrolls to them) --")
+        s = f"[{e['id']}] {'[AppChrome] ' if web_page and not e.get('web') else ''}{e['role']} {json.dumps(e.get('name', ''), ensure_ascii=False)}"
         if e.get("state"):
             s += f" ({e['state']})"
         if e.get("value"):
-            s += f" 值={json.dumps(e['value'], ensure_ascii=False)}"
+            s += f" value={json.dumps(e['value'], ensure_ascii=False)}"
         if not e.get("off"):
             s += f" @{round((e['x'] - ox) / kx)},{round((e['y'] - oy) / ky)}"
         used += len(s)
         if used > limit_chars:
-            lines.append(f"…（还有 {len(obs['elements']) - e['id'] + 1} 个元素未列出）")
+            lines.append(f"... ({len(obs['elements']) - e['id'] + 1} more elements omitted)")
             break
         lines.append(s)
     if not obs.get("elements"):
-        lines.append("（没有读到元素，看截图用 click 坐标操作）" if shot else "（没有读到元素，需要的话用 look 看截图）")
+        lines.append("(No accessibility elements read; use screenshot pixel coordinates)" if shot else "(No accessibility elements read; call look to inspect screenshot)")
     return "\n".join(lines)
 
 
@@ -87,29 +88,31 @@ def describe(a: dict, obs: dict) -> str:
     names = {e["id"]: e.get("name", "") for e in obs.get("elements", [])}
     op = a.get("op")
     if op == "open":
-        return f"打开 {a.get('app')}"
+        return f"Open {a.get('app')}"
     if op in ("press", "right", "click", "double"):
-        verb = {"right": "右键", "double": "双击"}.get(op, "点击")
-        return f"{verb} {a.get('name_hint') or names.get(a.get('id')) or a.get('id') or '屏幕上的位置'}"
+        verb = {"right": "Right-click", "double": "Double-click"}.get(op, "Click")
+        return f"{verb} {a.get('name_hint') or names.get(a.get('id')) or a.get('id') or 'screen point'}"
     if op == "type":
         t = a.get("text", "")
-        return f"输入「{t[:24]}{'…' if len(t) > 24 else ''}」" + ("并回车" if a.get("enter") else "")
+        return f"Type '{t[:24]}{'...' if len(t) > 24 else ''}'" + (" + Enter" if a.get("enter") else "")
     if op == "key":
-        return f"按 {a.get('combo')}" + (f" ×{a['times']}" if a.get("times", 1) > 1 else "")
+        return f"Key {a.get('combo')}" + (f" x{a['times']}" if a.get("times", 1) > 1 else "")
     if op == "select":
-        return f"选中 {names.get(a.get('id')) or '文字'}"
+        return f"Select {names.get(a.get('id')) or 'text'}"
     if op == "mark":
-        return f"圈出 {names.get(a.get('id'), a.get('text') or '位置')}"
+        return f"Highlight {names.get(a.get('id'), a.get('text') or 'location')}"
     if op == "hover":
-        return f"指向 {names.get(a.get('id')) or a.get('name_hint') or ''}"
+        return f"Hover {names.get(a.get('id')) or a.get('name_hint') or ''}"
     if op == "drag":
-        return "拖动"
+        return "Drag"
     if op == "scroll":
-        return f"向{'上' if (a.get('dy') or 0) > 0 else '下'}滚 {abs(int(a.get('dy') or 0))} 行"
+        return f"Scroll {'up' if (a.get('dy') or 0) > 0 else 'down'} {abs(int(a.get('dy') or 0))}"
     if op == "release":
-        return "松手"
+        return "Release"
     if op == "capture_window":
-        return f"截取 {a.get('app')} 窗口"
+        return f"Capture {a.get('app')} window"
+    if op == "paste_image":
+        return "Paste graphic"
     return op or "?"
 
 
@@ -180,9 +183,9 @@ class Agent:
         t_start = time.perf_counter()
         try:
             health = await self.hands.call("/health")
-            missing = [n for k, n in (("ax", "辅助功能"), ("screen", "屏幕录制")) if not health.get(k)]
+            missing = [n for k, n in (("ax", "Accessibility"), ("screen", "Screen Recording")) if not health.get(k)]
             if not health.get("ax"):
-                msg = "Glide 缺少权限：" + "、".join(missing) + "。请在 系统设置 → 隐私与安全性 里打开，然后重开 Glide"
+                msg = "Glide lacks permissions: " + ", ".join(missing) + ". Enable them in System Settings -> Privacy & Security, then reopen Glide."
                 rec["result"] = msg
                 await self.hands.status("error", msg, [])
                 return msg
@@ -198,7 +201,7 @@ class Agent:
                 shot = obs.get("screenshot") if with_shot else None
                 if with_shot and not shot:
                     if want_look:
-                        raise RuntimeError("截不了屏（屏幕录制权限没开？）" + str(obs.get("screenshot_error", ""))[:80])
+                        raise RuntimeError("Screen capture failed (check Screen Recording permission): " + str(obs.get("screenshot_error", ""))[:80])
                     self.log(f"screenshot failed, element list only: {str(obs.get('screenshot_error', ''))[:120]}")
                 user = [
                     f"Task: {task}",
@@ -230,7 +233,7 @@ class Agent:
                     if op == "look":
                         looks += 1
                         if looks > 3:
-                            raise RuntimeError("连续看了几次屏幕仍找不到办法")
+                            raise RuntimeError("Repeated visual looks without actionable progress")
                         want_look = True
                         continue
                     if op == "click" and a.get("double"):
@@ -242,19 +245,19 @@ class Agent:
                     label = describe(a, obs)
                     await self.hands.status("acting", reply.get("plan") or task, rec["steps"] + [label])
                     r = await self.hands.act(a)
-                    rec["steps"].append(label + ("" if r.get("ok") else f"（失败：{r.get('error')}）"))
-                    feedback.append(label + (" 成功" if r.get("ok") else f" 失败：{r.get('error')}"))
+                    rec["steps"].append(label + ("" if r.get("ok") else f" (failed: {r.get('error')})"))
+                    feedback.append(label + (" ok" if r.get("ok") else f" failed: {r.get('error')}"))
                     if not r.get("ok"):
                         break
                     await asyncio.sleep(0.08 if op in ("type", "key") else 0.15 if op != "open" else 0.35)
-                turns.append({"feedback": "；".join(feedback) or "（没有动作）"})
+                turns.append({"feedback": "; ".join(feedback) or "(no action)"})
                 if reply.get("done") and not rec["steps"] and not (reply.get("say") or "").strip():
                     self.history.remove(rec)
                     self.log("not a command, ignored")
                     await self.hands.status("idle", "")
                     return ""
                 if reply.get("done"):
-                    say = reply.get("say") or "完成了"
+                    say = reply.get("say") or "Done"
                     rec["result"] = say
                     secs = time.perf_counter() - t_start
                     self.log(f"done in {secs:.1f} s, {step + 1} step(s): {say}")
@@ -262,14 +265,14 @@ class Agent:
                     if self.cfg.get("speak"):
                         subprocess.Popen(["/usr/bin/say", "--", say])
                     return say
-            rec["result"] = "步数用完，没有完成"
+            rec["result"] = "Step limit reached before completion"
             await self.hands.status("error", rec["result"], rec["steps"])
             return rec["result"]
         except asyncio.CancelledError:
-            rec["result"] = "被用户打断"
+            rec["result"] = "Interrupted by user"
             raise
         except Exception as exc:  # noqa: BLE001
-            rec["result"] = f"出错：{exc}"[:200]
+            rec["result"] = f"Error: {exc}"[:200]
             self.log(f"error: {exc}")
             await self.hands.status("error", rec["result"], rec["steps"])
             return rec["result"]

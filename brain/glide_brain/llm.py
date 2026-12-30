@@ -66,6 +66,8 @@ class LLM:
             min_r = 2200 if eff == "high" else 1600
             limit = {"max_tokens": max(max_tokens, min_r) if needs_headroom else max_tokens}
         body = {"model": self.spec["model"], "messages": messages, **limit, **extra}
+        if self.spec.get("json_mode", True) and "response_format" not in body:
+            body["response_format"] = {"type": "json_object"}
         last_err = ""
         for _ in range(2):
             r = await self.http.post(
@@ -73,6 +75,9 @@ class LLM:
                 json=body,
                 headers={"Authorization": f"Bearer {self.key}"},
             )
+            if r.status_code == 400 and "response_format" in body:
+                body = {k: v for k, v in body.items() if k != "response_format"}
+                continue
             if r.status_code != 200:
                 last_err = f"HTTP {r.status_code}: {r.text[:200]}"
                 if r.status_code < 500:
@@ -152,7 +157,7 @@ class LLM:
         image: str | None,
         max_tokens: int = 1500,
         effort: str | None = None,
-        late_s: float = 3.2,
+        late_s: float = 5.5,
         before: str | None = None,
         extra_images: list[str] | None = None,
     ) -> dict:
@@ -199,6 +204,8 @@ class LLM:
                 **extra,
                 **harder,
             }
+            if self.spec.get("json_mode", True) and "response_format" not in body:
+                body["response_format"] = {"type": "json_object"}
         errs: list[str] = []
         self.last_note = ""
         self.unsent.clear()
@@ -233,11 +240,13 @@ class LLM:
                         return obj
                     errs.append(f"{err[:200]} after {(time.perf_counter() - t0) * 1000:.0f} ms")
                     if fatal:
+                        if "HTTP 400" in err and "response_format" in body:
+                            body = {k: v for k, v in body.items() if k != "response_format"}
+                            plain = {k: v for k, v in plain.items() if k != "response_format"}
+                            continue
                         raise RuntimeError(f"{self.spec['model']}: {err}")
-                    if err.startswith(("thinks aloud", "no JSON")) and self.spec.get("think_extra"):
-                        body = {**plain, **self.spec["think_extra"], "max_tokens": max(max_tokens, 6000)}
-                    elif err.startswith(("thinks aloud", "no JSON")):
-                        nudge = '\n\nIMPORTANT: Reply ONLY with a single raw JSON object {"actions": [...]}. No prose or markdown.'
+                    if err.startswith(("thinks aloud", "no JSON")):
+                        nudge = '\n\nIMPORTANT: Reply ONLY with a single raw JSON object {"actions": [...]}. No XML, DSML, prose, or markdown.'
                         if "input" in body and body["input"]:
                             inp = [dict(body["input"][0])]
                             c0 = list(inp[0].get("content") or [])
@@ -246,11 +255,16 @@ class LLM:
                                 inp[0]["content"] = c0
                                 body = {**body, "input": inp}
                         elif "messages" in body:
-                            body = {**plain, "messages": [*plain["messages"], {"role": "user", "content": nudge.strip()}]}
+                            base_body = (
+                                {**plain, **self.spec["think_extra"], "max_tokens": max(max_tokens, 6000)}
+                                if self.spec.get("think_extra") and not err.startswith("no JSON")
+                                else dict(plain)
+                            )
+                            body = {**base_body, "messages": [*plain["messages"], {"role": "user", "content": nudge.strip()}]}
                     elif err == TOO_LONG:
                         body = {
                             **plain,
-                            "messages": [*plain["messages"], {"role": "user", "content": "不要再推理了，现在就只回复 JSON，给出最有把握的下一步。"}],
+                            "messages": [*plain["messages"], {"role": "user", "content": "Stop reasoning and reply now with ONLY the JSON action plan."}],
                         }
                 if not tries and sent < 4:
                     await asyncio.sleep(1.0 * (sent - 1) if sent > 1 else 0.35)
@@ -313,7 +327,10 @@ class LLM:
                     kind = e.get("type")
                     if "messages" in body:
                         usage = e.get("usage") or usage
-                        piece = ((e.get("choices") or [{}])[0].get("delta") or {}).get("content")
+                        delta = (e.get("choices") or [{}])[0].get("delta") or {}
+                        if delta.get("reasoning_content"):
+                            started.set()
+                        piece = delta.get("content")
                         if piece:
                             out += piece
                             started.set()
@@ -410,4 +427,52 @@ def parse_json(text: str) -> dict | None:
                 return obj
         except ValueError:
             continue
+
+    dsml_acts = _extract_dsml_actions(cleaned)
+    if dsml_acts:
+        return {"actions": dsml_acts}
     return None
+
+
+def _extract_dsml_actions(text: str) -> list[dict]:
+    """Recover actions if a DeepSeek endpoint leaks `<｜DSML｜ invoke>` markup instead of JSON (zero regex)."""
+    if "invoke name=" not in text:
+        return []
+    acts: list[dict] = []
+    pos = 0
+    while True:
+        inv = text.find("invoke name=\"", pos)
+        if inv < 0:
+            break
+        name_start = inv + len("invoke name=\"")
+        name_end = text.find("\"", name_start)
+        if name_end < 0:
+            break
+        name = text[name_start:name_end].strip()
+        close = text.find("invoke>", name_end)
+        block = text[name_end:close] if close >= 0 else text[name_end:]
+        act: dict = {"type": name}
+        ppos = 0
+        while True:
+            pidx = block.find("parameter name=\"", ppos)
+            if pidx < 0:
+                break
+            kstart = pidx + len("parameter name=\"")
+            kend = block.find("\"", kstart)
+            if kend < 0:
+                break
+            key = block[kstart:kend].strip()
+            gt = block.find(">", kend)
+            if gt < 0:
+                break
+            val_end = block.find("<", gt + 1)
+            raw_val = (block[gt + 1 : val_end] if val_end >= 0 else block[gt + 1 :]).strip()
+            try:
+                act[key] = json.loads(raw_val)
+            except ValueError:
+                act[key] = raw_val
+            ppos = val_end if val_end >= 0 else len(block)
+        if name:
+            acts.append(act)
+        pos = close + len("invoke>") if close >= 0 else len(text)
+    return acts

@@ -208,8 +208,8 @@ final class Overlay: NSObject, NSTextFieldDelegate {
     static let W: CGFloat = 500
     static let H: CGFloat = 56
     static let titles: [String: String] = [
-        "listening": "正在聆听", "thinking": "正在思考", "acting": "正在操作", "done": "完成",
-        "error": "出错了", "stopped": "已停止", "idle": "Glide",
+        "listening": "Listening", "thinking": "Thinking", "acting": "Acting", "done": "Done",
+        "error": "Error", "stopped": "Stopped", "idle": "Glide",
     ]
 
     private let panel: BarPanel
@@ -414,29 +414,29 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         input.isHidden = !idle
         stateLabel.isHidden = idle
         textLabel.isHidden = idle
-        stateLabel.stringValue = (Self.titles[state] ?? state) + (steps.isEmpty ? "" : " · 第 \(steps.count) 步")
+        stateLabel.stringValue = (Self.titles[state] ?? state) + (steps.isEmpty ? "" : " · Step \(steps.count)")
         let waiting = !note.isEmpty && ["listening", "thinking", "acting"].contains(state)
         if waiting { stateLabel.stringValue += " · " + note }
         stateLabel.textColor = waiting ? rgb(0xFBBF24) : NSColor(white: 1, alpha: 0.55)
-        textLabel.stringValue = text.isEmpty ? "…" : text
+        textLabel.stringValue = text.isEmpty ? "..." : text
         input.placeholderAttributedString = NSAttributedString(
-            string: listening ? (note.isEmpty ? "一直在听，直接说话…" : note) : voice ? "点麦克风说话，或在这里输入" : "输入指令",
+            string: listening ? (note.isEmpty ? "Always listening — speak anytime..." : note) : voice ? "Click mic to speak, or type here" : "Type a command",
             attributes: [.foregroundColor: NSColor(white: 1, alpha: 0.4), .font: NSFont.systemFont(ofSize: 14)])
         orb.setState(idle && listening ? "armed" : (idle ? "idle" : state))
 
         let hasDetail = !steps.isEmpty || (["done", "error"].contains(state) && text.count > 26)
         chip.isHidden = !hasDetail
-        let chipTitle = cardOpen ? "收起" : (steps.isEmpty ? "详情" : "\(steps.count) 步")
+        let chipTitle = cardOpen ? "Hide" : (steps.isEmpty ? "Details" : "\(steps.count) step\(steps.count == 1 ? "" : "s")")
         style(chip, title: chipTitle, size: 12, color: NSColor(white: 1, alpha: 0.8), bg: NSColor(white: 1, alpha: 0.1))
 
         if listening {
-            mic.look("pause.fill", rgb(0xFB7185), rgb(0xE11D48), tip: "暂停，不再听")
+            mic.look("pause.fill", rgb(0xFB7185), rgb(0xE11D48), tip: "Pause always-on listening")
         } else if talking {
-            mic.look("stop.fill", rgb(0xFB7185), rgb(0xE11D48), tip: "说完了")
+            mic.look("stop.fill", rgb(0xFB7185), rgb(0xE11D48), tip: "Finish speaking")
         } else if !voice {
-            mic.look("mic.slash.fill", NSColor(white: 1, alpha: 0.1), NSColor(white: 1, alpha: 0.1), ink: NSColor(white: 1, alpha: 0.45), tip: "语音未配置")
+            mic.look("mic.slash.fill", NSColor(white: 1, alpha: 0.1), NSColor(white: 1, alpha: 0.1), ink: NSColor(white: 1, alpha: 0.45), tip: "Voice not configured")
         } else {
-            mic.look("mic.fill", rgb(0x6C9BFF), rgb(0x7A55F7), tip: "点一下说话，说完自动开始（也可以按住右 Option 说）")
+            mic.look("mic.fill", rgb(0x6C9BFF), rgb(0x7A55F7), tip: "Click to speak, or hold Right Option")
         }
 
         let body = NSMutableAttributedString()
@@ -495,19 +495,19 @@ final class Overlay: NSObject, NSTextFieldDelegate {
     @objc private func showMenu() {
         let m = NSMenu()
         if voice {
-            let l = NSMenuItem(title: "一直听着（适合安静的地方）", action: #selector(toggleListen), keyEquivalent: "")
+            let l = NSMenuItem(title: "Always Listening", action: #selector(toggleListen), keyEquivalent: "")
             l.target = self
             l.state = listening ? .on : .off
             m.addItem(l)
             m.addItem(.separator())
         }
-        for (title, sel) in [("设置…", #selector(menuSettings)), ("权限…", #selector(menuPerms)), ("隐藏浮条（菜单栏 ◉ 可再打开）", #selector(menuHide))] {
+        for (title, sel) in [("Settings...", #selector(menuSettings)), ("Permissions...", #selector(menuPerms)), ("Hide Bar", #selector(menuHide))] {
             let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
             i.target = self
             m.addItem(i)
         }
         m.addItem(.separator())
-        let q = NSMenuItem(title: "退出 Glide", action: #selector(menuQuit), keyEquivalent: "")
+        let q = NSMenuItem(title: "Quit Glide", action: #selector(menuQuit), keyEquivalent: "")
         q.target = self
         m.addItem(q)
         m.popUp(positioning: nil, at: NSPoint(x: 0, y: more.bounds.height + 4), in: more)

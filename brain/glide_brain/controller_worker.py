@@ -1552,7 +1552,6 @@ def main() -> int:
 
     import functools
     import itertools
-    import re
     import statistics
     import types
 
@@ -1589,7 +1588,6 @@ def main() -> int:
     safe_heapq = _ns(heapq, ("heappush", "heappop", "heappushpop", "heapify", "heapreplace", "merge", "nlargest", "nsmallest"))
     safe_itertools = _ns(itertools, [k for k in dir(itertools) if not k.startswith("_")])
     safe_functools = _ns(functools, ("lru_cache", "cache", "reduce", "partial", "cmp_to_key"))
-    safe_re = _ns(re, ("search", "match", "fullmatch", "findall", "finditer", "sub", "subn", "split", "compile", "escape", "I", "M", "S", "X", "IGNORECASE", "MULTILINE", "DOTALL"))
     safe_json = _ns(json, ("loads", "dumps"))
     safe_statistics = _ns(statistics, ("mean", "fmean", "median", "median_low", "median_high", "mode", "multimode", "pstdev", "pvariance", "stdev", "variance", "quantiles"))
     safe_np = _SafeModuleProxy(np, "numpy") if np is not None else None
@@ -1602,7 +1600,6 @@ def main() -> int:
         "heapq": safe_heapq,
         "itertools": safe_itertools,
         "functools": safe_functools,
-        "re": safe_re,
         "json": safe_json,
         "statistics": safe_statistics,
         **({"numpy": safe_np, "np": safe_np} if safe_np is not None else {}),
@@ -1643,7 +1640,6 @@ def main() -> int:
         "heapq": safe_heapq,
         "itertools": safe_itertools,
         "functools": safe_functools,
-        "re": safe_re,
         "json": safe_json,
         "statistics": safe_statistics,
     }
