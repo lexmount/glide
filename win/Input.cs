@@ -70,7 +70,7 @@ static class Input
     }
 
     static readonly Dictionary<string, ushort> Keys = new() {
-        ["return"] = 0x0D, ["enter"] = 0x0D, ["tab"] = 0x09, ["space"] = 0x20, ["delete"] = 0x08, ["backspace"] = 0x08, ["forwarddelete"] = 0x2E, ["del"] = 0x2E,
+        ["return"] = 0x0D, ["enter"] = 0x0D, ["tab"] = 0x09, ["space"] = 0x20, ["delete"] = 0x2E, ["backspace"] = 0x08, ["forwarddelete"] = 0x2E, ["del"] = 0x2E,
         ["esc"] = 0x1B, ["escape"] = 0x1B, ["left"] = 0x25, ["up"] = 0x26, ["right"] = 0x27, ["down"] = 0x28, ["home"] = 0x24, ["end"] = 0x23,
         ["pageup"] = 0x21, ["pagedown"] = 0x22, ["insert"] = 0x2D, ["apps"] = 0x5D };
     static readonly Dictionary<string, ushort> Mods = new() {

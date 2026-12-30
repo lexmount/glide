@@ -1042,8 +1042,12 @@ class RealtimeFront:
         ok = bool(r.get("ok"))
         if ok and op["op"] == "open" and r.get("pid"):
             self.work_pid = int(r["pid"])
-        elif ok and (op["op"] in ("press", "click", "double", "right") or config.WINDOWS and "win" in str(op.get("combo", "")).lower().split("+")):
-            await self._follow_front()  # a deliberate click may bring another app forward
+        # A deliberate click may bring another app forward; on Windows so may the Windows key and Return.
+        keys = str(op.get("combo") or "").lower().split("+")
+        brings = ok and (op["op"] in ("press", "click", "double", "right")
+                         or config.WINDOWS and bool(op.get("enter") or {"win", "enter", "return"} & set(keys)))
+        if brings:
+            await self._follow_front()
         self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
         if not ok:
             self.notes.append(f"{label}：失败，{r.get('error')}")
@@ -1056,6 +1060,8 @@ class RealtimeFront:
             await self._settle(2.5, close=True)  # it glides to a stop, maybe in a small box
         elif op["op"] not in ("type", "mark", "capture_window") and op.get("combo") not in ("esc", "escape"):
             await self._settle(0.8)
+        if brings and config.WINDOWS:  # it takes a moment there
+            await self._follow_front()
         self.faint = False
         if before and op["op"] in ("click", "press", "double", "right", "key", "scroll"):
             pointed = op["op"] not in ("key", "scroll")

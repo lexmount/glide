@@ -55,6 +55,12 @@ sealed class Bar : Window
         return new() { Content = s, FontSize = size, Foreground = Ink(0.8), Background = Brushes.Transparent, BorderThickness = new(0), Focusable = false, Cursor = Cursors.Hand, Template = new ControlTemplate(typeof(Button)) { VisualTree = f } };
     }
 
+    static Bar()  // menus and tips are windows of their own, and no more part of the screen than the bar is
+    {
+        void Unseen(object s, RoutedEventArgs _) { if (PresentationSource.FromVisual((Visual)s) is HwndSource h) SetWindowDisplayAffinity(h.Handle, 0x11); }
+        EventManager.RegisterClassHandler(typeof(ContextMenu), ContextMenu.OpenedEvent, new RoutedEventHandler(Unseen)); EventManager.RegisterClassHandler(typeof(System.Windows.Controls.ToolTip), System.Windows.Controls.ToolTip.OpenedEvent, new RoutedEventHandler(Unseen));
+    }
+
     public Bar()
     {
         Title = "Glide"; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; AllowsTransparency = true; Background = Brushes.Transparent; Topmost = true; ShowInTaskbar = false; ShowActivated = false;
@@ -125,6 +131,8 @@ sealed class Bar : Window
         var m = new ContextMenu { PlacementTarget = more, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
         void Item(string s, Action f, bool on = false) { var i = new MenuItem { Header = s, IsChecked = on }; i.Click += (_, _) => f(); m.Items.Add(i); }
         if (voice) { Item("一直听着（适合安静的地方）", () => OnListen(), listening); m.Items.Add(new Separator()); }
+        // Only a menu of the front window closes by itself when the user clicks elsewhere.
+        Remember(); Activate(); m.Closed += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.Background, () => { if (Native.GetForegroundWindow() == new WindowInteropHelper(this).Handle) GiveBack(); });
         Item("设置…", () => OnSettings()); Item("隐藏浮条（再打开一次 Glide 就回来）", Hide); m.Items.Add(new Separator()); Item("退出 Glide", () => OnQuit()); m.IsOpen = true;
     }
 
