@@ -64,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        quitOthers()
         startServer()
         writeSession()
         startBrain()
@@ -320,6 +321,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: HTTP for the brain
+
+    /// One opened from the disk image may still be running: two cannot share the port.
+    func quitOthers() {
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0.processIdentifier != getpid() }
+        others.forEach { $0.terminate() }
+        let until = Date().addingTimeInterval(3)
+        while others.contains(where: { !$0.isTerminated }) && Date() < until { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
+        others.filter { !$0.isTerminated }.forEach { $0.forceTerminate() }
+    }
 
     func startServer() {
         do {
@@ -760,13 +770,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openPermissions() { permissions.show() }
 
-    /// At the start: the card if something is missing, or if it was open before
-    /// Glide opened itself again.
+    /// At the start: the card if something is missing, or until the user has been
+    /// through it once (macOS may open Glide again in the middle).
     func startPermissions() {
         let d = UserDefaults.standard, again = Date().timeIntervalSince1970 - d.double(forKey: "glide.reopened") < 20
-        Permissions.forgetOtherSigner(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess())
-        if !mayWork || again { openPermissions() }
-        if !mayWork && !again { awaitPermissions() }  // (opening once more did not help: not in circles)
+        let cleared = d.bool(forKey: "glide.permissions.cleared")  // by "重新授权", just now
+        d.removeObject(forKey: "glide.permissions.cleared")
+        permissions.onClosed = { d.set(true, forKey: "glide.permissions.seen") }
+        if !Permissions.misplaced { Permissions.forgetOtherSigner(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess()) }
+        settings.model.look()
+        if !mayWork || again || settings.model.step != nil && !d.bool(forKey: "glide.permissions.seen") { openPermissions() }
+        if !mayWork && (!again || cleared) { awaitPermissions() }  // (opening once more did not help: not in circles)
+        if cleared, let p = settings.model.step { permissions.ask(p) }
     }
 
     /// Both permissions only work fully in a process started with them: when the
@@ -793,10 +808,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { try? p.run(); self.quit() }
     }
 
+    /// Start over with what is missing. Only a new process can ask macOS again.
     func resetPerms() {
         Permissions.forgetStale(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess())
-        permissions.forget()
-        for p in [Permission.ax, .screen] where p == .ax ? !AXIsProcessTrusted() : !CGPreflightScreenCaptureAccess() { permissions.ask(p) }
+        UserDefaults.standard.set(true, forKey: "glide.permissions.cleared")
+        reopen()
     }
 
     /// Whether the microphone may be used; if not, ask for it or show where to.
@@ -810,7 +826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func give(_ task: String) {
         guard mayWork else {
-            overlay.show(state: "error", text: "先打开辅助功能和录屏权限，才能做任务", steps: [])
+            overlay.show(state: "error", text: "先完成授权，才能做任务", steps: [])
             openPermissions()
             return
         }
