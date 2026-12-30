@@ -1,9 +1,0 @@
-
-This is a trial version. It works on any network, without an account or a key.
-All trial users share one allowance; when it is used up, Glide stops answering.
-Speech recognition has its own, smaller one: without it, typing still works.
-While you use Glide, screenshots, on-screen text and your voice are sent to online
-AI services. Close anything private first.
-这是试用版，任何网络都能用，不用注册，也不用填密钥。所有试用者共用一份额度，用完就不再响应。
-语音识别的额度另算，而且更少；用完后不能用语音，但还可以打字。
-使用时，截图、屏幕上的文字和你的语音会发送到在线 AI 服务，请先关掉不想外传的内容。

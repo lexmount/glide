@@ -80,21 +80,28 @@ if [ "$KIND" = Trial ]; then
   env -i HOME="$STAGE/home" PATH=/usr/bin:/bin GLIDE_BUNDLED_CONF="$OWN/glide.conf" "$PY/bin/python3" -B "$ROOT/scripts/public-hosts.py"
 fi
 NAME="Glide-$VERSION${KIND:+-$KIND}-arm64"
-ln -s /Applications "$STAGE/image/Applications"
-cat "$ROOT/scripts/first-run.txt" > "$STAGE/image/READ ME FIRST.txt"
-[ -z "$KIND" ] || cat "$ROOT/scripts/first-run-$KIND.txt" >> "$STAGE/image/READ ME FIRST.txt"
-hdiutil create -quiet -ov -volname Glide -srcfolder "$STAGE/image" -format UDZO -o "$OUT/$NAME.dmg"
+# The window says all there is to know: drag Glide to Applications (scripts/dmg-background.swift).
+rm -f "$OUT/$NAME.dmg"
+uv run -q --no-project --python "$PYV" --with dmgbuild==1.6.5 dmgbuild -s "$ROOT/scripts/dmg-settings.py" \
+  -D app="$APP" -D background="$ROOT/app/Resources/dmg-background.tiff" Glide "$OUT/$NAME.dmg" >/dev/null
+notary_ready() {  # (Apple does not always answer the first time)
+  for _ in 1 2 3; do
+    xcrun notarytool history --keychain-profile glide-notary --keychain "$KC" >"$STAGE/history" 2>&1 && return 0
+    sleep 3
+  done
+  return 1
+}
 if [ -n "$RELEASE" ]; then
   sign "$OUT/$NAME.dmg" 2>/dev/null
   if [ -n "$KIND" ] && [ "${GLIDE_NOTARIZE:-}" != 1 ]; then
     echo "note: signed, not notarized: that would send the keys inside to Apple (GLIDE_NOTARIZE=1 does it)" >&2
-  elif xcrun notarytool history --keychain-profile glide-notary --keychain "$KC" >/dev/null 2>&1; then
+  elif notary_ready; then
     xcrun notarytool submit "$OUT/$NAME.dmg" --keychain-profile glide-notary --keychain "$KC" --wait | tee "$STAGE/notary"
     grep -q 'status: Accepted' "$STAGE/notary" || { echo "error: Apple did not accept it; see: xcrun notarytool log ID --keychain-profile glide-notary" >&2; exit 1; }
     xcrun stapler staple -q "$OUT/$NAME.dmg"
     spctl -a -t open --context context:primary-signature "$OUT/$NAME.dmg"
   else
-    echo "warning: signed but not notarized: a downloaded copy still needs Open Anyway" >&2
+    echo "warning: signed but not notarized, a downloaded copy still needs Open Anyway: $(tail -1 "$STAGE/history")" >&2
   fi
 fi
 [ -z "$CONF" ] || chmod 600 "$OUT/$NAME.dmg"

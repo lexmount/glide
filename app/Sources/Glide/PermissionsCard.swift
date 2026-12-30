@@ -27,8 +27,9 @@ struct PermissionsCard: View {
                 moveFirst
             } else {
                 Text(model.reopening ? "正在重新打开 Glide，让权限生效…" : ready ? (done == steps.count ? "打字或说话，都可以让 Glide 做事了。" : "可以打字让 Glide 做事了。想说话，再开麦克风。")
-                     : "macOS 要你亲自允许下面几项，一项一项来，大约一分钟。")
-                    .font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.62)).frame(maxWidth: .infinity, alignment: .leading)
+                     : "macOS 要你亲自允许下面几项，一项一项来。用 Glide 时，屏幕截图和你的语音会发送到在线 AI 服务。")
+                    .font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.62)).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 ForEach(Array(steps.enumerated()), id: \.offset) { i, s in row(i + 1, s.0, s.1) }
             }
             HStack(spacing: 4) {
