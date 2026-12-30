@@ -105,7 +105,7 @@ struct SettingsView: View {
                 }
             }
             Section("权限") {
-                let missing = [model.ax ? nil : "辅助功能", model.screen ? nil : "录屏", model.mic || !s.voiceOff.isEmpty ? nil : "麦克风"].compactMap { $0 }
+                let missing = [model.ax ? nil : Permission.ax.title, model.screen ? nil : "录屏", model.mic || !s.voiceOff.isEmpty ? nil : "麦克风"].compactMap { $0 }
                 LabeledContent {
                     Button("查看…") { model.onPermissions() }
                 } label: {

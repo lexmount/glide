@@ -7,6 +7,7 @@ import SwiftUI
 struct PermissionsCard: View {
     @ObservedObject var model: SettingsModel
     var onDone: () -> Void
+    var override = Permissions.byOverride
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private let green = Color(red: 0.36, green: 0.86, blue: 0.62)
     private let lilac = Color(red: 0.78, green: 0.82, blue: 1)
@@ -32,7 +33,7 @@ struct PermissionsCard: View {
             }
             HStack(spacing: 4) {
                 if model.asking != nil || (!ready && !model.misplaced && done > 0) {
-                    Text("开关已经打开，这里却没变？").foregroundStyle(.white.opacity(0.5))
+                    Text("已经允许了，这里却没变？").foregroundStyle(.white.opacity(0.5))
                     Button("重新授权") { model.onResetPerms() }.buttonStyle(.plain).foregroundStyle(green)
                         .help("清掉旧版 Glide 留下的授权，重新打开 Glide 再来一次")
                 }
@@ -97,7 +98,13 @@ struct PermissionsCard: View {
                             .accessibilityLabel("开启\(p.title)")
                     }
                 }
-                if now && model.asking == p && p != .mic {
+                if now && model.asking == p && p == .ax && override {
+                    VStack(alignment: .leading, spacing: 7) {
+                        howTo("1", "在“系统设置”这一页的左下角点“+”，从“最近请求”里选 Glide。没有就点“选取App…”，在“应用程序”里选它。")
+                        howTo("2", "选“覆盖系统保护”。如果直接弹出了窗口，从这一步开始。")
+                        howTo("3", "红色的几条逐条点“好”，再点“允许系统与App保护覆盖”。能操作电脑的 App 都会有这些提醒。")
+                    }
+                } else if now && model.asking == p && p != .mic {
                     HStack(spacing: 12) {
                         AppIcon().frame(width: 44, height: 44)
                         Text("在“系统设置”的列表里，打开 Glide 右边的开关。\n列表里没有 Glide？把左边的图标拖进列表。")
@@ -108,6 +115,13 @@ struct PermissionsCard: View {
         }
         .opacity(on || now ? 1 : 0.45)
         .accessibilityElement(children: .contain)
+    }
+
+    private func howTo(_ n: String, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Text(n).font(.system(size: 11, weight: .bold)).frame(width: 18, height: 18).background(.white.opacity(0.14), in: Circle())
+            Text(text).font(.system(size: 12)).foregroundStyle(.white.opacity(0.82)).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private struct Pill: ButtonStyle {
@@ -149,10 +163,10 @@ private struct AppIcon: NSViewRepresentable {
 enum Permission {
     case ax, screen, mic
 
-    var title: String { switch self { case .ax: "辅助功能"; case .screen: "录屏"; case .mic: "麦克风" } }
+    var title: String { switch self { case .ax: Permissions.byOverride ? "操作这台 Mac" : "辅助功能"; case .screen: "录屏"; case .mic: "麦克风" } }
     var why: String {
         switch self {
-        case .ax: "点击和输入，替你操作电脑"
+        case .ax: Permissions.byOverride ? "点击和输入，系统里叫“系统与App保护覆盖”" : "点击和输入，替你操作电脑"
         case .screen: "看屏幕上的内容，才知道该点哪里"
         case .mic: "说话下指令，只打字可以跳过"
         }

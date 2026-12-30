@@ -9,9 +9,12 @@ Glide: say it, and your Mac does it.  (Apple silicon, macOS 14 or later)
 
 3. Glide takes you through the permissions it needs, one at a time. Press the button and
    turn on Glide's switch in System Settings. If Glide is not on the list, drag its icon
-   from the card onto it. Glide then opens again by itself. Allow local network access if asked.
+   from the card onto it. On macOS 27.3 or later the first one has no switch: press "+",
+   choose Glide under Recently Requested, then Override System Protections, and confirm each item.
+   Glide then opens again by itself. Allow local network access if asked.
    Glide 会带你一步一步授权：点“去开启”，在系统设置里打开 Glide 的开关。
-   列表里没有 Glide，就把卡片上的图标拖进列表。前两项打开后，Glide 会自动重新打开。
+   列表里没有 Glide，就把卡片上的图标拖进列表。macOS 27.3 起第一项没有开关：点“+”，
+   从“最近请求”里选 Glide，再选“覆盖系统保护”，逐条确认。前两项打开后，Glide 会自动重新打开。
    询问本地网络时点允许。
 
 4. Double-tap the right Option key and speak. Double-tap Esc to stop.

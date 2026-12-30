@@ -64,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        quitOthers()
         startServer()
         writeSession()
         startBrain()
@@ -320,6 +321,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: HTTP for the brain
+
+    /// One opened from the disk image may still be running: two cannot share the port.
+    func quitOthers() {
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0.processIdentifier != getpid() }
+        others.forEach { $0.terminate() }
+        let until = Date().addingTimeInterval(3)
+        while others.contains(where: { !$0.isTerminated }) && Date() < until { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
+        others.filter { !$0.isTerminated }.forEach { $0.forceTerminate() }
+    }
 
     func startServer() {
         do {
@@ -816,7 +826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func give(_ task: String) {
         guard mayWork else {
-            overlay.show(state: "error", text: "先打开辅助功能和录屏权限，才能做任务", steps: [])
+            overlay.show(state: "error", text: "先完成授权，才能做任务", steps: [])
             openPermissions()
             return
         }

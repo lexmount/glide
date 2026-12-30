@@ -80,7 +80,7 @@ To build it yourself, you need macOS 14 or later, the Xcode command line tools (
 
    For speech recognition, enable streaming recognition 2.0, billed by the hour (`volc.seedasr.sauc.duration`). Your OpenAI account needs access to `gpt-realtime-2.1`, `gpt-6.3-astra` and `gpt-6-luna`.
 3. Run `make app`. It installs the configuration to `~/.config/glide/glide.conf` (mode 600), then builds and opens `/Applications/Glide.app`.
-4. The first launch takes you through the permissions Glide needs, one at a time. Press the button of the step and turn on the switch macOS takes you to: **Accessibility** and **Screen & System Audio Recording** are required, **Microphone** is for voice only. If Glide is not on the list, drag its icon from the card onto it. Glide opens again by itself once the first two are on.
+4. The first launch takes you through the permissions Glide needs, one at a time. Press the button of the step and turn on the switch macOS takes you to: **Accessibility** and **Screen & System Audio Recording** are required, **Microphone** is for voice only. If Glide is not on the list, drag its icon from the card onto it. From macOS 27.3 on, the first permission is called **System & App Protection Override** and has no switch: press **+**, choose Glide under **Recently Requested**, then **Override System Protections**, and confirm each item. Glide opens again by itself once the first two are on.
 5. Run `make check` to test the configuration, models, speech recognition and permissions. When every line shows ✓, you are ready. A line with ○ is a feature that is off because its key is missing.
 
 To give Glide to a colleague who has none of these tools, see [Packaging](#packaging).
@@ -219,7 +219,7 @@ An image with keys inside is set up already. Its settings show nothing about key
 - `scripts/package.sh --trial trial.conf` is for people outside: it is named `Trial` and is refused if any model in it needs a private network. The keys can be read here too, so use only keys with a spending limit.
 - `scripts/package.sh` without options leaves the keys out. The user adds them through Settings (⌘, in the ◉ menu).
 
-With a Developer ID certificate the image is signed and notarized (`scripts/release-identity.sh` says how to set it up). Notarizing uploads the image to Apple, including the conf inside. Without the certificate it is signed with your local one, and on another Mac the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
+With a Developer ID certificate the image is signed and notarized (`scripts/release-identity.sh` says how to set it up). Notarizing uploads the image to Apple, so one with a conf inside is only signed unless you set `GLIDE_NOTARIZE=1`. Without the certificate it is signed with your local one, and on another Mac the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
 
 ## Troubleshooting
 

@@ -22,6 +22,11 @@ enum Permissions {
         return statfs(Bundle.main.bundlePath, &s) == 0 && s.f_flags & UInt32(MNT_RDONLY) != 0
     }
 
+    /// From macOS 27.3 on, Accessibility is for assistive apps. The others are on a page
+    /// that lists only what is allowed already: the user adds the app with "+", and
+    /// confirms one by one what it could do. It has no switches.
+    static let byOverride = ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 27, minorVersion: 3, patchVersion: 0))
+
     /// Whether macOS is asking for a permission right now, with its button to the switch.
     static var systemIsAsking: Bool {
         let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []

@@ -11,8 +11,9 @@
 # keys with a spending limit; it is refused if it needs a private network.
 #
 # With a Developer ID certificate (scripts/release-identity.sh) the app is signed with
-# it, and notarized if there are credentials for that: the image, with whatever conf is
-# inside, is uploaded to Apple for it. Without one it is signed with the local identity.
+# it, and notarized if there are credentials for that. Notarizing uploads the image to
+# Apple, so one with a conf inside is only notarized with GLIDE_NOTARIZE=1. Without a
+# certificate the app is signed with the local identity.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONF=""; KIND=""
@@ -85,7 +86,9 @@ cat "$ROOT/scripts/first-run.txt" > "$STAGE/image/READ ME FIRST.txt"
 hdiutil create -quiet -ov -volname Glide -srcfolder "$STAGE/image" -format UDZO -o "$OUT/$NAME.dmg"
 if [ -n "$RELEASE" ]; then
   sign "$OUT/$NAME.dmg" 2>/dev/null
-  if xcrun notarytool history --keychain-profile glide-notary --keychain "$KC" >/dev/null 2>&1; then
+  if [ -n "$KIND" ] && [ "${GLIDE_NOTARIZE:-}" != 1 ]; then
+    echo "note: signed, not notarized: that would send the keys inside to Apple (GLIDE_NOTARIZE=1 does it)" >&2
+  elif xcrun notarytool history --keychain-profile glide-notary --keychain "$KC" >/dev/null 2>&1; then
     xcrun notarytool submit "$OUT/$NAME.dmg" --keychain-profile glide-notary --keychain "$KC" --wait | tee "$STAGE/notary"
     grep -q 'status: Accepted' "$STAGE/notary" || { echo "error: Apple did not accept it; see: xcrun notarytool log ID --keychain-profile glide-notary" >&2; exit 1; }
     xcrun stapler staple -q "$OUT/$NAME.dmg"
