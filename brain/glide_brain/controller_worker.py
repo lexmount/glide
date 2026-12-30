@@ -894,13 +894,18 @@ class IO:
         snow = (hsv[:, :, 1] <= 55) & (hsv[:, :, 2] >= int(bright_v))
         ground = ice | snow
         bot_start = int(rh * 0.65)
-        # Prefer grounded solid ice banks reaching continuously into the bottom waterline
-        # (bottom 50px & 22px solid ice) so floating mid-gap ice rafts, water reflections,
-        # and previously drawn diagonal strokes NEVER create fake banks!
-        cols = (
-            (np.mean(ice[-min(50, rh):, :], axis=0) > 0.82)
-            & (np.mean(ice[-min(22, rh):, :], axis=0) > 0.85)
-        )
+        # Prefer mid-depth solid ice band (55..90px above box bottom) which sits cleanly
+        # above waterline floating ice rafts AND above bottom-corner HUD buttons (e.g. Undo/Erase),
+        # preventing solid ice banks from splitting into fake gaps when scrolling behind UI buttons!
+        if rh >= 95:
+            cols = np.mean(ice[-90:-55, :], axis=0) > 0.78
+        else:
+            cols = np.zeros(rw, dtype=bool)
+        if not np.any(cols):
+            cols = (
+                (np.mean(ice[-min(50, rh):, :], axis=0) > 0.82)
+                & (np.mean(ice[-min(22, rh):, :], axis=0) > 0.85)
+            )
         if not np.any(cols):
             cols = np.mean(ice[bot_start:, :], axis=0) > 0.35
         if not np.any(cols):
@@ -971,7 +976,8 @@ class IO:
                 yy = np.clip(ys[None, :] + np.arange(-70, 22)[:, None], 0, y_cap)
                 r_sub = rgb[yy, xs[None, :]]
                 # Glowing drawn-bridge core (bright icy-white stroke, immune to blue waterline,
-                # snowy distant peaks, and partial floating ice rafts) must span >72% of gap width!
+                # snowy distant peaks, and partial floating ice rafts) must span >60% of gap width
+                # (immune to brief character occlusion while crossing).
                 core = (
                     (r_sub[:, :, 2] >= max(230, int(bridge_v)))
                     & (r_sub[:, :, 1] >= max(220, int(bridge_v)))
@@ -983,7 +989,7 @@ class IO:
             out.append({
                 "x1": int(a), "y1": int(ya), "x2": int(b), "y2": int(yb),
                 "bank_l_x1": int(left[0]), "bank_r_x2": int(right[1]),
-                "w": int(gap_w), "covered": bool(cov > 0.72), "coverage": round(cov, 3),
+                "w": int(gap_w), "covered": bool(cov > 0.60), "coverage": round(cov, 3),
                 "banks": len(banks),
             })
         return out
@@ -1097,6 +1103,22 @@ class IO:
         found_gold = False
         if wrist_state == "gold":
             cands = _find((14, 45, 130), (37, 255, 255), max(70, int(min_area) - 15))
+            if not cands:
+                # Fallback when the gold crosshair touches a yellow fixture (e.g. conveyor gate or cube)
+                # and merges past max_dim: locate the peak 19x19 gold density inside the workspace interior.
+                gmask = (cv2.inRange(hsv, (14, 45, 130), (37, 255, 255)) > 0).astype(np.float32)
+                if gmask.shape[1] > 80:
+                    gmask[:, -42:] = 0.0
+                dens = cv2.boxFilter(gmask, -1, (19, 19), normalize=False)
+                _, max_v, _, max_loc = cv2.minMaxLoc(dens)
+                if max_v >= 45.0:
+                    cx, cy = float(x1 + max_loc[0]), float(y1 + max_loc[1])
+                    cands = [{
+                        "x": cx, "y": cy,
+                        "left": int(cx - 10), "top": int(cy - 10),
+                        "right": int(cx + 10), "bottom": int(cy + 10),
+                        "w": 20, "h": 20, "area": int(round(max_v)),
+                    }]
             found_gold = bool(cands)
         elif wrist_state == "cyan":
             cands = _find((82, 45, 110), (106, 255, 255), min_area)

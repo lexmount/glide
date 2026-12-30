@@ -1049,6 +1049,43 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(grid["cols"], 64)
         await h.close()
 
+    def test_v47_terrain_hud_immunity_and_merged_gold_cursor(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = str(Path(d) / "frames.bin")
+            w = ring.SharedFrameWriter(p, 1280, 800)
+            w.write(np.full((800, 1280, 3), 24, dtype=np.uint8), 1.0)
+            rd = ring.SharedFrameReader(p)
+            io_obj = controller_worker.IO(rd)
+
+            # 1) Dark circular HUD buttons (Undo/Erase) overlapping bottom of right ice bank
+            #    MUST NOT split the solid bank into a fake gap!
+            ter = np.full((800, 1280, 3), (20, 30, 55), dtype=np.uint8)
+            ter[550:695, 60:360] = (170, 225, 245)       # left solid bank
+            ter[545:553, 60:360] = (245, 248, 255)
+            ter[520:695, 540:1240] = (170, 225, 245)     # wide right solid bank
+            ter[515:523, 540:1240] = (245, 248, 255)
+            cv2.circle(ter, (1085, 678), 38, (45, 50, 75), -1)  # Undo button over y=640..695!
+            cv2.circle(ter, (1185, 678), 38, (45, 50, 75), -1)  # Erase button over y=640..695!
+            gaps = io_obj.terrain_gaps(ter, (30, 340, 1250, 695))
+            self.assertEqual(len(gaps), 1)
+            self.assertAlmostEqual(gaps[0]["w"], 180, delta=6)
+            self.assertFalse(gaps[0]["covered"])
+
+            # 2) Gold crosshair merged with a vertical amber gate (h=50 > max_dim) AND a large
+            #    amber reject chute at the right edge MUST still locate the crosshair cleanly!
+            rc = np.full((800, 1280, 3), 60, dtype=np.uint8)
+            rc[438:488, 947:953] = (210, 165, 55)        # 6x50 vertical yellow gate bar
+            cv2.circle(rc, (956, 452), 9, (245, 205, 40), 2)   # gold crosshair touching gate!
+            rc[434:494, 1205:1245] = (210, 165, 55)      # large right-edge amber chute
+            cur = io_obj.ring_cursor(rc, (915, 415, 1245, 575), lock_box=(1040, 170, 1120, 240), holding_hint=True)
+            self.assertIsNotNone(cur)
+            self.assertTrue(cur["holding"])
+            self.assertAlmostEqual(cur["x"], 954, delta=8)
+            self.assertAlmostEqual(cur["y"], 452, delta=8)
+
+            rd.close()
+            w.close()
+
 
 if __name__ == "__main__":
     unittest.main()
