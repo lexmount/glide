@@ -30,7 +30,8 @@ class TestZeroCoreRegexGuard(unittest.TestCase):
         brain_dir = Path(__file__).resolve().parent.parent / "brain" / "glide_brain"
         violations = []
         for py in sorted(brain_dir.glob("*.py")):
-            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+            src = py.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(py))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
@@ -38,6 +39,16 @@ class TestZeroCoreRegexGuard(unittest.TestCase):
                             violations.append(f"{py.name}:{node.lineno} imports {alias.name}")
                 elif isinstance(node, ast.ImportFrom) and (node.module or "") == "re":
                     violations.append(f"{py.name}:{node.lineno} imports from re")
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "import " in node.value:
+                    try:
+                        inner = ast.parse(node.value)
+                    except SyntaxError:
+                        continue
+                    for sub in ast.walk(inner):
+                        if isinstance(sub, ast.Import) and any(a.name == "re" or a.name.startswith("re.") for a in sub.names):
+                            violations.append(f"{py.name}:{node.lineno} embedded script imports re")
+                        elif isinstance(sub, ast.ImportFrom) and (sub.module or "") == "re":
+                            violations.append(f"{py.name}:{node.lineno} embedded script imports from re")
         self.assertEqual(violations, [], "Production modules must not import re: " + "; ".join(violations))
 
     def test_no_cjk_in_production_source(self):
@@ -46,12 +57,23 @@ class TestZeroCoreRegexGuard(unittest.TestCase):
             *sorted((repo_root / "brain" / "glide_brain").glob("*.py")),
             *sorted((repo_root / "app" / "Sources" / "Glide").glob("*.swift")),
         ]
+
+        def _is_cjk_or_fullwidth(ch: str) -> bool:
+            o = ord(ch)
+            return (
+                0x3000 <= o <= 0x303F  # CJK symbols and punctuation
+                or 0x3040 <= o <= 0x30FF  # Hiragana / Katakana
+                or 0x3400 <= o <= 0x9FFF  # CJK Unified Ideographs
+                or 0xAC00 <= o <= 0xD7AF  # Hangul
+                or 0xFF00 <= o <= 0xFFEF  # Fullwidth forms
+            )
+
         violations = []
         for path in targets:
             for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if any("\u4e00" <= ch <= "\u9fff" for ch in line):
+                if any(_is_cjk_or_fullwidth(ch) for ch in line):
                     violations.append(f"{path.name}:{lineno}")
-        self.assertEqual(violations, [], "Production source must remain clean English (no CJK): " + ", ".join(violations[:12]))
+        self.assertEqual(violations, [], "Production source must contain zero CJK/fullwidth characters: " + ", ".join(violations[:12]))
 
     def test_no_case_overfitting_in_prompts(self):
         brain_dir = Path(__file__).resolve().parent.parent / "brain" / "glide_brain"
@@ -722,10 +744,11 @@ class TestHardenedConcurrencyAndSafety(unittest.IsolatedAsyncioTestCase):
         import httpx
         from glide_brain.llm import LLM, parse_json
 
-        # 1. DSML markup recovery without regex
-        dsml = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="click">\n<｜DSML｜ parameter name="id">12</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
+        # 1. DSML markup recovery without regex: authentic DSML parses, negated prose does NOT!
+        dsml = '<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name="click">\n<\uff5cDSML\uff5c parameter name="id">12</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>'
         parsed = parse_json(dsml)
         self.assertEqual(parsed, {"actions": [{"type": "click", "id": 12}]})
+        self.assertIsNone(parse_json('Do NOT invoke name="key" parameter name="combo">cmd+w<'))
 
         # 2. Streaming reasoning_content marks progress (preventing premature hedged retry) and sends json_object
         calls = 0
@@ -877,6 +900,155 @@ class TestHardenedConcurrencyAndSafety(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.assertFalse(f.task_open)
         self.assertTrue(any(st == "stopped" and "Manual takeover" in txt for st, txt in statuses), statuses)
+
+    async def test_p0_halt_blocks_delayed_switch_and_speech_gates_irreversible_confirm(self):
+        from glide_brain import captions, config
+
+        acted: list[dict] = []
+        statuses: list[tuple[str, str]] = []
+
+        class StubHands:
+            async def observe(self, **kw):
+                return {"app": "Mail", "window": "Compose", "pid": 10, "elements": [], "screenshot": {"image": "ZmFrZQ==", "width": 1000, "height": 1000, "origin_x": 0, "origin_y": 0, "pt_per_px": 1.0}}
+
+            async def act(self, op):
+                acted.append(op)
+                return {"ok": True}
+
+            async def call(self, path, body=None):
+                return {"grid": ""}
+
+            async def status(self, state, text=None, steps=None):
+                statuses.append((state, str(text or "")))
+                return {"ok": True}
+
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+        cfg["realtime"].update(model="", speak=False, stream=False, verify=False, prewarm=False, confirm_s=0.18)
+        f = captions.front(cfg, StubHands(), lambda m: None)
+        f.obs = {"app": "Mail", "window": "Compose", "pid": 10, "elements": []}
+        f.installed = ["Safari", "Mail"]
+
+        # P0-1: Delayed SWITCH classification after explicit halt() dispatches ZERO actions
+        f.task_open = True
+        f.request = "Draft email"
+        f.exec_task = asyncio.create_task(asyncio.sleep(5))
+
+        async def slow_switch(*a, **kw):
+            await asyncio.sleep(0.08)
+            return semantic_gate.TurnVerdict("SWITCH", True, True, "open Safari")
+
+        async def instant_safari(*a, **kw):
+            return semantic_gate.FastRoute("instant", {"op": "open", "app": "Safari"}, "Open Safari")
+
+        f._classify_utterance = slow_switch
+        f.semantic_gate.route_fast = instant_safari
+        f.heard("open Safari")
+        await asyncio.sleep(0.02)
+        f.halt()
+        await asyncio.sleep(0.15)
+        self.assertEqual(acted, [])
+
+        # P0-2: Speech starting during irreversible confirm_s window halts action BEFORE hands.act()!
+        f._audio_stopped = False
+        f._audio_gate.set()
+        perf = asyncio.create_task(f._perform({"op": "key", "combo": "return"}, irreversible=True))
+        await asyncio.sleep(0.04)
+        f._audio_gate.clear()
+        f.halt()
+        ok, note, _ = await perf
+        self.assertFalse(ok)
+        self.assertEqual(note, "Stopped")
+        self.assertEqual(acted, [])
+
+    async def test_p1_fifo_stop_preempts_correction_draw_aborts_and_paste_requires_grid(self):
+        import httpx
+        from glide_brain import captions, config
+        from glide_brain.llm import LLM
+
+        acted: list[dict] = []
+
+        class StubHands:
+            async def observe(self, **kw):
+                return {"app": "Editor", "window": "Doc", "pid": 5, "elements": []}
+
+            async def act(self, op):
+                acted.append(op)
+                if len(acted) == 1 and op.get("op") == "drag":
+                    return {"ok": False, "error": "aborted"}
+                return {"ok": True}
+
+            async def call(self, path, body=None):
+                return {}  # grid unavailable
+
+            async def status(self, *a, **kw):
+                return {"ok": True}
+
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+        cfg["realtime"].update(model="", speak=False, stream=False, verify=False, prewarm=False)
+        f = captions.front(cfg, StubHands(), lambda m: None)
+        f.shot = {"width": 1000, "height": 1000, "origin_x": 0, "origin_y": 0, "pt_per_px": 1.0}
+        f.obs = {"app": "Editor", "window": "Doc", "pid": 5, "elements": [], "frame": [0, 0, 1000, 1000]}
+
+        # P1-3: Queued CORRECTION followed immediately by STOP executes ZERO redirect actions
+        submitted: list[str] = []
+
+        async def slow_cls(said, **kw):
+            if "blue" in said:
+                await asyncio.sleep(0.06)
+                return semantic_gate.TurnVerdict("CORRECTION", True, True, "blue")
+            return semantic_gate.TurnVerdict("STOP", True, True, "stop")
+
+        async def track_sub(text, *a, **kw):
+            submitted.append(text)
+
+        f._classify_utterance = slow_cls
+        f._submit_text = track_sub
+        f.task_open = True
+        f.request = "Draw red circle"
+        f.exec_task = asyncio.create_task(asyncio.sleep(5))
+        f.heard("make it blue")
+        await asyncio.sleep(0.01)
+        f.heard("stop")
+        await asyncio.sleep(0.15)
+        self.assertEqual(submitted, [])
+        self.assertFalse(f.task_open)
+
+        # P1-4a: draw stops on first failed stroke instead of executing all strokes
+        f._audio_stopped = False
+        f._audio_gate.set()
+        lbl, note, bad = await f._drive_act(
+            {"type": "draw", "strokes": [{"points": [[100, 200], [150, 200]]}, {"points": [[200, 200], [250, 200]]}]}
+        )
+        self.assertTrue(bad)
+        self.assertEqual(len(acted), 1)
+        self.assertIn("failed", note)
+
+        # P1-4b: paste_image reports unverified failure when grid capture fails
+        note_p, bad_p = await f._effect({"op": "paste_image"}, {"ok": True}, None, None)
+        self.assertTrue(bad_p)
+        self.assertIn("unverified", note_p)
+
+        # P1-2: HTTP 400 on auto-injected response_format retries cleanly without response_format
+        seen_bodies: list[dict] = []
+
+        async def rf_handler(req: httpx.Request) -> httpx.Response:
+            b = json.loads(req.content)
+            seen_bodies.append(b)
+            if "response_format" in b:
+                return httpx.Response(400, content=b'{"error":"response_format unsupported"}')
+            sse = b'data: {"choices":[{"delta":{"content":"{\\"actions\\":[{\\"type\\":\\"done\\",\\"say\\":\\"ok\\"}]}"}}]}\n\ndata: [DONE]\n\n'
+            return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+        llm = LLM({"model": "test-model", "api": "chat", "base_url": "https://example.local/v1", "key": "TEST"})
+        llm.http = httpx.AsyncClient(transport=httpx.MockTransport(rf_handler))
+        try:
+            res = await llm.act("sys", "usr", None)
+            self.assertEqual(res["actions"][0]["type"], "done")
+            self.assertEqual(len(seen_bodies), 2)
+            self.assertIn("response_format", seen_bodies[0])
+            self.assertNotIn("response_format", seen_bodies[1])
+        finally:
+            await llm.aclose()
 
 
 if __name__ == "__main__":

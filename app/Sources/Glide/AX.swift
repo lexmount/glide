@@ -246,7 +246,7 @@ final class AXReader {
             if let n = attr(e, kAXValueAttribute) as? NSNumber { out.append(n.intValue == 0 ? "unselected" : "selected") }
         } else if let sel = attr(e, kAXSelectedAttribute) as? Bool, sel { out.append("selected") }
         if role != "AXStaticText", role != "AXImage", let en = attr(e, kAXEnabledAttribute) as? Bool, !en { out.append("disabled") }
-        return out.joined(separator: "、")
+        return out.joined(separator: ", ")
     }
 
     /// Is element `id` still what it was when the list was read? Follows it if

@@ -66,16 +66,19 @@ class LLM:
             min_r = 2200 if eff == "high" else 1600
             limit = {"max_tokens": max(max_tokens, min_r) if needs_headroom else max_tokens}
         body = {"model": self.spec["model"], "messages": messages, **limit, **extra}
-        if self.spec.get("json_mode", True) and "response_format" not in body:
+        auto_rf = bool(self.spec.get("json_mode", True) and "response_format" not in body)
+        if auto_rf:
             body["response_format"] = {"type": "json_object"}
         last_err = ""
-        for _ in range(2):
+        stripped_rf = False
+        for _ in range(3):
             r = await self.http.post(
                 self.spec["base_url"].rstrip("/") + "/chat/completions",
                 json=body,
                 headers={"Authorization": f"Bearer {self.key}"},
             )
-            if r.status_code == 400 and "response_format" in body:
+            if r.status_code == 400 and auto_rf and not stripped_rf and "response_format" in body:
+                stripped_rf = True
                 body = {k: v for k, v in body.items() if k != "response_format"}
                 continue
             if r.status_code != 200:
@@ -171,6 +174,7 @@ class LLM:
         elif effort and not harder:
             harder["reasoning_effort"] = effort
         eff = effort or (self.spec.get("extra") or {}).get("reasoning_effort", "low")
+        auto_rf = False
         if use_resp:
             content: list[dict] = [{"type": "input_text", "text": text}]
             content += [{"type": "input_image", "image_url": "data:image/jpeg;base64," + x} for x in images]
@@ -204,7 +208,8 @@ class LLM:
                 **extra,
                 **harder,
             }
-            if self.spec.get("json_mode", True) and "response_format" not in body:
+            auto_rf = bool(self.spec.get("json_mode", True) and "response_format" not in body)
+            if auto_rf:
                 body["response_format"] = {"type": "json_object"}
         errs: list[str] = []
         self.last_note = ""
@@ -215,7 +220,7 @@ class LLM:
         }
         started = asyncio.Event()
         tries = {asyncio.create_task(self._bounded(body, started))}
-        sent, second = 1, False
+        sent, second, stripped_rf = 1, False, False
         first_words = asyncio.create_task(started.wait())
         try:
             while tries:
@@ -240,10 +245,17 @@ class LLM:
                         return obj
                     errs.append(f"{err[:200]} after {(time.perf_counter() - t0) * 1000:.0f} ms")
                     if fatal:
-                        if "HTTP 400" in err and "response_format" in body:
+                        if "HTTP 400" in err and auto_rf and not stripped_rf and "response_format" in body:
+                            stripped_rf = True
                             body = {k: v for k, v in body.items() if k != "response_format"}
                             plain = {k: v for k, v in plain.items() if k != "response_format"}
-                            continue
+                            # Cancel any sibling hedged 400 request and immediately retry once without response_format.
+                            for sib in list(tries):
+                                sib.cancel()
+                            tries.clear()
+                            sent += 1
+                            tries.add(asyncio.create_task(self._bounded(body, started)))
+                            break
                         raise RuntimeError(f"{self.spec['model']}: {err}")
                     if err.startswith(("thinks aloud", "no JSON")):
                         nudge = '\n\nIMPORTANT: Reply ONLY with a single raw JSON object {"actions": [...]}. No XML, DSML, prose, or markdown.'
@@ -301,7 +313,8 @@ class LLM:
 
     async def _stream(self, body: dict, started: asyncio.Event) -> tuple[dict | None, dict, str, bool]:
         out, err, usage = "", "", {}
-        self.unsent[object()] = time.perf_counter()
+        t_stream = time.perf_counter()
+        self.unsent[object()] = t_stream
 
         async def trace(event: str, info: dict) -> None:
             if event == "connection.connect_tcp.complete":
@@ -330,6 +343,8 @@ class LLM:
                         delta = (e.get("choices") or [{}])[0].get("delta") or {}
                         if delta.get("reasoning_content"):
                             started.set()
+                            if not out and (time.perf_counter() - t_stream) > THINK_S:
+                                return None, usage, TOO_LONG, False
                         piece = delta.get("content")
                         if piece:
                             out += piece
@@ -435,29 +450,36 @@ def parse_json(text: str) -> dict | None:
 
 
 def _extract_dsml_actions(text: str) -> list[dict]:
-    """Recover actions if a DeepSeek endpoint leaks `<｜DSML｜ invoke>` markup instead of JSON (zero regex)."""
-    if "invoke name=" not in text:
+    """Recover actions ONLY from authentic `<|DSML| invoke>` markup blocks (never plain prose; zero regex)."""
+    tag = "<\uff5cDSML\uff5c"
+    inv_open = tag + " invoke name=\""
+    inv_close = "</\uff5cDSML\uff5c invoke>"
+    param_open = tag + " parameter name=\""
+    param_close = "</\uff5cDSML\uff5c parameter>"
+    if tag not in text or inv_open not in text or inv_close not in text:
         return []
     acts: list[dict] = []
     pos = 0
     while True:
-        inv = text.find("invoke name=\"", pos)
+        inv = text.find(inv_open, pos)
         if inv < 0:
             break
-        name_start = inv + len("invoke name=\"")
+        name_start = inv + len(inv_open)
         name_end = text.find("\"", name_start)
         if name_end < 0:
             break
         name = text[name_start:name_end].strip()
-        close = text.find("invoke>", name_end)
-        block = text[name_end:close] if close >= 0 else text[name_end:]
+        close = text.find(inv_close, name_end)
+        if close < 0:
+            break
+        block = text[name_end:close]
         act: dict = {"type": name}
         ppos = 0
         while True:
-            pidx = block.find("parameter name=\"", ppos)
+            pidx = block.find(param_open, ppos)
             if pidx < 0:
                 break
-            kstart = pidx + len("parameter name=\"")
+            kstart = pidx + len(param_open)
             kend = block.find("\"", kstart)
             if kend < 0:
                 break
@@ -465,14 +487,16 @@ def _extract_dsml_actions(text: str) -> list[dict]:
             gt = block.find(">", kend)
             if gt < 0:
                 break
-            val_end = block.find("<", gt + 1)
-            raw_val = (block[gt + 1 : val_end] if val_end >= 0 else block[gt + 1 :]).strip()
+            val_end = block.find(param_close, gt + 1)
+            if val_end < 0:
+                break
+            raw_val = block[gt + 1 : val_end].strip()
             try:
                 act[key] = json.loads(raw_val)
             except ValueError:
                 act[key] = raw_val
-            ppos = val_end if val_end >= 0 else len(block)
+            ppos = val_end + len(param_close)
         if name:
             acts.append(act)
-        pos = close + len("invoke>") if close >= 0 else len(text)
+        pos = close + len(inv_close)
     return acts

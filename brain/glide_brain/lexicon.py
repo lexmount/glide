@@ -26,7 +26,7 @@ _SCREEN_ROLES = frozenset({
 
 def _split_contact_names(raw: str) -> list[str]:
     """Split a comma-separated participant title without regexes."""
-    s = (raw or "").replace("，", ",").replace("、", ",")
+    s = (raw or "").replace("\uff0c", ",").replace("\u3001", ",")
     return [part.strip() for part in s.split(",") if 1 < len(part.strip()) <= 24]
 
 

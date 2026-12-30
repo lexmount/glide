@@ -503,7 +503,7 @@ _SOLVE_FORBIDDEN_ATTRS = frozenset({
 })
 
 _SOLVE_CHILD_BOOTSTRAP = r"""
-import ast, collections, functools, heapq, io, itertools, json, math, re, statistics, sys, types
+import ast, collections, functools, heapq, io, itertools, json, math, statistics, sys, types
 from contextlib import redirect_stdout
 
 try:
@@ -534,7 +534,6 @@ _safe_collections = _ns(collections, ("deque", "Counter", "defaultdict", "Ordere
 _safe_heapq = _ns(heapq, ("heappush", "heappop", "heappushpop", "heapify", "heapreplace", "merge", "nlargest", "nsmallest"))
 _safe_itertools = _ns(itertools, [k for k in dir(itertools) if not k.startswith("_")])
 _safe_functools = _ns(functools, ("lru_cache", "cache", "reduce", "partial", "cmp_to_key"))
-_safe_re = _ns(re, ("search", "match", "fullmatch", "findall", "finditer", "sub", "subn", "split", "compile", "escape", "I", "M", "S", "X", "IGNORECASE", "MULTILINE", "DOTALL"))
 _safe_json = _ns(json, ("loads", "dumps"))
 _safe_statistics = _ns(statistics, ("mean", "fmean", "median", "median_low", "median_high", "mode", "multimode", "pstdev", "pvariance", "stdev", "variance", "quantiles"))
 
@@ -544,7 +543,6 @@ _allowed_mods = {
     "heapq": _safe_heapq,
     "itertools": _safe_itertools,
     "functools": _safe_functools,
-    "re": _safe_re,
     "json": _safe_json,
     "statistics": _safe_statistics,
 }
@@ -579,7 +577,6 @@ _space = {
     "itertools": _safe_itertools,
     "functools": _safe_functools,
     "json": _safe_json,
-    "re": _safe_re,
     "statistics": _safe_statistics,
 }
 _buf = io.StringIO()
@@ -598,7 +595,7 @@ def _validate_solve_ast(code: str) -> None:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [a.name.split(".")[0] for a in node.names] if isinstance(node, ast.Import) else [(node.module or "").split(".")[0]]
             for n in names:
-                if n not in ("math", "collections", "heapq", "itertools", "functools", "re", "json", "statistics"):
+                if n not in ("math", "collections", "heapq", "itertools", "functools", "json", "statistics"):
                     raise ValueError(f"solve forbids import {n!r}")
         elif isinstance(node, ast.Name) and node.id in _SOLVE_FORBIDDEN:
             raise ValueError(f"solve forbids {node.id!r}")

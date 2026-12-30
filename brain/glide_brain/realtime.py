@@ -178,6 +178,7 @@ class RealtimeFront(ActionExecutorMixin):
         self._active_think_task: asyncio.Task | None = None
         self._gen = 0
         self._route_task: asyncio.Task | None = None
+        self._resume_task: asyncio.Task | None = None
         self._fresh_obs: tuple[int, dict] | None = None
         self._warm_tasks: list[asyncio.Task] = []
         self._preclassified: tuple[int, Any] | None = None
@@ -325,6 +326,10 @@ class RealtimeFront(ActionExecutorMixin):
         if self._route_task and not self._route_task.done() and self._route_task is not cur:
             self._route_task.cancel()
         self._route_task = None
+        if self._resume_task and not self._resume_task.done() and self._resume_task is not cur:
+            self._resume_task.cancel()
+        self._resume_task = None
+        self.yielding = False
         if self._active_think_task and not self._active_think_task.done() and self._active_think_task is not cur:
             self._active_think_task.cancel()
         if self._audio_watch_task and not self._audio_watch_task.done() and self._audio_watch_task is not cur:
@@ -1179,8 +1184,13 @@ Core operating principles:
                     dead.append(sig)
                     doubt = sig
                     break
-                if self.faint and kind == "click" and any(x.get("irreversible") for x in acts[n + 1 :]):
-                    self.notes.append("(Paused before irreversible step to verify whether the preceding click took effect)")
+                needs_faint_pause = any(
+                    x.get("irreversible")
+                    or (x.get("type") == "type" and x.get("replace") and x.get("id") is None and x.get("x") is None)
+                    for x in acts[n + 1 :]
+                )
+                if self.faint and kind == "click" and needs_faint_pause:
+                    self.notes.append("(Paused before irreversible or unscoped replace-type step to verify whether the preceding click took effect)")
                     break
                 if self.held:
                     break
@@ -1626,8 +1636,9 @@ Core operating principles:
         self.log(f"realtime: user input ({kind}), yielding")
         self.turn += 1
         self.interrupt()
+        self.yielding = True
         asyncio.create_task(self.hands.status("listening", "Yielding to your input...", self.steps))
-        asyncio.create_task(self._resume_after_user(self.turn, now))
+        self._resume_task = asyncio.create_task(self._resume_after_user(self.turn, now))
 
     TASK = (
         "request", "steps", "notes", "did_risky", "resumes", "gain", "before", "by_voice", "work_pid",
@@ -1867,7 +1878,7 @@ Core operating principles:
                     return
                 actual_front = str((live_obs or self.obs or {}).get("app") or "")
                 if actual_front.lower() == route.prefetch_app.lower():
-                    await self._submit_text(text, t, initial_obs=live_obs)
+                    await self._submit_text(text, t, initial_obs=live_obs, expected_gen=gen)
                     return
                 spec_obs = None
                 self.interrupt()
@@ -1892,7 +1903,7 @@ Core operating principles:
                 pre_obs = None
         if gen != self._gen:
             return
-        await self._submit_text(text, t, initial_obs=pre_obs)
+        await self._submit_text(text, t, initial_obs=pre_obs, expected_gen=gen)
 
     # -- push to talk ---------------------------------------------------
 
@@ -2034,6 +2045,7 @@ Core operating principles:
 
     def halt(self) -> None:
         self.t_halt = time.perf_counter()
+        self._audio_stopped = True
         self.task_open, self.set_aside, self.untold = False, None, None
         self.interrupt()
 
@@ -2045,13 +2057,20 @@ Core operating principles:
         *,
         initial_obs: dict | None = None,
         by_voice: bool = False,
+        expected_gen: int | None = None,
     ) -> None:
         for _ in range(50):
+            if expected_gen is not None and self._gen != expected_gen:
+                return
             if self.ws is not None or self.rt.get("typed_direct", True):
                 break
             await asyncio.sleep(0.1)
+        if expected_gen is not None and self._gen != expected_gen:
+            return
         self.turn += 1
         self.interrupt()
+        my_gen = self._gen
+        self._audio_stopped = False
         self.set_aside = None
         self._trim()
         self.steps, self.t_first_action = [], 0.0
@@ -2068,15 +2087,23 @@ Core operating principles:
             self._fresh_obs = (self._gen, initial_obs)
         else:
             await self._follow_front()
+            if self._gen != my_gen:
+                return
             await self._observe(fresh_s=1.5)
+            if self._gen != my_gen:
+                return
             if self.obs and self.obs.get("screenshot"):
                 self._fresh_obs = (self._gen, self.obs)
+        if self._gen != my_gen:
+            return
         self.before = f"{self.obs.get('app') or '-'} | window: {self.obs.get('window') or '-'}"
         self.t_stop = t
         self.request = text
         self.task_open = True
         self.t_task = time.perf_counter()
         await self.hands.status("thinking", show or text, [])
+        if self._gen != my_gen:
+            return
         self._emit_ws(
             _ev(
                 "conversation.item.create",
@@ -2164,6 +2191,7 @@ Core operating principles:
 
     def _speech_taken(self) -> None:
         self.t_commit = time.perf_counter()
+        self._audio_stopped = False
         self.request, self.by_voice = self.caption(), True
         self._user_takeover_times.clear()
         self.task_open = True
@@ -2617,8 +2645,7 @@ Core operating principles:
             return None
         other = max((e for e in els if e.get("role") == this.get("role")), key=lambda e: shared(e["name"]))
         n, name = shared(other["name"]), other["name"]
-        cjk = any("\u4e00" <= c <= "\u9fff" for c in name)
-        return name if n >= (3 if cjk else 5) else None
+        return name if n >= max(3, min(5, len(name))) else None
 
     def _parroted(self, text: str) -> bool:
         b = bare_alnum(text)
@@ -2698,7 +2725,7 @@ Core operating principles:
                 self.task_open = False
                 if text:
                     clean = strip_emoji(text).strip()
-                    self.asked = clean.endswith(("?", "？"))
+                    self.asked = clean.endswith(("?", "\uff1f"))
                     self.log(f"realtime: said {clean[:120]!r}")
                     await self.hands.status("done", clean, self.steps)
                     asyncio.create_task(self.speak(clean))
@@ -2839,7 +2866,7 @@ Core operating principles:
         self.t_served = time.perf_counter()
         secs = self.t_served - self.t_stop
         finished = strip_emoji(finished).strip() or "Done"
-        self.asked = finished.endswith(("?", "？"))
+        self.asked = finished.endswith(("?", "\uff1f"))
         self.past = (self.past + [{"request": self.request, "steps": list(self.steps), "result": finished}])[-6:]
         self.log(f"realtime: done in {secs:.1f} s, {len(self.steps)} step(s): {finished}")
         await self.hands.status("done", finished, self.steps)

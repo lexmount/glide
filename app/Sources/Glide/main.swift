@@ -258,9 +258,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if type == .keyDown && e.getIntegerValueField(.keyboardEventKeycode) == 53 { return }  // Esc has its own meaning
         if type == .leftMouseDown && overlay.covers(e.location) { return }  // Glide's own buttons: no takeover
-        // The window server sends pointer events of its own when windows change
-        // under the pointer (an app Glide just opened): not the user.
-        if Input.acting || Date().timeIntervalSince(Input.lastActAt) < 0.6 { lastMouse = e.location; return }
+        // The window server sends synthetic pointer moves when windows change under the
+        // cursor; suppress ONLY move/drag noise during actions, never genuine user clicks or keys!
+        let isExplicitClickOrKey = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown].contains(type)
+        if !isExplicitClickOrKey && (Input.acting || Date().timeIntervalSince(Input.lastActAt) < 0.6) { lastMouse = e.location; return }
         if type == .mouseMoved {
             let dx = e.getDoubleValueField(.mouseEventDeltaX), dy = e.getDoubleValueField(.mouseEventDeltaY)
             lastMouse = e.location
@@ -693,7 +694,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let png = b["png"] as? String
             let w = CGFloat(b["width"] as? Double ?? Double(b["width"] as? Int ?? 512))
             let h = CGFloat(b["height"] as? Double ?? Double(b["height"] as? Int ?? 512))
-            err = Input.pasteImage(svg: svg, pngBase64: png, width: w, height: h)
+            let expectPid = b["expect_pid"] as? Int ?? 0
+            err = Input.pasteImage(svg: svg, pngBase64: png, width: w, height: h, expectPid: expectPid)
         default:
             err = "unknown op \(op)"
         }

@@ -328,9 +328,9 @@ enum Input {
     }
 
     /// Renders an SVG document (or base64 PNG) natively via AppKit into a crisp
-    /// white-backed retina PNG + TIFF, pastes it into the focused document/note
-    /// with cmd+v, and restores the user's previous clipboard asynchronously.
-    static func pasteImage(svg: String? = nil, pngBase64: String? = nil, width: CGFloat = 512, height: CGFloat = 512) -> String? {
+    /// white-backed retina PNG + TIFF, atomically verifies target PID & clipboard
+    /// ownership before pasting with cmd+v, and restores the user's clipboard asynchronously.
+    static func pasteImage(svg: String? = nil, pngBase64: String? = nil, width: CGFloat = 512, height: CGFloat = 512, expectPid: Int = 0) -> String? {
         let rawImage: NSImage?
         if let svg = svg?.trimmingCharacters(in: .whitespacesAndNewlines), !svg.isEmpty {
             guard let data = svg.data(using: .utf8), let img = NSImage(data: data) else {
@@ -374,8 +374,15 @@ enum Input {
             return (png, tiff)
         }
         guard let out = rendered else { return "could not rasterize image" }
+        if abort { return "aborted before paste" }
 
         pasteLock.lock()
+        // Re-verify foreground PID after rasterization so a focus switch never redirects the paste.
+        if expectPid != 0, let f = NSWorkspace.shared.frontmostApplication,
+           Int(f.processIdentifier) != expectPid, f.processIdentifier != getpid() {
+            pasteLock.unlock()
+            return "refused: focus changed to \(f.localizedName ?? "another app") before paste"
+        }
         let pb = NSPasteboard.general
         let saved: [[NSPasteboard.PasteboardType: Data]]
         if let prev = savedClipboard, pb.changeCount == prev.mine {
@@ -391,12 +398,25 @@ enum Input {
         let pbItem = NSPasteboardItem()
         pbItem.setData(out.png, forType: .png)
         pbItem.setData(out.tiff, forType: .tiff)
-        pb.writeObjects([pbItem])
+        guard pb.writeObjects([pbItem]) else {
+            pasteLock.unlock()
+            return "failed to write image to pasteboard"
+        }
         let mine = pb.changeCount
         savedClipboard = (saved, mine)
         usleep(35_000)
-        if !abort { _ = key("cmd+v") }
-        usleep(80_000)
+        var pasteErr: String? = nil
+        if abort {
+            pasteErr = "aborted before paste"
+        } else if pb.changeCount != mine {
+            pasteErr = "clipboard modified externally before paste"
+        } else if expectPid != 0, let f = NSWorkspace.shared.frontmostApplication,
+                  Int(f.processIdentifier) != expectPid, f.processIdentifier != getpid() {
+            pasteErr = "refused: focus changed before paste"
+        } else {
+            pasteErr = key("cmd+v")
+            usleep(80_000)
+        }
         pasteLock.unlock()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.45) {
             pasteLock.lock()
@@ -417,7 +437,7 @@ enum Input {
             }
             savedClipboard = nil
         }
-        return nil
+        return pasteErr
     }
 
     /// Whose window a click at `p` would land on, when it is one of the system's

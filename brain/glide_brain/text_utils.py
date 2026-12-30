@@ -8,8 +8,8 @@ from typing import Any
 
 import httpx
 
-_SENTENCE_END = frozenset("。！？!?；;")
-_TRAILING_PUNCT = " \t\r\n.!！?？,，。~～…;；:："
+_SENTENCE_END = frozenset("\u3002\uff01\uff1f!?\uff1b;")
+_TRAILING_PUNCT = " \t\r\n.!\uff01?\uff1f,\uff0c\u3002~\uff5e\u2026;\uff1b:\uff1a"
 _MASK_CHARS = frozenset("•●∙*")
 _TRANSPORT_ERROR_MARKERS = (
     "connecterror",

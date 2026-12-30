@@ -152,8 +152,14 @@ class ActionExecutorMixin:
                 return f"Typed; field now contains '{now[:60]}'", False
             return f"Text did not enter; field currently contains '{now[:60]}'", True
         if before is None:
+            if op.get("op") == "paste_image":
+                return "Graphic paste unverified (screen observation unavailable)", True
             return "OK", False
         cur = after if after is not None else await self._grid(240, rect)
+        if cur is None:
+            if op.get("op") == "paste_image":
+                return "Graphic paste unverified (screen observation unavailable)", True
+            return "OK", False
         n = self._moved(before, cur)
         if n == 0:
             if op.get("op") == "scroll":
@@ -287,11 +293,12 @@ class ActionExecutorMixin:
         return f"execute '{name[:12] or op.get('combo') or 'action'}' (irreversible)"
 
     async def _perform(self, op: dict, irreversible: bool = False) -> tuple[bool, str, bool]:
-        """Run one desktop action with minimal latency and screen-change verification."""
+        """Run one desktop action with minimal latency, strict speech-gate enforcement, and verification."""
+        gen0 = getattr(self, "_gen", 0)
         gate = getattr(self, "_audio_gate", None)
         if gate is not None and not gate.is_set():
             await gate.wait()
-        if getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False):
+        if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
             return False, "Stopped", False
         if op["op"] in ("type", "key", "paste_image") and self.work_pid:
             op["expect_pid"] = self.work_pid
@@ -302,10 +309,22 @@ class ActionExecutorMixin:
             self.did_risky = True
             if confirm_s > 0:
                 self.log(f"realtime: pausing {confirm_s:.1f}s before {risky}")
-                await self.hands.status("acting", f"About to {risky} - press Esc to cancel", self.steps + [label])
-                await asyncio.sleep(confirm_s)
-                if getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False):
-                    return False, "Stopped", False
+                await self.hands.status("acting", f"About to {risky} - press Esc twice to cancel", self.steps + [label])
+                end_t = time.perf_counter() + confirm_s
+                while time.perf_counter() < end_t:
+                    if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
+                        return False, "Stopped", False
+                    if gate is not None and not gate.is_set():
+                        await gate.wait()
+                        if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
+                            return False, "Stopped", False
+                        break
+                    await asyncio.sleep(min(0.05, max(0.005, end_t - time.perf_counter())))
+        # Re-enforce speech gate & generation lock immediately before physical actuation!
+        if gate is not None and not gate.is_set():
+            await gate.wait()
+        if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
+            return False, "Stopped", False
         # Always display the actual accepted action label — never stale overheard ASR caption text!
         await self.hands.status("acting", label, self.steps + [label])
         if not self.t_first_action:
@@ -445,13 +464,28 @@ class ActionExecutorMixin:
             paths, why = self._strokes({"strokes": act.get("strokes") or []})
             if not paths:
                 return "Draw", "not drawn: " + why, True
+            gen0 = getattr(self, "_gen", 0)
+            gate = getattr(self, "_audio_gate", None)
             blank = False
+            drawn = 0
             for path in paths:
+                if gate is not None and not gate.is_set():
+                    await gate.wait()
+                if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
+                    if drawn:
+                        self.steps.append(f"Draw {drawn} strokes (stopped)")
+                    return "Draw", "Stopped", True
                 r = await self.hands.act({"op": "drag", "path": path, "check": True})
+                if not r.get("ok"):
+                    err = r.get("error") or "stroke failed"
+                    if drawn:
+                        self.steps.append(f"Draw {drawn} strokes (failed: {err})")
+                    return "Draw", f"failed: {err}", True
+                drawn += 1
                 self.last_point = path[-1]
                 blank = blank or r.get("marked") is False
-            self.steps.append(f"Draw {len(paths)} strokes")
-            return f"Draw {len(paths)} strokes", "No mark appeared; area is not drawable right now" if blank else "Drawn", blank
+            self.steps.append(f"Draw {drawn} strokes")
+            return f"Draw {drawn} strokes", "No mark appeared; area is not drawable right now" if blank else "Drawn", blank
         if kind == "paste_svg":
             svg = str(act.get("svg") or "").strip()
             if not svg or "<svg" not in svg.lower():

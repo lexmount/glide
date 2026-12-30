@@ -136,11 +136,11 @@ Classify ONE newly transcribed speech utterance in any language and return ONLY 
 Intent definitions:
 - STOP: User directly tells the assistant to halt, pause, abort, or cancel the ongoing task or next remaining step.
   CRITICAL EXCEPTIONS (NEVER classify as STOP):
-  1. Negated stops ("don't stop", "do not stop", "keep going", "carry on", "no need to halt") -> BACKCHANNEL (addressed: true).
-  2. Reported or quoted speech ("he said stop", "the sign says stop", "he said the word stop") -> IGNORE as SIDE_TALK/BACKGROUND (addressed: false).
-  3. Noun or place uses ("next stop Central Park", "bus stop", "Stop Central") -> SIDE_TALK/BACKGROUND (addressed: false), or QUESTION if asking the assistant about it.
-  4. Addressed to a DIFFERENT person whose name does NOT match the assistant's persona/name(s) in the task context ("Sam, stop blocking the camera", "Alex, wait", "Nina, can you...") -> SIDE_TALK (addressed: false).
-  5. Actionable commands targeting an external domain object ("cancel my meeting", "cancel that store order", "stop the music") -> COMMAND (addressed: true), NOT STOP. Note: interpret polysemous words in ANY language using the active task context — if an unrelated task (e.g. drafting an email) is actively running and the user asks to cancel "this command/action" (such as French "Annule cette commande" while drafting email), that means STOP; in a shopping/commerce context it means COMMAND.
+  1. Negated stops (e.g. telling the assistant not to stop and to continue) -> BACKCHANNEL (addressed: true).
+  2. Reported or quoted speech (quoting someone else or reading text aloud) -> SIDE_TALK/BACKGROUND (addressed: false).
+  3. Noun or place uses (e.g. a transit stop or place name) -> SIDE_TALK/BACKGROUND (addressed: false), or QUESTION if asking the assistant about it.
+  4. Speech addressed to a different human whose name does NOT match the assistant's persona/names -> SIDE_TALK (addressed: false).
+  5. Actionable commands targeting an external domain object (such as cancelling a calendar event, cancelling a store order, or stopping media playback) -> COMMAND (addressed: true), NOT STOP. Interpret polysemous words in ANY language using the active task context: if an unrelated task is running and the user asks to cancel the assistant's current action/command, that is STOP; in a commerce/calendar/media context targeting an external object, it is COMMAND.
 - CORRECTION: User revises a parameter, wording, or target location/app while keeping the same underlying ongoing goal (must relate to the active task, target app, or visible screen).
 - APPEND: User adds an extra requirement to the ongoing task without cancelling earlier parts (must relate to the active task or visible screen).
 - UNDO: User asks to revert a specific action while keeping the rest.
@@ -150,14 +150,14 @@ Intent definitions:
 - BACKCHANNEL: Brief acknowledgement, nod, filler, encouragement to continue, or gratitude that does not request a new action (in any language).
   Note: If the assistant just asked the user a direct question (awaiting_answer=true), a brief confirmation/answer IS addressed COMMAND, not BACKCHANNEL.
 - SIDE_TALK: Speech directed at another human, off-topic human logistics, or overheard multi-party office conversation discussing off-screen work or objects that have no connection to `Active task` or `Current page/app` and do not address the assistant or issue a self-contained computer command -> addressed: false.
-- BACKGROUND: Overheard ambient voice, media audio, or distant speaker (especially when acoustic rel_db <= -7.5 dB and not an unmistakable direct command).
+- BACKGROUND: Overheard ambient voice, media audio, or distant speaker (especially when acoustic rel_db <= -8.0 dB and not an unmistakable direct command).
 - COMMAND: Direct actionable instruction or request addressed to the assistant.
 
 ASR & completeness guidance:
 - If both a live partial transcript and final transcript are given, account for minor ASR homophone slips in the final pass when the partial and context make the intent clear.
-- complete: judge semantic/grammatical completeness of the utterance, IGNORING any trailing period/punctuation that ASR inserts at pauses. Return false if the utterance clearly breaks off mid-clause expecting a required object, recipient, value, or continuation; return true if it is a complete thought or command.
-- If acoustic rel_db <= -7.8 dB and the utterance is not an unmistakable direct stop addressed to the assistant, strongly prefer BACKGROUND (addressed: false).
-- If the utterance clearly references the active app/task or explicitly directs the computer to act or stop at normal foreground loudness (rel_db > -5 dB or unspecified), never dismiss it as SIDE_TALK or BACKCHANNEL."""
+- complete: judge semantic/grammatical completeness of the utterance, IGNORING any trailing punctuation that ASR inserts at pauses. Return false if the utterance clearly breaks off mid-clause expecting a required object, recipient, value, or continuation; return true if it is a complete thought or command.
+- If acoustic rel_db <= -8.0 dB and the utterance is not an unmistakable direct stop addressed to the assistant, strongly prefer BACKGROUND (addressed: false).
+- If the utterance clearly references the active app/task or explicitly directs the computer to act or stop at normal foreground loudness (rel_db > -5.0 dB or unspecified), never dismiss it as SIDE_TALK or BACKCHANNEL."""
 
 
 _EOU_SYSTEM = """You are a semantic end-of-utterance (EOU) detector for a real-time voice computer-use agent.
@@ -165,7 +165,7 @@ Given an in-progress ASR transcript right after a brief pause in speech, decide 
 Return ONLY a compact JSON object: {"complete": true | false}
 
 Rules:
-- ASR systems frequently append a period ('.' or '。') at mid-sentence pauses — IGNORE trailing punctuation and judge pure grammatical and semantic completeness.
+- ASR systems frequently append terminal punctuation at mid-sentence pauses — IGNORE trailing punctuation and judge pure grammatical and semantic completeness.
 - Return {"complete": false} when the utterance ends on a conjunction, preposition, filler/hesitation, dangling transitive verb missing its direct/indirect object or value (e.g., "...and cc", "...give it.", "...set it to", "...forward the attachment to", "...open", trailing comma/colon/ellipsis), or is an incomplete opening fragment.
 - Return {"complete": true} when the utterance expresses a complete, self-contained request, question, or direct stop."""
 
@@ -221,7 +221,7 @@ Turn classification rules:
 - CORRECTION / APPEND / UNDO / INSERT / QUESTION / BACKCHANNEL / COMMAND follow standard full-duplex semantics.
 - If awaiting_answer=true, a brief reply/confirmation is addressed COMMAND, not BACKCHANNEL.
 - Ignore trailing ASR punctuation when setting complete; set complete=false if the utterance cuts off mid-clause expecting an object/recipient.
-- When acoustic rel_db <= -7.8 dB and not an unmistakable direct stop, prefer BACKGROUND (addressed=false).
+- When acoustic rel_db <= -8.0 dB and not an unmistakable direct stop, prefer BACKGROUND (addressed=false).
 
 Routing rules (ONLY apply when addressed=true and intent is COMMAND or QUESTION and Active task is idle; otherwise set mode="plan", op=null, prefetch_app="", answer=""):
 - mode="instant": ONLY for a single safe unambiguous atomic OS op (open an installed app, open http/https URL, scroll, or safe non-destructive shortcut: ctrl+tab, ctrl+shift+tab, <mod>+t, <mod>+r, <mod>+=, <mod>+-, cmd+[/cmd+] or alt+left/alt+right, escape/arrows/pageup/pagedown/home/end). NEVER instant for negations, multi-step tasks, closing tabs/windows, undo, or quitting apps.

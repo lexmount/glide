@@ -1595,7 +1595,7 @@ class GlideDuplexSession:
                         })
                         return
                     raw_detour = (ans_d.get("content") or "").strip()
-                    if raw_detour and "<｜" not in raw_detour and "DSML" not in raw_detour:
+                    if raw_detour and "<\uff5c" not in raw_detour and "DSML" not in raw_detour:
                         content = raw_detour
                 except asyncio.CancelledError:
                     raise
