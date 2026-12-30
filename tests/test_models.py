@@ -424,6 +424,31 @@ class PushToTalk(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.4)
             self.assertEqual((len(f.goals), f.task_open, f.hands.states[-1]), (1, False, "stopped"))
 
+    async def test_stop_in_other_words(self):
+        for f in self.fronts:
+            for said, kind, left in (("先不弄了", "stop", 1), ("这个特别长的词是什么意思", "command", 2)):
+                async def judge(*a, kind=kind):
+                    await asyncio.sleep(0.05)
+                    return kind
+                f.goals.clear()
+                with mock.patch.object(realtime, "intent", judge):
+                    await self.say(f, "写一首诗")
+                    f.hands.states.clear()
+                    await self.say(f, said)
+                    await asyncio.sleep(0.5)
+                self.assertFalse(f.task_open)
+                self.assertEqual("stopped" in f.hands.states, kind == "stop", said)
+                self.assertEqual("done" in f.hands.states, kind != "stop", said)
+
+    async def test_yes_to_a_question_is_an_answer(self):
+        for f in self.fronts:
+            await f._finish("要现在发出去吗？")
+            await self.say(f, "可以")
+            self.assertEqual(f.goals, ["可以"])
+            await asyncio.sleep(0.4)
+            await self.say(f, "可以")  # nothing was asked now
+            self.assertEqual(len(f.goals), 1)
+
     async def test_nothing_said_goes_on(self):
         for f in self.fronts:
             await self.say(f, "写一首诗")
@@ -448,9 +473,35 @@ class PushToTalk(unittest.IsolatedAsyncioTestCase):
         f.partial("帮我打开微信")  # may go on
         await asyncio.sleep(0.05)
         self.assertEqual(opened, [])
+        for text in ("不要打开微信，", "他刚才打开微信，"):
+            f.partial(text)
+            await asyncio.sleep(0.05)
+            self.assertEqual(opened, [], text)
         f.partial("帮我打开微信，然后")
         await asyncio.sleep(0.05)
         self.assertEqual(opened, ["微信"])
+
+
+class Verdicts(unittest.IsolatedAsyncioTestCase):
+    async def test_a_question_in_the_middle_ends_the_task_only_if_they_said_so(self):
+        for kind, goes_on in (("command", True), ("stop", False)):
+            cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+            cfg["realtime"].update(speak=False)
+            f, goals = RealtimeFront(cfg, Hands(), lambda m: None), []
+
+            async def drive(goal, turn0, first=None):
+                goals.append(goal)
+                return "ok", True
+
+            async def judge():
+                return kind
+            f._drive = drive
+            f.request, f.task_open = "写一首诗", True
+            f.set_aside = {k: getattr(f, k) for k in f.TASK}
+            f.said, f.by_voice, f.meant, f.steps = "这个特别长的词是什么意思", True, asyncio.create_task(judge()), []
+            await f._execute([], "是形容很长的意思。")
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(goals), int(goes_on), kind)
 
 
 class Claims(unittest.IsolatedAsyncioTestCase):

@@ -71,7 +71,6 @@ INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的通用助手。任
 
 # Backchannel and noises: never a request, never worth an answer.
 FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好|好的|好吧|行|行吧|可以|对|对对|是|是的|嗯嗯|ok|okay|谢谢|收到|知道了)+$", re.I)
-ENOUGH = re.compile(r"停|算了|别|不用|不要|不做|取消|够了|等等|等一下|stop|cancel|never ?mind|quit|enough|wait|hold on|don'?t|no more", re.I)
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
 # Said of something Glide did, not of what it found ("已删除…", "Deleted the…", "I've added…").
 CLAIM = re.compile(r"^(已|已经|完成|搞定|做好|好了)|已.{0,6}(好|完|成|撤回|发送|删除|关闭|打开)|^(done|all set|i(’|'|)ve |i have |[a-z]+(ed|t) (the|a|an|your|all|it)\b|sent |made |set )", re.I)
@@ -80,7 +79,7 @@ PURE_OPEN = re.compile(r"^(?:请|帮我|给我)?(?:打开|切到|切换到|回�
 PURE_URL = re.compile(r"^(?:请|帮我|给我)?(?:打开|访问|去|上|进入)(?:一下)?\s*((?:https?://)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*"
                       r"\.(?:com|cn|net|org|io|ai|dev|app|co|edu|gov|tv|me|info|xyz)(?:\.[a-z]{2})?(?:[/?#][^\s]*)?)"
                       r"\s*(?:吧|一下)?[。.!！~～]*$", re.I)
-OPEN_VERB = re.compile(r"(?:打开|切到|切换到|回到|开一下|启动)\s*([^\s，,。！？!?、]{1,16})")
+OPEN_VERB = re.compile(r"^(?:请|麻烦|帮我|给我)*(?:打开|切到|切换到|回到|开一下|启动)\s*([^\s，,。！？!?、]{1,16})")
 
 
 UNREACHABLE = "网络有问题，连不上模型服务，请检查网络后再试。模型在公司内网时，还要连上 VPN，并在 系统设置 → 隐私与安全性 → 本地网络 里打开 Glide"
@@ -256,6 +255,7 @@ class RealtimeFront:
         self.t_last_act = 0.0
         self.caption_at = 0.0
         self.t_halt = 0.0  # when the user last pressed stop
+        self.asked = False  # Glide's last words were a question
         self.t_served = 0.0  # when something was last done or answered for the user
         self.t_speech_start = 0.0  # signatures of the last actions, to stop click loops
         self.early: list[bytes] = []  # audio heard while the session is still connecting
@@ -722,12 +722,13 @@ class RealtimeFront:
                         idle = 0
                     break
                 if kind == "done" and not self.steps and look < 3 and CLAIM.search(str(act.get("say") or "")) \
-                        and not ENOUGH.search(self.said) and not re.search(r"停|取消|stopped|cancell?ed", str(act.get("say")), re.I):
+                        and not re.search(r"停|取消|stopped|cancell?ed", str(act.get("say")), re.I) \
+                        and not await self._told_to_stop():
                     # It planned the work so well that it takes it for done.
                     self.log(f"realtime: {str(act.get('say'))[:60]!r} without a single action, looking again")
                     self.notes.append("（你说做完了，但为这个要求还一个动作都没执行过。看当前屏幕：没做就现在做；原本就已经是这样，就在 done 里说明原本如此）")
                     break
-                if kind == "done" and self.unmet and not self.doubted and not ENOUGH.search(self.said):
+                if kind == "done" and self.unmet and not self.doubted and not await self._told_to_stop():
                     # It takes what it tried for what it got: a drawing that left no
                     # trace, then "drawn". Once it has to look for the result itself.
                     self.doubted, tried = True, "、".join(self.unmet.values())
@@ -1294,6 +1295,7 @@ class RealtimeFront:
         kept, self.set_aside = self.set_aside, None
         if not kept:
             return False
+        stop = bool(said) and await self._told_to_stop()
         for k in self.TASK:
             setattr(self, k, kept[k])
         self.task_open = True
@@ -1302,7 +1304,7 @@ class RealtimeFront:
             self.request, self.recheck = self._cut_into(self.request, said), True
         self.notes.append("（用户说了句别的，停了一下；没执行完的动作已丢弃，看最新屏幕接着做）")
         going, self.going = self.going, None
-        if ENOUGH.search(said):
+        if stop:
             going = None  # they may have meant stop: nothing moves before the strong model has looked
         await self._take_over(self.request, [going] if going else None)
         return True
@@ -1427,7 +1429,7 @@ class RealtimeFront:
         """Half a sentence from the caption recognizer: "打开飞书，然后…" opens
         Feishu right away, while the user is still talking."""
         self.caption_at = time.perf_counter()
-        m = OPEN_VERB.search(text)
+        m = OPEN_VERB.match(text.strip())  # (at the start: "不要打开微信" is something else)
         if not m or self.ws is None:
             return
         app = self.resolve_app(m.group(1))
@@ -1533,11 +1535,18 @@ class RealtimeFront:
             self.log(f"realtime: {said!r}, stopping")
             self.halt()
             await self.hands.status("stopped", "已停止", self.steps)
-        elif not bare or FILLER.match(bare):
+        elif not bare or FILLER.match(bare) and (self.set_aside or not self.asked):
             self.exec_task = asyncio.create_task(self._go_on_or_rest())
         elif cut := (self.set_aside or {}).get("request"):  # a change to what they cut into
             self.said = said
+            RealtimeFront._judge(self, said)  # "先不弄了" is a stop too, in other words
+            meant = self.meant
             await self._submit_text(self._cut_into(cut, said), time.perf_counter(), said)
+            turn = self.turn
+            if await meant == "stop" and self.turn == turn:
+                self.log(f"realtime: {said!r} means stop")
+                self.halt()
+                await self.hands.status("stopped", "已停止", self.steps)
         else:
             self.submit(said)
 
@@ -1890,7 +1899,8 @@ class RealtimeFront:
         # Only a caption of this utterance counts, never the previous one.
         mine = self.caption_at > self.t_speech_start
         bare = re.sub(r"[\s。，,.!！?？、~～…]+", "", self.caption())
-        if mine and bare and FILLER.match(bare):
+        asked, self.asked = self.asked, False
+        if mine and bare and FILLER.match(bare) and (self.set_aside or not asked):
             self.log(f"realtime: {self.caption()!r} is backchannel, ignored")
             if self.set_aside:  # (with what they said before the nod, if that was not acted on yet)
                 self.exec_task = asyncio.create_task(self._pick_up(self._told()))
@@ -1920,7 +1930,10 @@ class RealtimeFront:
                 self.recheck = True
             self.untold = (self.turn, str((self.set_aside or {}).get("request") or ""), self.caption().strip())
             self.by_voice = True
-            self._judge(self.caption().strip())
+            if asked and not self.set_aside:
+                self.meant = None  # an answer to Glide's question is meant for Glide
+            else:
+                self._judge(self.caption().strip())
             self._head_start()
             # The caption recognizer knows the user's contacts, apps and on-screen
             # names (hotwords); the realtime model only hears the sound. Give it the
@@ -2122,13 +2135,21 @@ class RealtimeFront:
         past = "\n".join(f"- 用户：{p['request']} → {p['result']}" for p in self.past[-3:])
         self.meant = asyncio.create_task(intent(self.checker, said, (self.set_aside or {}).get("request"), past, self.log))
 
-    async def _overheard(self) -> bool:
+    async def _verdict(self) -> str:
+        """What the small model made of the last sentence; empty if it has not said."""
         if not self.by_voice or not self.meant:
-            return False
+            return ""
         try:
-            return await asyncio.wait_for(asyncio.shield(self.meant), self.cfg.get("judge_s", 1.5)) == "chat"
+            return await asyncio.wait_for(asyncio.shield(self.meant), self.cfg.get("judge_s", 1.5))
         except (TimeoutError, asyncio.TimeoutError):
-            return False  # no verdict in time: the realtime model's word stands
+            return ""  # not in time: the realtime model's word stands
+
+    async def _overheard(self) -> bool:
+        return await self._verdict() == "chat"
+
+    async def _told_to_stop(self) -> bool:
+        """Not by looking for words: "别" is also in "特别", and "先放着吧" has none of them."""
+        return await self._verdict() == "stop"
 
     async def _execute(self, calls: list[dict], text: str) -> None:
         answered: set[str] = set()
@@ -2157,12 +2178,13 @@ class RealtimeFront:
                 # No tool: either not meant for Glide, or a plain answer.
                 if text:
                     text = EMOJI.sub("", text).strip()
+                    self.asked = text.endswith(("?", "？"))
                     self.log(f"realtime: said {text[:120]!r}")
                     await self.hands.status("done", text, self.steps)
                     asyncio.create_task(self.speak(text))
                     # A question in the middle of a task is answered, and the task goes
                     # on. Never when they may have meant to stop it.
-                    if ENOUGH.search(self.said):
+                    if await self._told_to_stop():
                         self.set_aside = None
                     else:
                         await self._pick_up(self.said)
@@ -2229,7 +2251,7 @@ class RealtimeFront:
                         finished = None
                     answered.add(c["call_id"])
             if (finished is not None and cut and self.said and not self.steps
-                    and not ENOUGH.search(self.said) and all(c.get("name") == "done" for c in calls)):
+                    and all(c.get("name") == "done" for c in calls) and not await self._told_to_stop()):
                 # A remark in the middle of a task ends it only if they meant that:
                 # the strong model, which knows the task, decides.
                 self.log(f"realtime: {finished[:60]!r} without doing anything, checking the task is really over")
@@ -2286,6 +2308,7 @@ class RealtimeFront:
         self.t_served = time.perf_counter()
         secs = self.t_served - self.t_stop
         finished = EMOJI.sub("", finished).strip() or "完成了"
+        self.asked = finished.endswith(("?", "？"))
         self.past = (self.past + [{"request": self.request, "steps": list(self.steps), "result": finished}])[-6:]
         self.log(f"realtime: done in {secs:.1f} s after speech end, {len(self.steps)} step(s): {finished}")
         await self.hands.status("done", finished, self.steps)
