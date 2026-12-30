@@ -343,7 +343,7 @@ class LLM:
                         delta = (e.get("choices") or [{}])[0].get("delta") or {}
                         if delta.get("reasoning_content"):
                             started.set()
-                            if not out and (time.perf_counter() - t_stream) > THINK_S:
+                            if not out.strip() and (time.perf_counter() - t_stream) > THINK_S:
                                 return None, usage, TOO_LONG, False
                         piece = delta.get("content")
                         if piece:
@@ -486,10 +486,11 @@ def _extract_dsml_actions(text: str) -> list[dict]:
             key = block[kstart:kend].strip()
             gt = block.find(">", kend)
             if gt < 0:
-                break
+                return []
             val_end = block.find(param_close, gt + 1)
             if val_end < 0:
-                break
+                # Truncated/unterminated parameter inside DSML block -> reject whole block safely!
+                return []
             raw_val = block[gt + 1 : val_end].strip()
             try:
                 act[key] = json.loads(raw_val)

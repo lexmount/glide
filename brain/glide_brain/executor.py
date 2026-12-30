@@ -156,9 +156,9 @@ class ActionExecutorMixin:
                 return "Graphic paste unverified (screen observation unavailable)", True
             return "OK", False
         cur = after if after is not None else await self._grid(240, rect)
-        if cur is None:
+        if cur is None or len(before) != len(cur):
             if op.get("op") == "paste_image":
-                return "Graphic paste unverified (screen observation unavailable)", True
+                return "Graphic paste unverified (screen observation unavailable or malformed)", True
             return "OK", False
         n = self._moved(before, cur)
         if n == 0:
@@ -315,10 +315,13 @@ class ActionExecutorMixin:
                     if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
                         return False, "Stopped", False
                     if gate is not None and not gate.is_set():
+                        rem = max(0.0, end_t - time.perf_counter())
                         await gate.wait()
                         if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
                             return False, "Stopped", False
-                        break
+                        # Preserve full remaining confirmation time after speech pause resumes!
+                        end_t = time.perf_counter() + rem
+                        continue
                     await asyncio.sleep(min(0.05, max(0.005, end_t - time.perf_counter())))
         # Re-enforce speech gate & generation lock immediately before physical actuation!
         if gate is not None and not gate.is_set():
@@ -471,7 +474,7 @@ class ActionExecutorMixin:
             for path in paths:
                 if gate is not None and not gate.is_set():
                     await gate.wait()
-                if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
+                if getattr(self, "_gen", 0) != gen0 or getattr(self, "_audio_stopped", False):
                     if drawn:
                         self.steps.append(f"Draw {drawn} strokes (stopped)")
                     return "Draw", "Stopped", True

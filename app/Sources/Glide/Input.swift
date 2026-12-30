@@ -377,11 +377,14 @@ enum Input {
         if abort { return "aborted before paste" }
 
         pasteLock.lock()
-        // Re-verify foreground PID after rasterization so a focus switch never redirects the paste.
-        if expectPid != 0, let f = NSWorkspace.shared.frontmostApplication,
-           Int(f.processIdentifier) != expectPid, f.processIdentifier != getpid() {
-            pasteLock.unlock()
-            return "refused: focus changed to \(f.localizedName ?? "another app") before paste"
+        // Re-verify foreground PID after rasterization (also rejecting nil frontmostApplication).
+        if expectPid != 0 {
+            guard let f = NSWorkspace.shared.frontmostApplication,
+                  Int(f.processIdentifier) == expectPid || f.processIdentifier == getpid() else {
+                let name = NSWorkspace.shared.frontmostApplication?.localizedName ?? "unknown app"
+                pasteLock.unlock()
+                return "refused: focus changed to \(name) before paste"
+            }
         }
         let pb = NSPasteboard.general
         let saved: [[NSPasteboard.PasteboardType: Data]]
@@ -410,9 +413,14 @@ enum Input {
             pasteErr = "aborted before paste"
         } else if pb.changeCount != mine {
             pasteErr = "clipboard modified externally before paste"
-        } else if expectPid != 0, let f = NSWorkspace.shared.frontmostApplication,
-                  Int(f.processIdentifier) != expectPid, f.processIdentifier != getpid() {
-            pasteErr = "refused: focus changed before paste"
+        } else if expectPid != 0 {
+            if let f = NSWorkspace.shared.frontmostApplication,
+               Int(f.processIdentifier) == expectPid || f.processIdentifier == getpid() {
+                pasteErr = key("cmd+v")
+                usleep(80_000)
+            } else {
+                pasteErr = "refused: focus changed before paste"
+            }
         } else {
             pasteErr = key("cmd+v")
             usleep(80_000)

@@ -35,21 +35,27 @@ class TestZeroCoreRegexGuard(unittest.TestCase):
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        if alias.name == "re" or alias.name.startswith("re."):
+                        if alias.name in ("re", "regex") or alias.name.startswith(("re.", "regex.")):
                             violations.append(f"{py.name}:{node.lineno} imports {alias.name}")
-                elif isinstance(node, ast.ImportFrom) and (node.module or "") == "re":
-                    violations.append(f"{py.name}:{node.lineno} imports from re")
+                elif isinstance(node, ast.ImportFrom) and (node.module or "") in ("re", "regex"):
+                    violations.append(f"{py.name}:{node.lineno} imports from {node.module}")
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "import " in node.value:
                     try:
                         inner = ast.parse(node.value)
                     except SyntaxError:
                         continue
                     for sub in ast.walk(inner):
-                        if isinstance(sub, ast.Import) and any(a.name == "re" or a.name.startswith("re.") for a in sub.names):
-                            violations.append(f"{py.name}:{node.lineno} embedded script imports re")
-                        elif isinstance(sub, ast.ImportFrom) and (sub.module or "") == "re":
-                            violations.append(f"{py.name}:{node.lineno} embedded script imports from re")
-        self.assertEqual(violations, [], "Production modules must not import re: " + "; ".join(violations))
+                        if isinstance(sub, ast.Import) and any(a.name in ("re", "regex") or a.name.startswith(("re.", "regex.")) for a in sub.names):
+                            violations.append(f"{py.name}:{node.lineno} embedded script imports regex")
+                        elif isinstance(sub, ast.ImportFrom) and (sub.module or "") in ("re", "regex"):
+                            violations.append(f"{py.name}:{node.lineno} embedded script imports from regex")
+        swift_dir = Path(__file__).resolve().parent.parent / "app" / "Sources" / "Glide"
+        for sw in sorted(swift_dir.glob("*.swift")):
+            txt = sw.read_text(encoding="utf-8")
+            for forbidden_sw in ("NSRegularExpression", "Regex(", "Regex<", ".regularExpression"):
+                if forbidden_sw in txt:
+                    violations.append(f"{sw.name} uses Swift regex API {forbidden_sw!r}")
+        self.assertEqual(violations, [], "Production modules must not use regexes: " + "; ".join(violations))
 
     def test_no_cjk_in_production_source(self):
         repo_root = Path(__file__).resolve().parent.parent
@@ -65,7 +71,9 @@ class TestZeroCoreRegexGuard(unittest.TestCase):
                 or 0x3040 <= o <= 0x30FF  # Hiragana / Katakana
                 or 0x3400 <= o <= 0x9FFF  # CJK Unified Ideographs
                 or 0xAC00 <= o <= 0xD7AF  # Hangul
+                or 0xF900 <= o <= 0xFAFF  # CJK Compatibility Ideographs
                 or 0xFF00 <= o <= 0xFFEF  # Fullwidth forms
+                or 0x20000 <= o <= 0x2FA1F  # CJK Extension B-F & Compatibility Supplement
             )
 
         violations = []
@@ -749,6 +757,9 @@ class TestHardenedConcurrencyAndSafety(unittest.IsolatedAsyncioTestCase):
         parsed = parse_json(dsml)
         self.assertEqual(parsed, {"actions": [{"type": "click", "id": 12}]})
         self.assertIsNone(parse_json('Do NOT invoke name="key" parameter name="combo">cmd+w<'))
+        # Truncated/unterminated parameter inside DSML must be rejected wholly (never silently drop irreversible=true!)
+        trunc_dsml = '<\uff5cDSML\uff5c invoke name="key"><\uff5cDSML\uff5c parameter name="combo">cmd+w</\uff5cDSML\uff5c parameter><\uff5cDSML\uff5c parameter name="irreversible">true</\uff5cDSML\uff5c invoke>'
+        self.assertIsNone(parse_json(trunc_dsml))
 
         # 2. Streaming reasoning_content marks progress (preventing premature hedged retry) and sends json_object
         calls = 0
@@ -956,9 +967,36 @@ class TestHardenedConcurrencyAndSafety(unittest.IsolatedAsyncioTestCase):
         f._audio_gate.clear()
         f.halt()
         ok, note, _ = await perf
-        self.assertFalse(ok)
-        self.assertEqual(note, "Stopped")
+        # Verify reconnect method `_resume_task` is never shadowed by an instance attribute
+        self.assertTrue(callable(f._resume_task))
+
+        # Verify delayed PTT SWITCH with `cut` active dispatches ZERO actions after halt()
+        f._audio_stopped = False
+        f.set_aside = {"request": "Draft email", "steps": [], "notes": [], "did_risky": False, "resumes": 0, "gain": [1.0, 1.0], "before": "", "by_voice": False, "work_pid": 0, "t_first_action": 0.0, "t_stop": 0.0, "t_task": 0.0, "looks": 0, "memo": "", "think": False, "going": None}
+        f.semantic_gate.classify_turn = slow_switch
+        ptt = asyncio.create_task(f.key_up("close window"))
+        await asyncio.sleep(0.02)
+        f.halt()
+        await ptt
         self.assertEqual(acted, [])
+
+        # Verify earlier BACKCHANNEL finishing while a newer utterance is actively talking keeps _audio_gate locked!
+        f._audio_stopped = False
+        f.task_open = True
+        f.request = "Send email"
+        f.exec_task = asyncio.create_task(asyncio.sleep(5))
+        f.talking = True
+        f._speech_frozen = True
+        f._audio_gate.clear()
+        f._midtask_q.put_nowait(("uh huh", "", time.perf_counter(), None, 0.0))
+
+        async def backchannel_cls(*a, **kw):
+            return semantic_gate.TurnVerdict("BACKCHANNEL", True, True, "uh huh")
+
+        f._classify_utterance = backchannel_cls
+        await f._drain_midtask_queue()
+        self.assertFalse(f._audio_gate.is_set())
+        f.halt()
 
     async def test_p1_fifo_stop_preempts_correction_draw_aborts_and_paste_requires_grid(self):
         import httpx

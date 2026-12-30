@@ -235,7 +235,8 @@ class CaptionFront(RealtimeFront):
                 said, partial_hint, t_stop, rel_db, utt_rms = self._midtask_q.get_nowait()
                 await self._handle_midtask_speech(said, partial_hint, t_stop, rel_db, utt_rms, gen0=gen0)
         finally:
-            if self._midtask_q.empty() and self._speech_frozen:
+            # Never unfreeze while the user is actively speaking a newer utterance (`self.talking=True`)!
+            if self._midtask_q.empty() and self._speech_frozen and not self.talking:
                 self._speech_frozen = False
                 self._audio_gate.set()
 
@@ -339,40 +340,38 @@ class CaptionFront(RealtimeFront):
                 self.exec_task = asyncio.create_task(self._take_over(self.request))
             return
 
-        # 5. CORRECTION / APPEND / UNDO / SWITCH / COMMAND -> if a newer queued utterance arrived
-        #    while classifying (e.g., an urgent STOP right after a correction), classify pending
-        #    items first so STOP preempts before dispatching any new redirect actions!
-        if not self._midtask_q.empty():
-            pending: list[tuple[str, str, float, float | None, float]] = []
-            while not self._midtask_q.empty():
-                pending.append(self._midtask_q.get_nowait())
-            for p_said, p_part, p_t, p_db, p_rms in pending:
-                if not bare_alnum(p_said):
-                    continue
-                pv = await self._classify_utterance(
-                    p_said,
-                    active_task=self.request,
-                    recent_tasks=past,
-                    partial_hint=p_part,
-                    awaiting_answer=self.asked,
-                    acoustic_rel_db=p_db,
-                )
-                if self._gen != gen0 or self._audio_stopped:
-                    return
-                if pv.intent == "STOP" and pv.addressed:
-                    self._clear_midtask_queue()
-                    self._speech_frozen = False
-                    self.halt()
-                    await self.hands.status("stopped", "Stopped", self.steps)
-                    return
-                if pv.uncertain or pv.intent == "UNCERTAIN":
-                    self._clear_midtask_queue()
-                    self._speech_frozen = False
-                    self.halt()
-                    await self.hands.status("stopped", "Paused safely — please confirm whether to stop or continue", self.steps)
-                    return
-                if pv.addressed and pv.intent not in ("BACKCHANNEL", "SIDE_TALK", "BACKGROUND"):
-                    said, verdict, t_stop = p_said, pv, p_t
+        # 5. CORRECTION / APPEND / UNDO / SWITCH / COMMAND -> keep draining ALL newly arrived
+        #    queued utterances until truly empty so any trailing STOP always preempts!
+        while not self._midtask_q.empty():
+            p_said, p_part, p_t, p_db, p_rms = self._midtask_q.get_nowait()
+            if not bare_alnum(p_said):
+                continue
+            pv = await self._classify_utterance(
+                p_said,
+                active_task=self.request,
+                recent_tasks=past,
+                partial_hint=p_part,
+                awaiting_answer=self.asked,
+                acoustic_rel_db=p_db,
+            )
+            if self._gen != gen0 or self._audio_stopped:
+                return
+            if pv.intent == "STOP" and pv.addressed:
+                self._clear_midtask_queue()
+                self._speech_frozen = False
+                self.halt()
+                await self.hands.status("stopped", "Stopped", self.steps)
+                return
+            if pv.uncertain or pv.intent == "UNCERTAIN":
+                self._clear_midtask_queue()
+                self._speech_frozen = False
+                self.halt()
+                await self.hands.status("stopped", "Paused safely — please confirm whether to stop or continue", self.steps)
+                return
+            if pv.addressed and pv.intent not in ("BACKCHANNEL", "SIDE_TALK", "BACKGROUND"):
+                if p_rms > 0:
+                    self._update_fg_baseline(p_rms)
+                said, verdict, t_stop = p_said, pv, p_t
 
         old_req = self.request
         self._speech_frozen = False

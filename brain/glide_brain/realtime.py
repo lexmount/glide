@@ -178,7 +178,7 @@ class RealtimeFront(ActionExecutorMixin):
         self._active_think_task: asyncio.Task | None = None
         self._gen = 0
         self._route_task: asyncio.Task | None = None
-        self._resume_task: asyncio.Task | None = None
+        self._user_resume_task: asyncio.Task | None = None
         self._fresh_obs: tuple[int, dict] | None = None
         self._warm_tasks: list[asyncio.Task] = []
         self._preclassified: tuple[int, Any] | None = None
@@ -326,9 +326,9 @@ class RealtimeFront(ActionExecutorMixin):
         if self._route_task and not self._route_task.done() and self._route_task is not cur:
             self._route_task.cancel()
         self._route_task = None
-        if self._resume_task and not self._resume_task.done() and self._resume_task is not cur:
-            self._resume_task.cancel()
-        self._resume_task = None
+        if self._user_resume_task and not self._user_resume_task.done() and self._user_resume_task is not cur:
+            self._user_resume_task.cancel()
+        self._user_resume_task = None
         self.yielding = False
         if self._active_think_task and not self._active_think_task.done() and self._active_think_task is not cur:
             self._active_think_task.cancel()
@@ -1178,7 +1178,13 @@ Core operating principles:
                 if kind in ("zoom", "recall", "solve", "shell"):
                     break
                 nxt_kind = acts[n + 1].get("type") if n + 1 < len(acts) else None
-                if bad and kind == "click" and nxt_kind == "type" and "screen did not change" in note:
+                nxt_unscoped_replace = bool(
+                    nxt_kind == "type"
+                    and acts[n + 1].get("replace")
+                    and acts[n + 1].get("id") is None
+                    and acts[n + 1].get("x") is None
+                )
+                if bad and kind == "click" and nxt_kind == "type" and not nxt_unscoped_replace and "screen did not change" in note:
                     bad = False
                 if bad and not (again and note.startswith("Executed")):
                     dead.append(sig)
@@ -1189,7 +1195,7 @@ Core operating principles:
                     or (x.get("type") == "type" and x.get("replace") and x.get("id") is None and x.get("x") is None)
                     for x in acts[n + 1 :]
                 )
-                if self.faint and kind == "click" and needs_faint_pause:
+                if (self.faint or "screen did not change" in note or "unverified" in note) and kind == "click" and needs_faint_pause:
                     self.notes.append("(Paused before irreversible or unscoped replace-type step to verify whether the preceding click took effect)")
                     break
                 if self.held:
@@ -1638,7 +1644,7 @@ Core operating principles:
         self.interrupt()
         self.yielding = True
         asyncio.create_task(self.hands.status("listening", "Yielding to your input...", self.steps))
-        self._resume_task = asyncio.create_task(self._resume_after_user(self.turn, now))
+        self._user_resume_task = asyncio.create_task(self._resume_after_user(self.turn, now))
 
     TASK = (
         "request", "steps", "notes", "did_risky", "resumes", "gain", "before", "by_voice", "work_pid",
@@ -1908,6 +1914,7 @@ Core operating principles:
     # -- push to talk ---------------------------------------------------
 
     def key_down(self) -> None:
+        self._audio_stopped = False
         self._speech_started()
 
     async def key_up(self, text: str) -> None:
@@ -1915,10 +1922,13 @@ Core operating principles:
         if not bare_alnum(said):
             self.exec_task = asyncio.create_task(self._go_on_or_rest())
             return
+        self._audio_stopped = False
         t0 = time.perf_counter()
         cut = (self.set_aside or {}).get("request")
         past = "\n".join(f"- User: {p['request']} -> {p['result']}" for p in self.past[-3:])
         if cut:
+            self._gen += 1
+            gen = self._gen
             verdict = await self.semantic_gate.classify_turn(
                 said,
                 active_task=str(cut),
@@ -1926,6 +1936,13 @@ Core operating principles:
                 last_spoken=self.last_said,
                 awaiting_answer=self.asked,
             )
+            if gen != self._gen or self._audio_stopped:
+                return
+            if verdict.uncertain or verdict.intent == "UNCERTAIN":
+                self.log(f"realtime: PTT uncertain {said!r}; pausing safely")
+                self.halt()
+                await self.hands.status("stopped", "Paused safely — please confirm whether to stop or continue", self.steps)
+                return
             if verdict.intent == "STOP" and verdict.addressed:
                 self.log(f"realtime: PTT semantic stop {said!r}")
                 self.halt()
@@ -1936,7 +1953,7 @@ Core operating principles:
                 return
             self.said = said
             new_goal = said if verdict.intent == "SWITCH" else self._cut_into(cut, said)
-            await self._submit_text(new_goal, t0, said, by_voice=True)
+            await self._submit_text(new_goal, t0, said, by_voice=True, expected_gen=gen)
             return
 
         # Idle Push-to-Talk: ONE unified classify_and_route call in parallel with speculative 1280px capture!
@@ -1962,7 +1979,7 @@ Core operating principles:
                         front_app=str(self.obs.get("app") or ""),
                         input_mode="voice",
                     )
-                    if (self.rt.get("fast_route", True) and verdict.legacy_kind == "command")
+                    if (self.rt.get("fast_route", True) and verdict.legacy_kind == "command" and not verdict.uncertain)
                     else None
                 )
             else:
@@ -1979,8 +1996,14 @@ Core operating principles:
         except BaseException:
             spec_obs.cancel()
             raise
-        if gen != self._gen:
+        if gen != self._gen or self._audio_stopped:
             spec_obs.cancel()
+            return
+        if verdict.uncertain or verdict.intent == "UNCERTAIN":
+            spec_obs.cancel()
+            self.log(f"realtime: PTT uncertain {said!r}; pausing safely")
+            self.halt()
+            await self.hands.status("stopped", "Paused safely — please repeat your command", self.steps)
             return
         if verdict.intent == "STOP" and verdict.addressed:
             spec_obs.cancel()
@@ -2037,7 +2060,7 @@ Core operating principles:
                 pre_obs = None
         if gen != self._gen:
             return
-        await self._submit_text(said, t0, said, initial_obs=pre_obs, by_voice=True)
+        await self._submit_text(said, t0, said, initial_obs=pre_obs, by_voice=True, expected_gen=gen)
 
     async def _go_on_or_rest(self) -> None:
         if not await self._pick_up():
