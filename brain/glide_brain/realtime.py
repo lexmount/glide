@@ -2434,7 +2434,13 @@ class RealtimeFront:
         bare = re.sub(r"[\s。，,.!！?？、~～…]+", "", self.caption())
         asked, self.asked = self.asked, False
         utt_cls = classify_utterance(self.caption(), last_spoken=self.last_said) if mine and bare else ""
-        if mine and bare and (FILLER.match(bare) or utt_cls == "ignore") and (self.set_aside or not asked):
+        # Only ignore standalone continuation/backchannel phrases ("继续", "continue", "go ahead")
+        # while a task is actively set aside; when idle/paused after user activity (`set_aside` is
+        # empty), those words must reach the model so the user can resume a paused task.
+        if mine and bare and (
+            (FILLER.match(bare) and (self.set_aside or not asked))
+            or (utt_cls == "ignore" and bool(self.set_aside))
+        ):
             self.log(f"realtime: {self.caption()!r} is backchannel/ignored, ignored")
             if self.set_aside:  # (with what they said before the nod, if that was not acted on yet)
                 self.exec_task = asyncio.create_task(self._pick_up(self._told()))

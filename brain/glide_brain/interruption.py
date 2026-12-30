@@ -31,8 +31,9 @@ _STANDALONE_CONTINUE = re.compile(
     re.I,
 )
 _REPORTED_SPEECH = re.compile(
-    r"\b(?:he|she|they|someone|it|the\s+sign|the\s+message|my\s+\w+|john|alex|sam|sarah|mike|anna|tom)\s+"
-    r"(?:said|says|told\s+\w+|shouted|yelled|asked|wrote|reads?)\b|"
+    r"\b(?:he|she|they|someone|my\s+\w+|john|alex|sam|sarah|mike|anna|tom)\s+"
+    r"(?:said|says|told\s+\w+|shouted|yelled|asked|wrote)\b.{0,30}\b(?:stop|wait|halt|pause|cancel|freeze)\b|"
+    r"\b(?:the\s+sign|the\s+message|it)\s+(?:said|says|reads?)\b.{0,30}\b(?:stop|wait|halt|pause)\b|"
     r'["“][^"”]{1,40}\b(?:stop|wait|halt|pause)\b[^"”]{0,40}["”]|'
     r"(?:他说|她说|刚才说|上面写着).{0,10}(?:停|等一下|别动)",
     re.I,
@@ -154,3 +155,48 @@ def classify_utterance(
     # Only bare/direct stops match without a model; phrases with a task object
     # (e.g. "cancel my meeting", "取消订单", "停止播放音乐") pass through as commands.
     return "command"
+
+
+_INCOMPLETE_EN_TAIL = re.compile(
+    r"(?:^|\s)(?:and|or|but|then|also|plus|to|for|from|with|without|by|at|in|on|of|into|onto|about|as|"
+    r"cc|bcc|saying|named|called|titled|labeled|tagged|under|after|before|while|if|whether|that|which|who|"
+    r"the|a|an|my|your|their|our|his|her|this|these|those|please|uh|um|er|erm|hmm|so|well|like|wait|actually|"
+    r"body|subject|title|summary|comment|description|message|line|"
+    r"give\s+it|set\s+it|make\s+it|mark\s+it|send\s+it|put\s+it|move\s+it|change\s+it|name\s+it|call\s+it|"
+    r"make|set|add|put|send|move|change|open|click|use|include|attach|reply|forward|schedule|create|save|"
+    r"select|assign|invite|rename|submit|enroll|subscribe|reserve|transfer|pay|write|type|enter|fill|choose|pick)$",
+    re.I,
+)
+_INCOMPLETE_ZH_TAIL = re.compile(
+    r"(?:和|跟|与|或|或者|然后|再|并且|而且|同时|顺便|以及|把|将|给|向|对|在|到|从|用|为|以|的|地|得|"
+    r"个|这|那|这个|那个|就是|呃|嗯|等一下|不对|给它|把它|抄送|密送|附上|加上|添加|改为|改成|换成|设为|"
+    r"叫做|命名为|标题为|内容为|写着|发给|移到|放到|保存到|回复|转发|预订|创建|修改|编辑|设置|选择|填写|输入|提交|发送)$"
+)
+_INCOMPLETE_PUNCT = re.compile(r"[,，、:：;；\-—…]+$|\.\.\.$")
+
+
+def looks_incomplete_clause(text: str) -> bool:
+    """True when an opening utterance appears to break off mid-sentence (pause/hesitation).
+
+    Used by full-duplex endpointing so 1.5-2.5 s mid-sentence pauses wait for the rest
+    of the user's sentence before dispatching committing actions.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return True
+    if _INCOMPLETE_PUNCT.search(raw):
+        return True
+    stripped = re.sub(r"[.!！?？。]+$", "", raw).strip()
+    if not stripped:
+        return True
+    # Very short opening fragment (e.g., "Uh, open", "请帮我") is likely followed by more speech.
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", stripped))
+    if has_cjk:
+        cjk_chars = len(re.findall(r"[\u4e00-\u9fff]", stripped))
+        if cjk_chars <= 5 and len(stripped) <= 10:
+            return True
+        return bool(_INCOMPLETE_ZH_TAIL.search(stripped))
+    words = re.findall(r"[A-Za-z0-9'@._-]+", stripped)
+    if len(words) <= 4:
+        return True
+    return bool(_INCOMPLETE_EN_TAIL.search(stripped))

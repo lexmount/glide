@@ -1265,6 +1265,146 @@ class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("blocked=3" in ln for ln in ctrl.logs), list(ctrl.logs))
             w.close()
 
+    async def test_paused_continue_reaches_model_without_set_aside(self):
+        """When paused after user activity (set_aside is None), '继续'/'continue'/'go ahead' must reach the model."""
+        for phrase in ("继续", "接着做", "continue", "go ahead"):
+            front = object.__new__(realtime.RealtimeFront)
+            front.obs_sig = "sig0"
+            front.caption_at = 2.0
+            front.t_speech_start = 1.0
+            front.t_stop = 2.0
+            front.last_said = ""
+            front.asked = False
+            front.set_aside = None
+            front.turn = 1
+            front.early_opened = set()
+            front.outbox = asyncio.Queue()
+            front.steps = []
+            front.request = ""
+            front.said = ""
+            front.hint = ""
+            front.untold = None
+            front.by_voice = False
+            front.meant = None
+            front.recheck = False
+            front.log = lambda m: None
+            front.caption = lambda p=phrase: p
+            front.pure_open = lambda s: None
+            front._sig = lambda obs: "sig0"
+            front._told = lambda extra="": extra
+            front._judge = lambda s: None
+            front._head_start = lambda: None
+
+            async def _obs():
+                return {"elements": []}
+
+            statuses = []
+
+            class FakeHands:
+                async def status(self, state, text="", steps=None):
+                    statuses.append((state, text))
+
+            asked_model = []
+
+            async def _ask_when_free():
+                asked_model.append(phrase)
+
+            front._observe_safely = _obs
+            front.hands = FakeHands()
+            front._ask_when_free = _ask_when_free
+
+            await front._respond(None)
+            self.assertEqual(asked_model, [phrase], f"paused phrase {phrase!r} was swallowed instead of reaching model")
+
+        # Conversely, when a task IS actively running (`set_aside` populated), standalone "继续" resumes it without interrupting!
+        front2 = object.__new__(realtime.RealtimeFront)
+        front2.obs_sig = "sig0"
+        front2.caption_at = 2.0
+        front2.t_speech_start = 1.0
+        front2.last_said = ""
+        front2.asked = False
+        front2.set_aside = {"request": "send report", "steps": []}
+        front2.log = lambda m: None
+        front2.caption = lambda: "继续"
+        front2._sig = lambda obs: "sig0"
+        front2._told = lambda: ""
+
+        async def _obs2():
+            return {"elements": []}
+
+        picked = []
+
+        async def _pick_up(told):
+            picked.append(told)
+
+        asked2 = []
+
+        async def _ask2():
+            asked2.append(True)
+
+        front2._observe_safely = _obs2
+        front2._pick_up = _pick_up
+        front2._ask_when_free = _ask2
+        await front2._respond(None)
+        await front2.exec_task
+        self.assertEqual(picked, [""])
+        self.assertEqual(asked2, [])
+
+    def test_solve_deny_default_blocks_glide_conf_and_parent_signal(self):
+        import subprocess
+
+        # 1. AST blocks generator-frame escapes
+        for bad in (
+            "g = (x for x in [1])\nprint(g.gi_frame.f_back)",
+            "print(math.f_globals)",
+        ):
+            with self.assertRaises(ValueError):
+                code_brain.run_solve(bad, timeout_s=1.0)
+
+        # 2. Even if Python restrictions were bypassed completely, macOS (deny default) Seatbelt
+        # blocks reading glide.conf (outside or inside an allowed dir), reading /Applications,
+        # and sending signals to the parent brain process.
+        if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
+            self.skipTest("macOS Seatbelt test")
+        with tempfile.TemporaryDirectory() as d:
+            conf_out = Path(d) / "glide.conf"
+            conf_out.write_text("API_KEY=sk-secret\n", encoding="utf-8")
+            allowed_dir = Path(d) / "pkg"
+            allowed_dir.mkdir()
+            conf_in = allowed_dir / "glide.conf"
+            conf_in.write_text("API_KEY=sk-nested\n", encoding="utf-8")
+
+            probe = (
+                "import os, json\n"
+                "res = {}\n"
+                f"for k, fn in [('conf_out', lambda: open({str(conf_out)!r}).read()), "
+                f"('conf_in', lambda: open({str(conf_in)!r}).read()), "
+                "('apps', lambda: open('/Applications/Safari.app/Contents/Info.plist', 'rb').read(8)), "
+                "('signal_parent', lambda: os.kill(os.getppid(), 0))]:\n"
+                "    try:\n"
+                "        fn()\n"
+                "        res[k] = 'ESCAPED'\n"
+                "    except PermissionError:\n"
+                "        res[k] = 'BLOCKED'\n"
+                "print(json.dumps(res))\n"
+            )
+            cmd = code_brain.macos_sandbox_cmd(
+                [sys.executable, "-I", "-c", probe],
+                allow_read_dirs=[str(allowed_dir)],
+            )
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            res = json.loads(proc.stdout.strip())
+            self.assertEqual(res["conf_out"], "BLOCKED")
+            self.assertEqual(res["conf_in"], "BLOCKED")
+            self.assertEqual(res["apps"], "BLOCKED")
+            self.assertEqual(res["signal_parent"], "BLOCKED")
+
+    def test_code_brain_prompt_is_general(self):
+        prompt = code_brain.CONTROLLER_SYSTEM
+        for forbidden in ("foley_0", "penguin", "terracotta flowerpot", "kx1=214", 'bins = {"a":', "7-cup"):
+            self.assertNotIn(forbidden, prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
