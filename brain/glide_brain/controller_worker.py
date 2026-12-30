@@ -952,36 +952,52 @@ class IO:
                 and 0.45 <= (b["w"] / float(max(1, b["h"]))) <= 2.2
             ]
 
-        cands = _find(tuple(map(int, hsv_lo)), tuple(map(int, hsv_hi)), min_area)
+        # When a fixed close-up/wrist `lock_box` is provided, read its color state FIRST
+        # (cyan=empty, green=locked, gold=holding) so top-view search uses ONLY the matching
+        # crosshair color and is 100% immune to green/yellow items sitting on the workspace!
+        wrist_state = None
+        green_px = cyan_px = gold_px = 0
+        if lock_box is not None:
+            lx1, ly1, lx2, ly2 = map(operator.index, lock_box)
+            patch = rgb[ly1:ly2, lx1:lx2]
+            if patch.size:
+                phsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+                # Keep cyan strictly <=100 so royal-blue objects (H=104..122) never block lock!
+                green_px = int(np.count_nonzero(cv2.inRange(phsv, (42, 80, 130), (80, 255, 255))))
+                cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (84, 70, 130), (100, 255, 255))))
+                gold_px = int(np.count_nonzero(cv2.inRange(phsv, (14, 60, 130), (38, 255, 255))))
+            locked = (green_px >= 90) and (green_px > cyan_px * 1.5)
+            holding = (not locked) and (gold_px >= 35) and (cyan_px < 40)
+            wrist_state = "gold" if holding else ("green" if locked else "cyan")
+
         found_gold = False
-        if not cands:
-            # Also detect gold/yellow held-item crosshair reticles (anti-aliased rings on light floors have S~50..90).
+        if wrist_state == "gold":
             cands = _find((14, 45, 130), (37, 255, 255), max(70, int(min_area) - 15))
             found_gold = bool(cands)
+        elif wrist_state == "cyan":
+            cands = _find((82, 45, 110), (106, 255, 255), min_area)
+            if not cands:
+                cands = _find(tuple(map(int, hsv_lo)), tuple(map(int, hsv_hi)), min_area)
+        else:
+            cands = _find(tuple(map(int, hsv_lo)), tuple(map(int, hsv_hi)), min_area)
+            if not cands:
+                cands = _find((14, 45, 130), (37, 255, 255), max(70, int(min_area) - 15))
+                found_gold = bool(cands)
         if not cands:
             return None
         c = cands[0]
-        if lock_box is not None:
-            lx1, ly1, lx2, ly2 = map(operator.index, lock_box)
-            min_px = 90
-            min_gold = 50
-        else:
+        if lock_box is None:
             cx, cy = int(round(c["x"])), int(round(c["y"]))
             lx1, ly1 = max(0, cx - 18), max(0, cy - 18)
             lx2, ly2 = min(self.W, cx + 19), min(self.H, cy + 19)
-            min_px = 25
-            min_gold = 20
-        patch = rgb[ly1:ly2, lx1:lx2]
-        if patch.size:
-            phsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
-            # Keep cyan strictly <=100 so royal-blue objects (H=104..122) never block lock!
-            green_px = int(np.count_nonzero(cv2.inRange(phsv, (42, 80, 130), (80, 255, 255))))
-            cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (84, 70, 130), (100, 255, 255))))
-            gold_px = int(np.count_nonzero(cv2.inRange(phsv, (14, 60, 130), (38, 255, 255))))
-        else:
-            green_px, cyan_px, gold_px = 0, 0, 0
-        locked = (green_px >= min_px) and (green_px > cyan_px * 1.5)
-        holding = found_gold or ((gold_px >= min_gold) and (gold_px > cyan_px * 1.5))
+            patch = rgb[ly1:ly2, lx1:lx2]
+            if patch.size:
+                phsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+                green_px = int(np.count_nonzero(cv2.inRange(phsv, (42, 80, 130), (80, 255, 255))))
+                cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (84, 70, 130), (100, 255, 255))))
+                gold_px = int(np.count_nonzero(cv2.inRange(phsv, (14, 60, 130), (38, 255, 255))))
+            locked = (green_px >= 25) and (green_px > cyan_px * 1.5)
+            holding = found_gold or ((gold_px >= 20) and (gold_px > cyan_px * 1.5))
         return {**c, "green_px": green_px, "cyan_px": cyan_px, "gold_px": gold_px, "locked": bool(locked), "holding": bool(holding)}
 
     def horizontal_bars(

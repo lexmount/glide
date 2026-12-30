@@ -926,8 +926,9 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(c2)
             self.assertTrue(c2["locked"])
             self.assertFalse(c2["holding"])
-            # Gold/yellow held-item crosshair -> tracked cleanly with holding=True!
+            # Gold/yellow held-item crosshair WITH a bright green cube on the belt -> MUST track the gold crosshair!
             rc_gold = np.full((800, 1280, 3), 50, dtype=np.uint8)
+            rc_gold[455:477, 1020:1042] = (35, 225, 65)  # green distractor cube on belt!
             cv2.circle(rc_gold, (1122, 483), 11, (245, 205, 40), 2)
             cv2.circle(rc_gold, (1080, 205), 16, (245, 205, 40), 3)
             c3 = io_obj.ring_cursor(rc_gold, (915, 415, 1245, 575), lock_box=(1050, 180, 1110, 232))

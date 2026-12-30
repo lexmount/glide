@@ -485,7 +485,7 @@ class LinuxHands:
         *,
         display: str | None = None,
         shared_frames_path: str | None = None,
-        capture_fps: float = 30.0,
+        capture_fps: float = 60.0,
         enable_atspi: bool = True,
         log=print,
     ) -> None:
@@ -518,6 +518,7 @@ class LinuxHands:
             with mss.MSS() as sct:
                 mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
                 due = time.monotonic()
+                last_ring_t = 0.0
                 while not self._stop_evt.is_set():
                     try:
                         shot = sct.grab(mon)
@@ -529,7 +530,9 @@ class LinuxHands:
                             self._last_rgb = rgb
                         if self._writer is not None:
                             self._writer.write(rgb, now_w)
-                        self.ring.push(rgb, mono_t=now_m, wall_t=now_w)
+                        if now_m - last_ring_t >= 0.05:
+                            self.ring.push(rgb, mono_t=now_m, wall_t=now_w)
+                            last_ring_t = now_m
                     except Exception:
                         time.sleep(0.05)
                     due = max(due + 1.0 / max(1.0, self._capture_fps), time.monotonic())
