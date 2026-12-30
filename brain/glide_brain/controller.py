@@ -305,7 +305,7 @@ class VisionController:
             models = [m for m in (getattr(self.front, "checker", None), getattr(self.front, "vision", None)) if m is not None]
             for llm in models:
                 try:
-                    text = await llm.quick_vision(prompt, image, max_tokens=64, timeout=4.5)
+                    text = await llm.quick_vision(prompt, image, max_tokens=64, timeout=6.5)
                     if text:
                         break
                 except Exception as exc:

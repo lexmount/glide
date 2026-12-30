@@ -55,7 +55,7 @@ class Hands:
 
 
 def make_hands(backend: str = "auto", **kwargs):
-    """Return macOS `Hands` (Glide.app HTTP client) or in-process `LinuxHands` (X11/AT-SPI)."""
+    """Return macOS `Hands` (Glide.app HTTP client), `MacOSVMHands`, or in-process `LinuxHands`."""
     import sys
 
     choice = backend.lower().strip()
@@ -65,4 +65,8 @@ def make_hands(backend: str = "auto", **kwargs):
         from .linux_hands import LinuxHands
 
         return LinuxHands(**kwargs)
+    if choice in ("macos_vm", "macos-vm", "mac_vm"):
+        from .macos_vm_hands import MacOSVMHands
+
+        return MacOSVMHands(**kwargs)
     return Hands()

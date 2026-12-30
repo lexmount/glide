@@ -991,6 +991,64 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             rd.close()
             w.close()
 
+    async def test_macos_vm_hands_pure_gui_protocol(self):
+        from glide_brain import hands, macos_vm_hands
+
+        img = np.full((2400, 3840, 3), (90, 60, 30), dtype=np.uint8)
+        _, enc = cv2.imencode(".png", img)
+        png_bytes = enc.tobytes()
+        calls = []
+
+        class FakeResp:
+            def __init__(self, *, content=b"", data=None):
+                self.content = content
+                self._data = data or {}
+                self.status_code = 200
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self._data
+
+        class FakeHTTP:
+            async def get(self, path, timeout=None):
+                calls.append(("GET", path))
+                return FakeResp(content=png_bytes)
+
+            async def post(self, path, json=None, timeout=None):
+                calls.append(("POST", path, json))
+                cmd = (json or {}).get("command") or []
+                if len(cmd) >= 3 and "NSScreen" in cmd[2]:
+                    out = {
+                        "screen_w": 1920.0, "screen_h": 1200.0, "app": "Notes", "pid": 77,
+                        "window": "All iCloud",
+                        "elements": [{"id": 1, "role": "Button", "name": "New Note", "x": 120.0, "y": 80.0, "w": 30.0, "h": 24.0}],
+                        "apps": ["Finder", "Notes", "Safari"], "read_ms": 42.0,
+                    }
+                    return FakeResp(data={"returncode": 0, "output": __import__("json").dumps(out), "error": ""})
+                return FakeResp(data={"returncode": 0, "output": '{"ok": true}', "error": ""})
+
+            async def aclose(self):
+                return None
+
+        h = hands.make_hands("macos_vm", server_url="http://127.0.0.1:5000")
+        self.assertIsInstance(h, macos_vm_hands.MacOSVMHands)
+        h.http = FakeHTTP()
+        obs = await h.observe(screenshot=True, max_width=1280, quality=0.7)
+        self.assertEqual(obs["app"], "Notes")
+        self.assertEqual(obs["elements"][0]["name"], "New Note")
+        self.assertEqual(obs["screenshot"]["width"], 1280)
+        self.assertAlmostEqual(obs["screenshot"]["pt_per_px"], 1920.0 / 1280.0, delta=0.01)
+        res = await h.act({"op": "click", "id": 1})
+        self.assertTrue(res["ok"])
+        # Verify strictly shell=False pure GUI invocation (never direct bash!)
+        post_calls = [c[2] for c in calls if c[0] == "POST"]
+        self.assertTrue(all(p.get("shell") is False for p in post_calls))
+        grid = await h.call("/grid", {"cols": 64})
+        self.assertEqual(grid["cols"], 64)
+        await h.close()
+
 
 if __name__ == "__main__":
     unittest.main()

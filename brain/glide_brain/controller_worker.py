@@ -938,7 +938,7 @@ class IO:
             xs = np.arange(a + 14, b - 13, dtype=int)
             if len(xs) >= 6:
                 ys = np.interp(xs, [a, b], [ya, yb]).astype(int)
-                yy = np.clip(ys[None, :] + np.arange(-42, 43)[:, None], 0, self.H - 1)
+                yy = np.clip(ys[None, :] + np.arange(-75, 46)[:, None], 0, self.H - 1)
                 band_hsv = cv2.cvtColor(rgb[yy, xs[None, :]], cv2.COLOR_RGB2HSV)
                 ink = (
                     (band_hsv[:, :, 0] >= 82)
