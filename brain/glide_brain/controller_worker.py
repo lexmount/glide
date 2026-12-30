@@ -383,7 +383,8 @@ class IO:
                 out.append({
                     "id": tid, "x": float(b["x"]), "y": float(b["y"]),
                     "vx": 0.0, "vy": 0.0, "speed": 0.0,
-                    "vx_s": 0.0, "vy_s": 0.0, "speed_s": 0.0, "t": now, "_mv_t": now,
+                    "vx_s": 0.0, "vy_s": 0.0, "pvx_s": 0.0, "pvy_s": 0.0,
+                    "speed_s": 0.0, "t": now, "_mv_t": now,
                     "area": int(b.get("area", 0)), "missed": 0, "blob": b,
                 })
             return out
@@ -413,10 +414,13 @@ class IO:
             for tr in tracks:
                 nvx = tr.get("vx", 0.0) * (0.55 if decay_v else 1.0)
                 nvy = tr.get("vy", 0.0) * (0.55 if decay_v else 1.0)
+                npvx_s = float(tr.get("pvx_s", 0.0)) * (0.55 if decay_v else 1.0)
+                npvy_s = float(tr.get("pvy_s", 0.0)) * (0.55 if decay_v else 1.0)
                 nvx_s = float(tr.get("vx_s", 0.0)) * 0.60
                 nvy_s = float(tr.get("vy_s", 0.0)) * 0.60
                 settled.append({
                     **tr, "vx": nvx, "vy": nvy, "speed": math.hypot(nvx, nvy),
+                    "pvx_s": npvx_s, "pvy_s": npvy_s,
                     "vx_s": nvx_s, "vy_s": nvy_s, "speed_s": math.hypot(nvx_s, nvy_s),
                     "t": now, "_dup": dup_n,
                 })
@@ -425,7 +429,16 @@ class IO:
             return settled
 
         yw = max(0.2, float(y_weight))
-        preds = [(tr["x"] + tr.get("vx", 0.0) * 0.85, tr["y"] + tr.get("vy", 0.0) * 0.45) for tr in tracks]
+        # Time-normalized constant-velocity prediction (accurate across variable 15-60Hz frame intervals).
+        preds = []
+        for tr in tracks:
+            dt_p = max(0.008, min(0.15, now - float(tr.get("t", now))))
+            pvx_s = float(tr.get("pvx_s", 0.0))
+            pvy_s = float(tr.get("pvy_s", 0.0))
+            if pvx_s != 0.0 or pvy_s != 0.0:
+                preds.append((tr["x"] + pvx_s * dt_p * 0.85, tr["y"] + pvy_s * dt_p * 0.50))
+            else:
+                preds.append((tr["x"] + tr.get("vx", 0.0) * 0.85, tr["y"] + tr.get("vy", 0.0) * 0.45))
         # When fewer blobs are detected than active tracks, omit merged/occluded blobs (either
         # oversized OR lying within true physical overlap range of >=2 predicted tracks) so
         # crossing tracks coast smoothly by constant velocity without flipping IDs.
@@ -504,12 +517,17 @@ class IO:
                 # centroid jitter averages to ~0 px/s when stationary while reacting in <50ms!
                 inst_vx_s = 0.0 if abs(dx) < 1.2 else (dx / dt)
                 inst_vy_s = 0.0 if abs(dy) < 1.2 else (dy / dt)
-                pvx_s, pvy_s = float(tr.get("vx_s", 0.0)), float(tr.get("vy_s", 0.0))
-                vx_s = 0.40 * inst_vx_s + 0.60 * pvx_s
-                vy_s = 0.40 * inst_vy_s + 0.60 * pvy_s
+                old_pvx_s = float(tr.get("pvx_s", 0.0))
+                old_pvy_s = float(tr.get("pvy_s", 0.0))
+                pvx_s = inst_vx_s if old_pvx_s == 0.0 else (0.78 * inst_vx_s + 0.22 * old_pvx_s)
+                pvy_s = inst_vy_s if old_pvy_s == 0.0 else (0.78 * inst_vy_s + 0.22 * old_pvy_s)
+                pvx_smooth, pvy_smooth = float(tr.get("vx_s", 0.0)), float(tr.get("vy_s", 0.0))
+                vx_s = 0.40 * inst_vx_s + 0.60 * pvx_smooth
+                vy_s = 0.40 * inst_vy_s + 0.60 * pvy_smooth
                 next_tracks.append({
                     "id": tr["id"], "x": nx, "y": ny, "vx": vx, "vy": vy,
                     "speed": math.hypot(vx, vy),
+                    "pvx_s": pvx_s, "pvy_s": pvy_s,
                     "vx_s": vx_s, "vy_s": vy_s, "speed_s": math.hypot(vx_s, vy_s), "t": now, "_mv_t": now, "_dup": 0,
                     "area": int(b.get("area", 0)), "missed": 0, "blob": b,
                 })
@@ -518,12 +536,22 @@ class IO:
                 damp_x = 0.96 if m_next <= 6 else 0.86
                 damp_y = 0.55 if m_next <= 6 else 0.40
                 nvx, nvy = tr.get("vx", 0.0) * damp_x, tr.get("vy", 0.0) * damp_y
-                nx = max(0.0, min(float(self.W - 1), tr["x"] + tr.get("vx", 0.0)))
-                ny = max(0.0, min(float(self.H - 1), tr["y"] + nvy))
-                vx_s, vy_s = nvx / dt, nvy / dt
+                old_pvx_s = float(tr.get("pvx_s", 0.0))
+                old_pvy_s = float(tr.get("pvy_s", 0.0))
+                if old_pvx_s != 0.0 or old_pvy_s != 0.0:
+                    nx = max(0.0, min(float(self.W - 1), tr["x"] + old_pvx_s * min(dt, 0.15)))
+                    ny = max(0.0, min(float(self.H - 1), tr["y"] + old_pvy_s * min(dt, 0.15) * damp_y))
+                    npvx_s, npvy_s = old_pvx_s * damp_x, old_pvy_s * damp_y
+                    vx_s, vy_s = npvx_s, npvy_s
+                else:
+                    nx = max(0.0, min(float(self.W - 1), tr["x"] + tr.get("vx", 0.0)))
+                    ny = max(0.0, min(float(self.H - 1), tr["y"] + nvy))
+                    npvx_s, npvy_s = nvx / dt, nvy / dt
+                    vx_s, vy_s = npvx_s, npvy_s
                 next_tracks.append({
                     **tr, "x": nx, "y": ny, "vx": nvx, "vy": nvy,
                     "speed": math.hypot(nvx, nvy),
+                    "pvx_s": npvx_s, "pvy_s": npvy_s,
                     "vx_s": vx_s, "vy_s": vy_s, "speed_s": math.hypot(vx_s, vy_s), "t": now, "_mv_t": now, "_dup": 0,
                     "missed": m_next,
                 })
@@ -535,6 +563,7 @@ class IO:
                 next_tracks.append({
                     "id": tid, "x": float(b["x"]), "y": float(b["y"]),
                     "vx": 0.0, "vy": 0.0, "speed": 0.0,
+                    "pvx_s": 0.0, "pvy_s": 0.0,
                     "vx_s": 0.0, "vy_s": 0.0, "speed_s": 0.0, "t": now, "_mv_t": now,
                     "area": int(b.get("area", 0)), "missed": 0, "blob": b,
                 })
@@ -938,20 +967,22 @@ class IO:
             xs = np.arange(a + 14, b - 13, dtype=int)
             if len(xs) >= 6:
                 ys = np.interp(xs, [a, b], [ya, yb]).astype(int)
-                yy = np.clip(ys[None, :] + np.arange(-75, 46)[:, None], 0, self.H - 1)
-                band_hsv = cv2.cvtColor(rgb[yy, xs[None, :]], cv2.COLOR_RGB2HSV)
-                ink = (
-                    (band_hsv[:, :, 0] >= 82)
-                    & (band_hsv[:, :, 0] <= 115)
-                    & (band_hsv[:, :, 1] >= 12)
-                    & (band_hsv[:, :, 2] >= int(bridge_v))
+                y_cap = min(self.H - 1, max(y0 + 10, y1 - 50))
+                yy = np.clip(ys[None, :] + np.arange(-70, 22)[:, None], 0, y_cap)
+                r_sub = rgb[yy, xs[None, :]]
+                # Glowing drawn-bridge core (bright icy-white stroke, immune to blue waterline,
+                # snowy distant peaks, and partial floating ice rafts) must span >72% of gap width!
+                core = (
+                    (r_sub[:, :, 2] >= max(230, int(bridge_v)))
+                    & (r_sub[:, :, 1] >= max(220, int(bridge_v)))
+                    & (r_sub[:, :, 0] >= int(bridge_v))
                 )
-                cov = float(np.mean(np.any(ink, axis=0)))
+                cov = float(np.mean(np.any(core, axis=0)))
             else:
                 cov = 1.0
             out.append({
                 "x1": int(a), "y1": int(ya), "x2": int(b), "y2": int(yb),
-                "w": int(gap_w), "covered": bool(cov > 0.38), "coverage": round(cov, 3),
+                "w": int(gap_w), "covered": bool(cov > 0.72), "coverage": round(cov, 3),
                 "banks": len(banks),
             })
         return out

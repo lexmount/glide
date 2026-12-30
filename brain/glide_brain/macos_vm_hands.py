@@ -222,11 +222,14 @@ MOD_FLAGS = {
     "option": Quartz.kCGEventFlagMaskAlternate,
 }
 
+_SRC = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStatePrivate)
+
 def _post(ev):
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
 
 def _move(x, y):
-    ev = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (float(x), float(y)), Quartz.kCGMouseButtonLeft)
+    ev = Quartz.CGEventCreateMouseEvent(_SRC, Quartz.kCGEventMouseMoved, (float(x), float(y)), Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventSetFlags(ev, 0)
     _post(ev)
 
 def _click(x, y, button="left", clicks=1):
@@ -238,11 +241,13 @@ def _click(x, y, button="left", clicks=1):
     else:
         dn, up, btn = Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp, Quartz.kCGMouseButtonLeft
     for i in range(1, int(clicks) + 1):
-        e1 = Quartz.CGEventCreateMouseEvent(None, dn, pt, btn)
+        e1 = Quartz.CGEventCreateMouseEvent(_SRC, dn, pt, btn)
+        Quartz.CGEventSetFlags(e1, 0)
         Quartz.CGEventSetIntegerValueField(e1, Quartz.kCGMouseEventClickState, i)
         _post(e1)
         time.sleep(0.025)
-        e2 = Quartz.CGEventCreateMouseEvent(None, up, pt, btn)
+        e2 = Quartz.CGEventCreateMouseEvent(_SRC, up, pt, btn)
+        Quartz.CGEventSetFlags(e2, 0)
         Quartz.CGEventSetIntegerValueField(e2, Quartz.kCGMouseEventClickState, i)
         _post(e2)
         if i < clicks:
@@ -277,14 +282,12 @@ def _key_combo(combo, times=1):
         else:
             raise ValueError(f"unknown macOS key: {main!r}")
     for _ in range(max(1, int(times))):
-        e1 = Quartz.CGEventCreateKeyboardEvent(None, code, True)
-        if flags:
-            Quartz.CGEventSetFlags(e1, flags)
+        e1 = Quartz.CGEventCreateKeyboardEvent(_SRC, code, True)
+        Quartz.CGEventSetFlags(e1, flags)
         _post(e1)
         time.sleep(0.02)
-        e2 = Quartz.CGEventCreateKeyboardEvent(None, code, False)
-        if flags:
-            Quartz.CGEventSetFlags(e2, flags)
+        e2 = Quartz.CGEventCreateKeyboardEvent(_SRC, code, False)
+        Quartz.CGEventSetFlags(e2, 0)
         _post(e2)
         time.sleep(0.03)
 
@@ -296,21 +299,26 @@ def _type_unicode(text):
         if ch == "\t":
             _key_combo("tab")
             continue
-        e1 = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+        e1 = Quartz.CGEventCreateKeyboardEvent(_SRC, 0, True)
+        Quartz.CGEventSetFlags(e1, 0)
         Quartz.CGEventKeyboardSetUnicodeString(e1, len(ch), ch)
         _post(e1)
-        e2 = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+        e2 = Quartz.CGEventCreateKeyboardEvent(_SRC, 0, False)
+        Quartz.CGEventSetFlags(e2, 0)
         Quartz.CGEventKeyboardSetUnicodeString(e2, len(ch), ch)
         _post(e2)
         time.sleep(0.012)
 
 def _paste(text):
-    pb = AppKit.NSPasteboard.generalPasteboard()
-    pb.clearContents()
-    pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
-    time.sleep(0.03)
+    try:
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=5)
+    except Exception:
+        pb = AppKit.NSPasteboard.generalPasteboard()
+        pb.clearContents()
+        pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
+    time.sleep(0.04)
     _key_combo("cmd+v")
-    time.sleep(0.05)
+    time.sleep(0.06)
 
 if kind in ("click", "press", "double", "right", "hover"):
     x, y = float(op["x"]), float(op["y"])
@@ -348,7 +356,8 @@ elif kind == "scroll":
         time.sleep(0.02)
     dy = int(op.get("dy") or -5)
     # Positive dy = scroll up, negative dy = scroll down.
-    ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 1, dy)
+    ev = Quartz.CGEventCreateScrollWheelEvent(_SRC, Quartz.kCGScrollEventUnitLine, 1, dy)
+    Quartz.CGEventSetFlags(ev, 0)
     _post(ev)
 elif kind == "drag":
     path = op.get("path") or []
@@ -356,17 +365,23 @@ elif kind == "drag":
         pts = [(float(p[0]), float(p[1])) for p in path]
         _move(*pts[0])
         time.sleep(0.03)
-        _post(Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, pts[0], Quartz.kCGMouseButtonLeft))
+        e0 = Quartz.CGEventCreateMouseEvent(_SRC, Quartz.kCGEventLeftMouseDown, pts[0], Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventSetFlags(e0, 0)
+        _post(e0)
         time.sleep(0.04)
         for a, b in zip(pts, pts[1:]):
             steps = 8
             for k in range(1, steps + 1):
                 px = a[0] + (b[0] - a[0]) * k / steps
                 py = a[1] + (b[1] - a[1]) * k / steps
-                _post(Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDragged, (px, py), Quartz.kCGMouseButtonLeft))
+                em = Quartz.CGEventCreateMouseEvent(_SRC, Quartz.kCGEventLeftMouseDragged, (px, py), Quartz.kCGMouseButtonLeft)
+                Quartz.CGEventSetFlags(em, 0)
+                _post(em)
                 time.sleep(0.015)
         time.sleep(0.03)
-        _post(Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, pts[-1], Quartz.kCGMouseButtonLeft))
+        eu = Quartz.CGEventCreateMouseEvent(_SRC, Quartz.kCGEventLeftMouseUp, pts[-1], Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventSetFlags(eu, 0)
+        _post(eu)
 elif kind == "select":
     _click(op["x"], op["y"], clicks=3)
 elif kind == "open":
