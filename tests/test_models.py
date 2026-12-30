@@ -3,6 +3,7 @@
     brain/.venv/bin/python -m unittest discover -s tests"""
 import asyncio
 import json
+import socket
 import os
 import sys
 import tempfile
@@ -351,8 +352,10 @@ class Slow(unittest.IsolatedAsyncioTestCase):
                     pass
             else:  # a line that takes no more data
                 await asyncio.sleep(9)
-        server = await asyncio.start_server(serve, "127.0.0.1", 0, limit=1024)
-        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
+        ear = socket.create_server(("127.0.0.1", 0))
+        ear.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)  # or macOS lets it grow until all has arrived
+        server = await asyncio.start_server(serve, sock=ear, limit=1024)
+        url = f"http://127.0.0.1:{ear.getsockname()[1]}/v1"
         for reads, size in ((False, 20_000_000), (False, 700_000), (True, 700_000)):  # (the smaller fits into the buffers)
             if reads:
                 got.set()
