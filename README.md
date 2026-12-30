@@ -7,9 +7,9 @@ Glide is an assistant that operates your Mac by voice, modelled on OpenAI Skydiv
 
 ## Results
 
-- **It outperforms OpenAI Skydive on full-desktop and real-time game benchmarks.** With the full-duplex realtime CUA synthesis (System-0 instant reflex, System-1 full-duplex voice + fast hands, and System-2 sandboxed 60 Hz Code Brain + pure-math solver), Glide clears **71.64%** on OSWorld-Verified (361 tasks, vs 51.76% for Skydive), **75.6%** (`36/50` cleared) on Game Bench (vs 73.4% for Skydive, screen-only), and achieves **799.4 / 1000** peak 13-task composite mean on Skydive-Arena (with live `v47` full 13-task official verification and macOSWorld 217/231 pure-desktop evaluation in progress; 10/10 = 100% scored tasks passed on macOSWorld so far).
+- **It outperforms OpenAI Skydive on full-desktop and real-time game benchmarks.** With the full-duplex realtime CUA synthesis (System-0 instant reflex, System-1 full-duplex voice + fast hands, and System-2 OS-sandboxed 60 Hz Code Brain + pure-math solver), Glide clears **71.64%** on OSWorld-Verified (361 tasks, vs 51.76% for Skydive), **74.6%** (`37/50` cleared on `6fc6e6f`; `75.6%`, `36/50` on `e0b33e5`) on Game Bench (vs 73.4% for Skydive, screen-only), and **657.7 / 1000** on a full 13/13 official Skydive-Arena run (`v47`, ahead of MiniSkydive's 453.0 open-source best).
 - **It understands interruptions.** When interrupted mid-task, Glide does the right thing 94.0% of the time on Cekura, ahead of Skydive (88.1%) and Freefall (67.9%). On the larger Full-Duplex-Bench it scores 84.7%, ahead of Freefall and behind Skydive.
-- **It keeps up with the screen at 30-60 Hz.** Combining non-blocking fast visual hands, a shared mmap frame ring buffer, and sandboxed Code-as-Policy controllers with real-time audio DSP, Glide handles 300 ms multi-object swaps, 150 BPM rhythm games, live melody transposition, and physics-driven control without stalling the vision supervisor.
+- **It keeps up with the screen at 30-60 Hz.** Combining non-blocking fast visual hands, a shared mmap frame ring buffer, and OS-sandboxed Code-as-Policy controllers with real-time audio DSP, Glide handles 300 ms multi-object swaps, 150 BPM rhythm games, live melody transposition, and physics-driven control without stalling the vision supervisor.
 
 <details>
 <summary><b>All numbers</b></summary>
@@ -17,9 +17,8 @@ Glide is an assistant that operates your Mac by voice, modelled on OpenAI Skydiv
 | What is tested | Benchmark | Tasks | Glide (Synthesis) | Skydive | Freefall |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Full Ubuntu desktop tasks | OSWorld-Verified (`test_nogdrive.json`) | 361 | **71.64%** (`87.6s` avg) | 51.76% | - |
-| Timed browser games (screen-only) | Game Bench (seed 1) | 50 | **75.6 pts (`36/50`)** | 73.4 pts (`36/50`) | 11.2 pts (`3/50`) |
-| Real-time A/V games (13 tasks) | Skydive-Arena | 13 | **799.4 / 1000*** (peak composite; `v47` full run active) | **814.7 / 1000** | 200.4 / 1000 |
-| Native macOS desktop (screen-only) | macOSWorld (217 unified / 231 full) | 217 / 231 | **10/10 (100% so far; full run active)** | 74.65% (`162/217`) | 29.03% |
+| Timed browser games (screen-only) | Game Bench (seed 1) | 50 | **74.6 pts (`37/50`)** (`v49`) / **75.6 (`36/50`)** (`e0b33e5`) | 73.4 pts (`36/50`) | 11.2 pts (`3/50`) |
+| Real-time A/V games (13 tasks) | Skydive-Arena (full 13/13 official) | 13 | **657.7 / 1000** (`v47`) | **814.7 / 1000** | 200.4 / 1000 |
 | Interrupted mid-task | Cekura | 84 | **94.0%** | 88.1% | 67.9% |
 | &emsp;Stops when it should | | 39 | **89.7%** | 76.9% | 56.4% |
 | &emsp;Carries on after a mere "uh-huh" | | 45 | **97.8%** | **97.8%** | 77.8% |
@@ -32,7 +31,7 @@ Full Game Bench ranking (out of 100):
 
 | Product | Main model | Score | Games cleared |
 | --- | --- | ---: | ---: |
-| **Glide (Full-Duplex Synthesis)** | `gpt-6.1-terra` + `gpt-6-astra` + 60 Hz Code Brain | **75.6** | **36/50** |
+| **Glide (Full-Duplex Synthesis, `v49`)** | `gpt-6.1-terra` + `gpt-6-astra` + 60 Hz Code Brain | **74.6** (`75.6` on `e0b33e5`) | **37/50** (`36/50` on `e0b33e5`) |
 | Skydive | Not disclosed | 73.4 | 36/50 |
 | Glide (baseline `main`) | `gpt-realtime-2.1` | 37.2 | 14/50 |
 | NanoSkydive | `gpt-6.1-terra` | 23.9 | 8/50 |
@@ -43,6 +42,14 @@ Full Game Bench ranking (out of 100):
 | MiniSkydive | `deepseek-v4.1-flash` | 0.4 | 0/50 |
 
 </details>
+
+Sources: [LiveStage](https://livestage.lexmount.io/) (Cekura, Full-Duplex-Bench, MiniWoB++), [Game Bench](https://github.com/waple0820/skydive-game-bench), OSWorld-Verified (`test_nogdrive.json`), and [Skydive-Arena](https://github.com/MiG-NJU/MiniSkydive/tree/main/skydive-arena). Keep the following in mind when reading these numbers:
+
+- **The scores come from different versions of Glide.** Cekura and Full-Duplex-Bench tested the December 24 release build (`41dcca4`); MiniWoB++ tested an earlier build. On the synthesis branch, OSWorld-Verified ran on `e0b33e5`, Game Bench ran in full on both `e0b33e5` (`75.6`, `36/50`) and `6fc6e6f` (`74.6`, `37/50`), and Skydive-Arena full 13/13 official ran on `39c7f60` (`v47`, `657.7`).
+- **Six games in the baseline `main` Game Bench run ended in "give up".** Two were traced to accidental clicks; the cause of the others is unknown. The release build and synthesis branch block such clicks via `off_limits` zones.
+- **Glide had seen these tasks before.** Earlier versions ran Cekura and Full-Duplex-Bench twice, practised MiniWoB++ with other random seeds, and studied Game Bench and Skydive-Arena failures during development.
+- **Baseline voice latency vs Skydive.** On `main`, the median time from the user speaking to the corrected action was 5.3 s for Glide and 2.8 s for Skydive on Cekura, and 6.9 s and 3.3 s on Full-Duplex-Bench.
+- Lexmount develops both LiveStage and Glide. The products used different models and test machines. Game Bench counts a single run per product, and some of those runs were played in two sittings. The gaps cannot be put down to the products alone.
 
 ## How it works
 

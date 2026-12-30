@@ -22,10 +22,13 @@ import io
 import itertools
 import json
 import math
+import os
 import re
+import subprocess
+import sys
 import time
-from contextlib import redirect_stdout
-from typing import Any
+from pathlib import Path
+from typing import Any, Iterable
 
 try:
     import numpy as np
@@ -417,16 +420,170 @@ async def generate_controller(
     return None, last_err
 
 
+# -- OS-level process sandboxing helpers (macOS Seatbelt + Linux rlimits) ---
+
+def _sb_escape(path: str) -> str:
+    return path.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def macos_sandbox_cmd(
+    cmd: list[str],
+    *,
+    allow_read_files: Iterable[str] = (),
+    allow_read_dirs: Iterable[str] = (),
+) -> list[str]:
+    """Wrap `cmd` in macOS `sandbox-exec` denying network, writes, fork/exec, and user files."""
+    if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+        return cmd
+    exe_paths = {str(Path(sys.executable)), str(Path(sys.executable).resolve())}
+    if cmd:
+        exe_paths.add(str(Path(cmd[0])))
+        try:
+            exe_paths.add(str(Path(cmd[0]).resolve()))
+        except OSError:
+            pass
+    dir_paths = set()
+    for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix, *allow_read_dirs):
+        if not p:
+            continue
+        dir_paths.add(str(Path(p)))
+        try:
+            dir_paths.add(str(Path(p).resolve()))
+        except OSError:
+            pass
+    file_paths = set()
+    for p in allow_read_files:
+        if not p:
+            continue
+        file_paths.add(str(Path(p)))
+        try:
+            file_paths.add(str(Path(p).resolve()))
+        except OSError:
+            pass
+
+    allow_exec = " ".join(f'(literal "{_sb_escape(p)}")' for p in sorted(exe_paths))
+    allow_rules = [f'(subpath "{_sb_escape(p)}")' for p in sorted(dir_paths)]
+    allow_rules.extend(f'(literal "{_sb_escape(p)}")' for p in sorted(file_paths))
+    allow_read_clause = f'(allow file-read-data {" ".join(allow_rules)})' if allow_rules else ""
+    profile = (
+        "(version 1)"
+        "(allow default)"
+        "(deny network*)"
+        "(deny file-write*)"
+        "(deny process-fork)"
+        "(deny process-exec)"
+        f"(allow process-exec {allow_exec})"
+        '(deny file-read-data (subpath "/Users") (subpath "/etc") (subpath "/private/etc") '
+        '(subpath "/tmp") (subpath "/private/tmp") (subpath "/var") (subpath "/private/var"))'
+        f"{allow_read_clause}"
+    )
+    return ["/usr/bin/sandbox-exec", "-p", profile, *cmd]
+
+
 # -- Pure-computation sandboxed solver (black-box safe!) -------------------
 
 _SOLVE_FORBIDDEN = frozenset({
     "os", "sys", "subprocess", "socket", "http", "urllib", "ctypes", "pathlib",
     "shutil", "importlib", "builtins", "open", "exec", "eval", "compile", "__import__",
+    "codecs", "io", "inspect", "gc", "signal", "resource", "pty", "fcntl",
+})
+_SOLVE_FORBIDDEN_ATTRS = frozenset({
+    "codecs", "builtins", "sys", "os", "modules", "popen", "system", "open",
+    "load", "save", "savez", "savez_compressed", "loadtxt", "savetxt",
+    "genfromtxt", "fromfile", "tofile", "memmap", "ctypeslib",
 })
 
+_SOLVE_CHILD_BOOTSTRAP = r"""
+import ast, collections, functools, heapq, io, itertools, json, math, re, statistics, sys, types
+from contextlib import redirect_stdout
 
-def run_solve(code: str, *, timeout_s: float = 2.0) -> str:
-    """Execute pure-computation Python (math/logic/scheduling/BFS/A*) with ZERO I/O or OS access."""
+try:
+    import resource
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+    cpu_lim = max(1, int(float(sys.argv[1]) + 1.0))
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim))
+except Exception:
+    pass
+
+try:
+    import pyseccomp as _sc
+    _g = _sc.SyscallFilter(defaction=_sc.ALLOW)
+    for _name in ("socket", "socketpair", "connect", "clone", "clone3", "fork", "vfork", "execve", "execveat", "io_uring_setup"):
+        try:
+            _g.add_rule(_sc.ERRNO(1), _name)
+        except Exception:
+            pass
+    _g.load()
+except Exception:
+    pass
+
+def _ns(mod, names):
+    return types.SimpleNamespace(**{k: getattr(mod, k) for k in names if hasattr(mod, k)})
+
+_safe_math = _ns(math, [k for k in dir(math) if not k.startswith("_")])
+_safe_collections = _ns(collections, ("deque", "Counter", "defaultdict", "OrderedDict", "namedtuple", "ChainMap"))
+_safe_heapq = _ns(heapq, ("heappush", "heappop", "heappushpop", "heapify", "heapreplace", "merge", "nlargest", "nsmallest"))
+_safe_itertools = _ns(itertools, [k for k in dir(itertools) if not k.startswith("_")])
+_safe_functools = _ns(functools, ("lru_cache", "cache", "reduce", "partial", "cmp_to_key"))
+_safe_re = _ns(re, ("search", "match", "fullmatch", "findall", "finditer", "sub", "subn", "split", "compile", "escape", "I", "M", "S", "X", "IGNORECASE", "MULTILINE", "DOTALL"))
+_safe_json = _ns(json, ("loads", "dumps"))
+_safe_statistics = _ns(statistics, ("mean", "fmean", "median", "median_low", "median_high", "mode", "multimode", "pstdev", "pvariance", "stdev", "variance", "quantiles"))
+
+_allowed_mods = {
+    "math": _safe_math,
+    "collections": _safe_collections,
+    "heapq": _safe_heapq,
+    "itertools": _safe_itertools,
+    "functools": _safe_functools,
+    "re": _safe_re,
+    "json": _safe_json,
+    "statistics": _safe_statistics,
+}
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    root = str(name).split(".")[0]
+    if root not in _allowed_mods:
+        raise ImportError(f"solve forbids import {name!r}")
+    return _allowed_mods[root]
+
+import builtins as _b
+_safe_builtins = {
+    k: getattr(_b, k)
+    for k in (
+        "abs", "all", "any", "bin", "bool", "chr", "complex", "dict", "divmod",
+        "enumerate", "filter", "float", "format", "frozenset", "hash", "hex",
+        "int", "isinstance", "iter", "len", "list", "map", "max", "min", "next",
+        "oct", "ord", "pow", "print", "range", "repr", "reversed", "round",
+        "set", "slice", "sorted", "str", "sum", "tuple", "zip",
+        "Exception", "ValueError", "KeyError", "IndexError", "TypeError", "ZeroDivisionError",
+    )
+}
+_safe_builtins["__import__"] = _safe_import
+
+_code = sys.stdin.read()
+_tree = ast.parse(_code)
+_space = {
+    "__builtins__": _safe_builtins,
+    "math": _safe_math,
+    "collections": _safe_collections,
+    "heapq": _safe_heapq,
+    "itertools": _safe_itertools,
+    "functools": _safe_functools,
+    "json": _safe_json,
+    "re": _safe_re,
+    "statistics": _safe_statistics,
+}
+_buf = io.StringIO()
+with redirect_stdout(_buf):
+    exec(compile(_tree, "<solve>", "exec"), _space, _space)
+_out = _buf.getvalue().strip()
+if not _out and "result" in _space:
+    _out = repr(_space["result"])
+sys.stdout.write((_out or "(no output)")[:2500])
+"""
+
+
+def _validate_solve_ast(code: str) -> None:
     tree = ast.parse(code)
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -436,53 +593,69 @@ def run_solve(code: str, *, timeout_s: float = 2.0) -> str:
                     raise ValueError(f"solve forbids import {n!r}")
         elif isinstance(node, ast.Name) and node.id in _SOLVE_FORBIDDEN:
             raise ValueError(f"solve forbids {node.id!r}")
-        elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
+        elif isinstance(node, ast.Attribute) and (
+            (node.attr.startswith("__") and node.attr.endswith("__")) or node.attr in _SOLVE_FORBIDDEN_ATTRS
+        ):
             raise ValueError(f"solve forbids {node.attr!r}")
 
-    allowed_mods = {
-        "math": math,
-        "collections": collections,
-        "heapq": heapq,
-        "itertools": itertools,
-        "functools": __import__("functools"),
-        "re": re,
-        "json": json,
-        "statistics": __import__("statistics"),
-    }
 
-    def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-        root = str(name).split(".")[0]
-        if root not in allowed_mods:
-            raise ImportError(f"solve forbids import {name!r}")
-        return allowed_mods[root]
+def _solve_cmd(timeout_s: float) -> list[str]:
+    base = [sys.executable, "-I", "-c", _SOLVE_CHILD_BOOTSTRAP, str(float(timeout_s))]
+    return macos_sandbox_cmd(base)
 
-    safe_builtins = {
-        k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k)
-        for k in (
-            "abs", "all", "any", "bin", "bool", "chr", "complex", "dict", "divmod",
-            "enumerate", "filter", "float", "format", "frozenset", "hash", "hex",
-            "int", "isinstance", "iter", "len", "list", "map", "max", "min", "next",
-            "oct", "ord", "pow", "print", "range", "repr", "reversed", "round",
-            "set", "slice", "sorted", "str", "sum", "tuple", "zip",
+
+def run_solve(code: str, *, timeout_s: float = 2.0) -> str:
+    """Execute pure-computation Python in an OS-sandboxed subprocess killed cleanly on timeout."""
+    _validate_solve_ast(code)
+    cmd = _solve_cmd(timeout_s)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
+    )
+    try:
+        out, err = proc.communicate(input=code, timeout=max(0.2, float(timeout_s)))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise TimeoutError(f"solve timed out after {timeout_s:.1f}s")
+    if proc.returncode != 0:
+        msg = (err or out or f"exit {proc.returncode}").strip().splitlines()
+        raise RuntimeError(msg[-1][:300] if msg else f"solve failed (exit {proc.returncode})")
+    return (out.strip() or "(no output)")[:2500]
+
+
+async def run_solve_async(code: str, *, timeout_s: float = 2.5) -> str:
+    """Async OS-sandboxed pure-computation solver with guaranteed process termination on timeout."""
+    _validate_solve_ast(code)
+    cmd = _solve_cmd(timeout_s)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env={"PATH": "/usr/bin:/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
+    )
+    try:
+        raw_out, raw_err = await asyncio.wait_for(
+            proc.communicate(input=code.encode("utf-8")),
+            timeout=max(0.2, float(timeout_s)),
         )
-    }
-    safe_builtins["__import__"] = _safe_import
-    ns = {
-        "__builtins__": safe_builtins,
-        "math": math,
-        "collections": collections,
-        "heapq": heapq,
-        "itertools": itertools,
-        "json": json,
-        "re": re,
-        **({"np": np} if np is not None else {}),
-    }
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        exec(compile(tree, "<solve>", "exec"), ns, ns)
-    out = buf.getvalue().strip()
-    if not out and "result" in ns:
-        out = repr(ns["result"])
+    except (TimeoutError, asyncio.TimeoutError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        raise TimeoutError(f"solve timed out after {timeout_s:.1f}s")
+    out = raw_out.decode("utf-8", "replace").strip()
+    err = raw_err.decode("utf-8", "replace").strip()
+    if proc.returncode != 0:
+        lines = (err or out or f"exit {proc.returncode}").splitlines()
+        raise RuntimeError(lines[-1][:300] if lines else f"solve failed (exit {proc.returncode})")
     return (out or "(no output)")[:2500]
 
 

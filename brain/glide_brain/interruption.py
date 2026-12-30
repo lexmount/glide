@@ -21,8 +21,13 @@ _BACKCHANNEL = re.compile(
 )
 _NEGATED_STOP = re.compile(
     r"\b(?:don'?t|do\s+not|never|not|no\s+need\s+to)\s+(?:stop|halt|pause|wait|quit|cancel|abort|freeze)\b|"
-    r"\b(?:keep\s+going|carry\s+on|continue|go\s+ahead|don'?t\s+mind\s+me)\b|"
-    r"(?:别停|不要停|不用停|继续|接着做|没事你继续)",
+    r"(?:别停|不要停|不用停)",
+    re.I,
+)
+_STANDALONE_CONTINUE = re.compile(
+    r"^(?:(?:hey|hi)\s+)?(?:[a-z]{2,14}[,\s]+)?(?:please\s+|ok(?:ay)?[,\s]+|no[,\s]+|nah[,\s]+)?"
+    r"(?:keep\s+going|carry\s+on|continue|go\s+ahead|don'?t\s+mind\s+me|"
+    r"继续(?:吧)?|接着做(?:吧)?|没事[，,\s]*(?:你)?继续(?:吧)?)$",
     re.I,
 )
 _REPORTED_SPEECH = re.compile(
@@ -47,7 +52,7 @@ _NON_NAME_LEADS = frozenset({
 })
 _DIRECT_STOP = re.compile(
     r"^(?:(?:hey|hi)\s+)?(?:[a-z]{2,14}[,\s]+)?(?:please\s+)?"
-    r"(?:stop(?:\s+(?:now|it|that|clicking|acting|please|right\s+now))?|"
+    r"(?:stop(?:\s+(?:now|it|that|doing\s+that|clicking|acting|printing|typing|moving|dragging|please|right\s+now))?|"
     r"halt|freeze|abort|cancel(?:\s+(?:it|that|now))?|hold\s+on|wait(?:\s+a\s+(?:sec|second|moment|minute))?|"
     r"never\s*mind|enough|quit|hands\s+off|that'?s\s+enough|"
     r"停|停下|停止|别动|别做了|别点了|算了|取消|够了|等等|等一下|先停一下)$",
@@ -131,7 +136,7 @@ def classify_utterance(
     stripped = re.sub(r"[.!！?？,，。~～…]+$", "", raw).strip()
     if not stripped or _BACKCHANNEL.match(stripped):
         return "ignore"
-    if _NEGATED_STOP.search(raw):
+    if _NEGATED_STOP.search(raw) or _STANDALONE_CONTINUE.match(stripped):
         return "ignore"
     if _REPORTED_SPEECH.search(raw):
         return "ignore"
@@ -146,8 +151,6 @@ def classify_utterance(
         return "stop"
     if _REDIRECT_KEYWORD.search(raw):
         return "redirect"
-    # If the utterance contains a stop word and is short (<8 words) and not conditional/negated, treat as stop.
-    words = raw.split()
-    if _STOP_KEYWORD.search(raw) and len(words) <= 6 and not any(w.lower() in ("if", "when", "until", "don't", "not") for w in words):
-        return "stop"
+    # Only bare/direct stops match without a model; phrases with a task object
+    # (e.g. "cancel my meeting", "取消订单", "停止播放音乐") pass through as commands.
     return "command"

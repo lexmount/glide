@@ -30,6 +30,13 @@ _ZOOM_EN = re.compile(r"^zoom\s+(in|out)$", re.I)
 _UNDO = re.compile(r"^(?:undo(?:\s+(?:that|it))?|撤销|撤回一下)$", re.I)
 _RELOAD = re.compile(r"^(?:reload|refresh)(?:\s+(?:the|this)\s+page)?$|^刷新(?:页面|一下)?$", re.I)
 _PRESS = re.compile(r"^press\s+([a-z0-9+\-]+)$", re.I)
+# Strictly non-destructive navigation/dismiss keys; anything irreversible
+# (delete, backspace, enter, return, cmd+delete, cmd+q, cmd+w, etc.) passes
+# through Glide's normal confirmation flow.
+_SAFE_PRESS_KEYS = frozenset({
+    "escape", "esc", "space", "tab", "shift+tab",
+    "up", "down", "left", "right", "pageup", "pagedown", "home", "end", "f5",
+})
 
 
 def match_instant(text: str, *, platform: str | None = None) -> tuple[dict, str] | None:
@@ -73,7 +80,7 @@ def match_instant(text: str, *, platform: str | None = None) -> tuple[dict, str]
 
     if m := _PRESS.match(clean):
         combo = m.group(1).lower()
-        if combo in ("cmd+q", "alt+f4", "ctrl+q"):
+        if combo not in _SAFE_PRESS_KEYS:
             return None
         return {"op": "key", "combo": combo}, f"press {combo}"
 

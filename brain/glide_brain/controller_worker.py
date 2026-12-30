@@ -1512,19 +1512,59 @@ def main() -> int:
     import itertools
     import re
     import statistics
+    import types
+
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+    except Exception:
+        pass
+
+    _BLOCKED_ATTRS = frozenset({
+        "codecs", "builtins", "sys", "os", "modules", "popen", "system", "open",
+        "load", "save", "savez", "savez_compressed", "loadtxt", "savetxt",
+        "genfromtxt", "fromfile", "tofile", "memmap", "ctypeslib",
+        "imread", "imwrite", "imreadmulti", "imwritemulti", "VideoCapture",
+        "VideoWriter", "FileStorage",
+    })
+
+    class _SafeModuleProxy:
+        def __init__(self, mod, name: str):
+            self._mod = mod
+            self._name = name
+
+        def __getattr__(self, attr: str):
+            if (attr.startswith("__") and attr.endswith("__")) or attr in _BLOCKED_ATTRS:
+                raise AttributeError(f"{self._name} forbids attribute {attr!r}")
+            return getattr(self._mod, attr)
+
+    def _ns(mod, names):
+        return types.SimpleNamespace(**{k: getattr(mod, k) for k in names if hasattr(mod, k)})
+
+    safe_math = _ns(math, [k for k in dir(math) if not k.startswith("_")])
+    safe_time = _ns(time, ("monotonic", "perf_counter", "time", "sleep"))
+    safe_collections = _ns(collections, ("deque", "Counter", "defaultdict", "OrderedDict", "namedtuple", "ChainMap"))
+    safe_heapq = _ns(heapq, ("heappush", "heappop", "heappushpop", "heapify", "heapreplace", "merge", "nlargest", "nsmallest"))
+    safe_itertools = _ns(itertools, [k for k in dir(itertools) if not k.startswith("_")])
+    safe_functools = _ns(functools, ("lru_cache", "cache", "reduce", "partial", "cmp_to_key"))
+    safe_re = _ns(re, ("search", "match", "fullmatch", "findall", "finditer", "sub", "subn", "split", "compile", "escape", "I", "M", "S", "X", "IGNORECASE", "MULTILINE", "DOTALL"))
+    safe_json = _ns(json, ("loads", "dumps"))
+    safe_statistics = _ns(statistics, ("mean", "fmean", "median", "median_low", "median_high", "mode", "multimode", "pstdev", "pvariance", "stdev", "variance", "quantiles"))
+    safe_np = _SafeModuleProxy(np, "numpy") if np is not None else None
+    safe_cv2 = _SafeModuleProxy(cv2, "cv2") if cv2 is not None else None
 
     allowed_mods = {
-        "math": math,
-        "time": time,
-        "collections": collections,
-        "heapq": heapq,
-        "itertools": itertools,
-        "functools": functools,
-        "re": re,
-        "json": json,
-        "statistics": statistics,
-        **({"numpy": np, "np": np} if np is not None else {}),
-        **({"cv2": cv2} if cv2 is not None else {}),
+        "math": safe_math,
+        "time": safe_time,
+        "collections": safe_collections,
+        "heapq": safe_heapq,
+        "itertools": safe_itertools,
+        "functools": safe_functools,
+        "re": safe_re,
+        "json": safe_json,
+        "statistics": safe_statistics,
+        **({"numpy": safe_np, "np": safe_np} if safe_np is not None else {}),
+        **({"cv2": safe_cv2} if safe_cv2 is not None else {}),
     }
 
     def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -1553,15 +1593,17 @@ def main() -> int:
     space = {
         "__builtins__": safe_builtins,
         "__name__": "controller",
-        "np": np,
-        "cv2": cv2,
-        "math": math,
-        "time": time,
-        "collections": collections,
-        "heapq": heapq,
-        "itertools": itertools,
-        "re": re,
-        "json": json,
+        "np": safe_np,
+        "cv2": safe_cv2,
+        "math": safe_math,
+        "time": safe_time,
+        "collections": safe_collections,
+        "heapq": safe_heapq,
+        "itertools": safe_itertools,
+        "functools": safe_functools,
+        "re": safe_re,
+        "json": safe_json,
+        "statistics": safe_statistics,
     }
     try:
         exec(compile(source, "<controller>", "exec"), space, space)

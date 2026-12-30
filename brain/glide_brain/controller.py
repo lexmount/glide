@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .code_brain import macos_sandbox_cmd
 from .controller_worker import validate_controller_ast
 from .ring import SharedFrameReader, SharedFrameWriter
 
@@ -138,13 +139,20 @@ class VisionController:
         self.code_path.chmod(0o644)
         await self._ensure_frame_stream()
 
-        cmd = [sys.executable, "-I", str(WORKER), self.frames_path, str(self.code_path)]
-        if self.user_uid is not None:
-            cmd.append("--restrict")
+        cmd = [sys.executable, "-I", str(WORKER), self.frames_path, str(self.code_path), "--restrict"]
         if self.audio_feed_path:
             cmd.extend(["--live-audio", "--audio-feed", self.audio_feed_path])
         if self.agent_names:
             cmd.extend(["--agent-names", ",".join(self.agent_names)])
+
+        allow_files = [self.frames_path, str(self.code_path)]
+        if self.audio_feed_path:
+            allow_files.append(self.audio_feed_path)
+        cmd = macos_sandbox_cmd(
+            cmd,
+            allow_read_files=allow_files,
+            allow_read_dirs=[str(WORKER.parent)],
+        )
 
         kwargs: dict[str, Any] = {}
         if self.user_uid is not None:

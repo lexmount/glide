@@ -1387,7 +1387,7 @@ class RealtimeFront:
             if not self.system2_cfg.get("allow_solve", True):
                 return "求解", "当前未启用 solve", True
             try:
-                out = await asyncio.wait_for(asyncio.to_thread(code_brain.run_solve, str(act.get("code") or "")), 3.0)
+                out = await code_brain.run_solve_async(str(act.get("code") or ""), timeout_s=3.0)
                 return "纯计算求解", f"输出：\n{out}", False
             except Exception as exc:
                 return "纯计算求解", f"出错：{exc}", True
@@ -1431,7 +1431,8 @@ class RealtimeFront:
             pts = [self._point({"x": q[0], "y": q[1]}) for q in act.get("path") or [] if len(q) >= 2]
             if len(pts) < 2:
                 return "拖动", "至少要两个点", True
-            op = {"op": "drag", "path": [[q["x"], q["y"]] for q in pts], "step_us": 5000, "hold": bool(act.get("hold", False))}
+            default_hold = isinstance(self.hands, Hands)
+            op = {"op": "drag", "path": [[q["x"], q["y"]] for q in pts], "step_us": 5000, "hold": bool(act.get("hold", default_hold))}
         elif kind == "carry":
             if not self.held:
                 return "带着走", "现在没有按住东西，用 drag", True

@@ -1130,5 +1130,141 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(drags[0]["path"][-1][1], 225.0, delta=1.0)
 
 
+class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
+    def test_solve_blocks_module_attribute_escapes_and_os_sandbox(self):
+        # Exact PoCs from PR #52 review MUST be blocked at AST, proxy, AND OS-sandbox layers.
+        for bad in (
+            'print(json.codecs.builtins.open("/etc/passwd").read())',
+            'print(json.codecs.sys.modules["os"].popen("echo hi").read())',
+            'import re\nprint(re.sys.modules["os"].getcwd())',
+        ):
+            with self.assertRaises((ValueError, RuntimeError)):
+                code_brain.run_solve(bad, timeout_s=1.5)
+
+        # Even if AST validation were bypassed directly inside the child process,
+        # the OS sandbox + proxy namespaces still block file reads and command execution.
+        import subprocess
+        cmd = code_brain._solve_cmd(1.5)
+        for escape in (
+            'print(json.codecs.builtins.open("/etc/passwd").read())',
+            'print(getattr(json, "codecs"))',
+        ):
+            proc = subprocess.run(cmd, input=escape, capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(proc.returncode, 0, escape)
+
+    async def test_solve_kills_infinite_loop_and_preserves_parent_stdout(self):
+        orig_stdout = sys.stdout
+        t0 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            await code_brain.run_solve_async("while True:\n    pass\n", timeout_s=0.4)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.5)
+        self.assertIs(sys.stdout, orig_stdout)
+
+    def test_interruption_everyday_sentences_from_review(self):
+        # Continuation phrases with a task object MUST NOT be dropped as "ignore".
+        for s in (
+            "继续播放音乐",
+            "帮我继续写完这篇文档",
+            "go ahead and open Safari",
+            "continue the download",
+        ):
+            self.assertEqual(interruption.classify_utterance(s), "command", s)
+        self.assertEqual(interruption.classify_utterance("继续，把标题改成红色"), "redirect")
+
+        # Bare continuation phrases MUST still be ignored.
+        for s in ("继续", "继续吧", "接着做", "go ahead", "keep going", "continue", "别停"):
+            self.assertEqual(interruption.classify_utterance(s), "ignore", s)
+
+        # Task commands with stop/cancel + object MUST NOT halt Glide without a model.
+        for s in (
+            "取消订单",
+            "取消勾选第二项",
+            "把会议取消",
+            "停止播放音乐",
+            "cancel my meeting",
+        ):
+            self.assertEqual(interruption.classify_utterance(s), "command", s)
+
+    async def test_drag_preserves_macos_hold_default(self):
+        from glide_brain.hands import Hands
+
+        sent_ops = []
+
+        class FakeMacHands(Hands):
+            def __init__(self):
+                pass
+
+            async def act(self, body):
+                sent_ops.append(body)
+                return {"ok": True}
+
+        front = object.__new__(realtime.RealtimeFront)
+        front.hands = FakeMacHands()
+        front.shot = {"width": 1000, "height": 600, "pt_per_px": 1.0, "ox": 0.0, "oy": 0.0}
+        front.obs = {"elements": []}
+        front.last_point = None
+        front.held = None
+        front.steps = []
+        front.notes = []
+        front.precise = type("P", (), {"spec": {}})()
+        front._point = lambda q: {"x": float(q["x"]), "y": float(q["y"])}
+
+        async def _fake_perform(op, irreversible=False):
+            sent_ops.append(op)
+            return True, "ok", False
+
+        front._perform = _fake_perform
+        await front._drive_act({"type": "drag", "path": [[10, 20], [100, 120]]})
+        self.assertEqual(len(sent_ops), 1)
+        self.assertTrue(sent_ops[0]["hold"])
+        await front._drive_act({"type": "drag", "path": [[10, 20], [100, 120]], "hold": False})
+        self.assertFalse(sent_ops[1]["hold"])
+
+    def test_instant_blocks_destructive_press_keys(self):
+        for s in ("press delete", "press enter", "press return", "press backspace", "press cmd+delete", "press cmd+q", "press cmd+w"):
+            self.assertIsNone(instant.match_instant(s), s)
+        for s in ("press escape", "press space", "press tab", "press down"):
+            self.assertIsNotNone(instant.match_instant(s), s)
+
+    async def test_controller_worker_blocks_io_and_module_escapes(self):
+        if not HAS_CV:
+            self.skipTest("requires numpy and cv2")
+        with tempfile.TemporaryDirectory() as d:
+            fpath = str(Path(d) / "frames.bin")
+            w = ring.SharedFrameWriter(fpath, 160, 120)
+            w.write(np.zeros((120, 160, 3), dtype=np.uint8), time.time())
+
+            class FakeHands:
+                async def act(self, body):
+                    return {"ok": True}
+
+            class FakeFront:
+                def __init__(self):
+                    self.hands = FakeHands()
+                    self.t_last_act = 0.0
+
+            code = (
+                "def control(io):\n"
+                "    io.frame(timeout=1.0)\n"
+                "    errs = []\n"
+                "    for fn in (\n"
+                "        lambda: getattr(json, 'codecs'),\n"
+                "        lambda: getattr(np, 'save'),\n"
+                "        lambda: getattr(cv2, 'imwrite'),\n"
+                "    ):\n"
+                "        try:\n"
+                "            fn()\n"
+                "        except AttributeError:\n"
+                "            errs.append('blocked')\n"
+                "    io.log('blocked=' + str(len(errs)))\n"
+                "    io.done('checked')\n"
+            )
+            ctrl = controller.VisionController(FakeFront(), code, "sandbox test", shared_frames_path=fpath, log=lambda m: None)
+            await asyncio.wait_for(ctrl.run(), timeout=6.0)
+            self.assertTrue(any("blocked=3" in ln for ln in ctrl.logs), list(ctrl.logs))
+            w.close()
+
+
 if __name__ == "__main__":
     unittest.main()
