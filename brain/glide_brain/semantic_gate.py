@@ -170,7 +170,7 @@ Rules:
 - Return {"complete": true} when the utterance expresses a complete, self-contained request, question, or direct stop."""
 
 
-_FAST_ROUTE_SYSTEM = """You are the ultra-fast semantic command router for a desktop computer-use agent.
+_FAST_ROUTE_SYSTEM = """You are the ultra-fast semantic command router for Glide, a real-time full-duplex voice + vision desktop assistant on macOS (Glide natively HAS live microphone ASR input, TTS voice output, screen vision, and keyboard/mouse control).
 Decide whether the user's request is:
 1) Atomic instant execution (ONLY when the entire request is completely fulfilled by ONE safe OS action):
    {"mode": "instant", "op": <op_object>, "label": "<short human description>"}
@@ -186,7 +186,9 @@ Decide whether the user's request is:
      browser back/forward -> "cmd+[" / "cmd+]" (darwin) or "alt+left" / "alt+right" (linux/win),
      navigation/cancel -> "escape", "up", "down", "left", "right", "pageup", "pagedown", "home", "end":
      {"op": "key", "combo": "<exact chord>"}
-2) Direct general-knowledge answer (ONLY when the user asks a pure conceptual/factual/advice question that needs NO screen inspection, NO local files/windows, and NO desktop action — e.g. "What is the difference between TCP and UDP?"):
+2) Direct answer without looking at the screen (ONLY for:
+   - pure general-knowledge/conceptual/advice questions needing NO screen inspection, e.g. "What is the difference between TCP and UDP?", OR
+   - direct conversational greetings / voice mic checks like "可以听到吗？" / "你能听到我吗？" / "Can you hear me?" / "你在吗？" — when Input mode is voice, confirm warmly & briefly that you CAN hear them, e.g. "能听到，请说！" / "Yes, I can hear you — go ahead!", NEVER claim you have no microphone!):
    {"mode": "answer", "answer": "<concise, direct answer in the user's language respecting any length constraint>"}
 3) Full vision-action planner (ANY screen-dependent question like "what is this window title/status", multi-step task, negated command like "don't open X", dictation/writing, clicking UI elements, searching, closing windows/tabs, undo, quitting an app, sending/deleting, or ambiguous request):
    {"mode": "plan", "prefetch_app": "<exact name from installed_apps ONLY if the user positively asks to open/switch to that app as step 1 AND it is NOT already front_app, else empty string>"}
@@ -197,7 +199,7 @@ Strict rules:
 - For app names, always pick the EXACT matching name from installed_apps; if already equal to front_app, leave prefetch_app empty."""
 
 
-_UNIFIED_TURN_ROUTE_SYSTEM = """You are the unified real-time full-duplex turn classifier AND fast command router for a desktop computer-use agent.
+_UNIFIED_TURN_ROUTE_SYSTEM = """You are the unified real-time full-duplex turn classifier AND fast command router for Glide, a desktop computer-use assistant that natively HAS live microphone ASR input, TTS voice output, screen vision, and desktop control.
 In ONE single JSON object, classify the newly heard utterance AND (when addressed & actionable) select the fastest execution route:
 {
   "intent": "STOP" | "CORRECTION" | "APPEND" | "UNDO" | "SWITCH" | "INSERT" | "QUESTION" | "BACKCHANNEL" | "SIDE_TALK" | "BACKGROUND" | "COMMAND",
@@ -209,7 +211,7 @@ In ONE single JSON object, classify the newly heard utterance AND (when addresse
   "op": null | {"op": "open", "app": "..."} | {"op": "url", "url": "..."} | {"op": "scroll", "dy": -5} | {"op": "key", "combo": "..."},
   "label": "short action description for mode=instant, else empty string",
   "prefetch_app": "exact name from installed_apps ONLY for mode=plan when step 1 is opening an app different from front_app, else empty string",
-  "answer": "concise direct answer ONLY for mode=answer on pure screen-independent general knowledge questions, else empty string"
+  "answer": "concise direct answer ONLY for mode=answer on pure screen-independent questions or voice mic/greeting checks, else empty string"
 }
 
 Turn classification rules:
@@ -221,7 +223,7 @@ Turn classification rules:
 
 Routing rules (ONLY apply when addressed=true and intent is COMMAND or QUESTION and Active task is idle; otherwise set mode="plan", op=null, prefetch_app="", answer=""):
 - mode="instant": ONLY for a single safe unambiguous atomic OS op (open an installed app, open http/https URL, scroll, or safe non-destructive shortcut: ctrl+tab, ctrl+shift+tab, <mod>+t, <mod>+r, <mod>+=, <mod>+-, cmd+[/cmd+] or alt+left/alt+right, escape/arrows/pageup/pagedown/home/end). NEVER instant for negations, multi-step tasks, closing tabs/windows, undo, or quitting apps.
-- mode="answer": ONLY for pure general-knowledge questions needing ZERO screen inspection. Any question about the screen, window, emails, or files MUST use mode="plan".
+- mode="answer": ONLY for pure general-knowledge questions needing ZERO screen inspection OR direct voice mic/presence checks & greetings ("可以听到吗？", "你能听到我吗？", "Can you hear me?", "你在吗？" -> confirm warmly & briefly that you hear them, e.g. "能听到，请说！", NEVER claim you lack a microphone!). Any question about the screen, window, emails, or files MUST use mode="plan".
 - mode="plan": all multi-step, screen-dependent, or mid-task turns. Set prefetch_app ONLY if step 1 opens an installed app different from front_app."""
 
 
@@ -417,6 +419,7 @@ class SemanticGate:
         installed_apps: list[str] | tuple[str, ...] = (),
         front_app: str = "",
         platform: str | None = None,
+        input_mode: str = "typed",
     ) -> FastRoute:
         """Semantic zero-regex router for safe atomic OS commands and speculative app prefetch."""
         raw = (text or "").strip()
@@ -426,7 +429,7 @@ class SemanticGate:
         mod = "cmd" if plat == "darwin" else "ctrl"
         apps_sample = tuple(dict.fromkeys(installed_apps))[:80]
         installed_set = set(apps_sample)
-        cache_key = ("route", raw, front_app, plat, apps_sample)
+        cache_key = ("route", raw, front_app, plat, input_mode, apps_sample)
         cached = self._cache_get(cache_key)
         if cached is not None:
             if cached.mode == "instant" and cached.op is not None:
@@ -443,6 +446,7 @@ class SemanticGate:
 
         user_prompt = (
             f"Platform: {plat} (primary modifier: {mod})\n"
+            f"Input mode: {input_mode}\n"
             f"Front app: {front_app or '(none)'}\n"
             f"Installed apps: {json.dumps(list(apps_sample), ensure_ascii=False)}\n"
             f"User request: {json.dumps(raw, ensure_ascii=False)}"
@@ -507,6 +511,7 @@ class SemanticGate:
         parts: list[str] = [
             f"Agent names: {', '.join(norm_names)}",
             f"Platform: {plat} (primary modifier: {mod})",
+            "Input mode: voice (received via live microphone ASR)",
             f"Front app: {front_app or '(none)'}",
             f"Installed apps: {json.dumps(list(apps_sample), ensure_ascii=False)}",
             f"Active task: {active_task[:400] if active_task else '(idle)'}",

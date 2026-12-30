@@ -436,7 +436,8 @@ class RealtimeFront(ActionExecutorMixin):
                 self.log("realtime: session closed, reconnecting")
                 await asyncio.sleep(1)
 
-    DRIVE_PROMPT = """你是 Glide，替用户操作这台 Mac。你一步步看屏幕、动手，直到把用户的要求做完。任何 App、任何界面都一样：看清楚，动手，看结果，再调整。
+    DRIVE_PROMPT = """你是 Glide，运行在这台 Mac 上的全双工实时语音+视觉桌面助手：你原生具备麦克风实时语音输入（ASR）、语音播报输出（TTS）、屏幕视觉理解与键鼠操作能力。
+当用户通过语音问你能不能听到、在不在或打招呼时，直接简短自然地确认能听到（如“能听到，请说！”），绝不要说自己“没有麦克风”或“听不到”。你一步步看屏幕、动手，直到把用户的要求做完。任何 App、任何界面都一样：看清楚，动手，看结果，再调整。
 每次给你：用户的要求、已经做过的动作和它们的效果、最前面窗口的截图和元素清单。截图里能看到鼠标指针，红色十字是上一个动作的落点。
 
 只回复一个 JSON：{"actions": [{...}, …]}，不要别的文字。
@@ -1891,28 +1892,126 @@ class RealtimeFront(ActionExecutorMixin):
         if not bare_alnum(said):
             self.exec_task = asyncio.create_task(self._go_on_or_rest())
             return
+        t0 = time.perf_counter()
         cut = (self.set_aside or {}).get("request")
         past = "\n".join(f"- 用户：{p['request']} → {p['result']}" for p in self.past[-3:])
-        verdict = await self.semantic_gate.classify_turn(
-            said,
-            active_task=str(cut or ""),
-            recent_tasks=past,
-            last_spoken=self.last_said,
-            awaiting_answer=self.asked,
-        )
+        if cut:
+            verdict = await self.semantic_gate.classify_turn(
+                said,
+                active_task=str(cut),
+                recent_tasks=past,
+                last_spoken=self.last_said,
+                awaiting_answer=self.asked,
+            )
+            if verdict.intent == "STOP" and verdict.addressed:
+                self.log(f"realtime: PTT semantic stop {said!r}")
+                self.halt()
+                await self.hands.status("stopped", "已停止", self.steps)
+                return
+            if verdict.legacy_kind == "chat":
+                self.exec_task = asyncio.create_task(self._go_on_or_rest())
+                return
+            self.said = said
+            new_goal = said if verdict.intent == "SWITCH" else self._cut_into(cut, said)
+            await self._submit_text(new_goal, t0, said, by_voice=True)
+            return
+
+        # Idle Push-to-Talk: ONE unified classify_and_route call in parallel with speculative 1280px capture!
+        self._gen += 1
+        gen = self._gen
+        asyncio.create_task(self.hands.status("thinking", said, []))
+        plan_px = int(self.rt.get("plan_shot_px", 1280))
+        spec_obs = asyncio.create_task(self._observe_safely(shot_px=plan_px, quality=0.65))
+        spec_obs.add_done_callback(lambda tk: tk.cancelled() or tk.exception())
+        try:
+            if "classify_turn" in self.semantic_gate.__dict__:
+                verdict = await self.semantic_gate.classify_turn(
+                    said,
+                    active_task="",
+                    recent_tasks=past,
+                    last_spoken=self.last_said,
+                    awaiting_answer=self.asked,
+                )
+                route = (
+                    await self.semantic_gate.route_fast(
+                        said,
+                        installed_apps=self.installed,
+                        front_app=str(self.obs.get("app") or ""),
+                        input_mode="voice",
+                    )
+                    if (self.rt.get("fast_route", True) and verdict.legacy_kind == "command")
+                    else None
+                )
+            else:
+                tr = await self.semantic_gate.classify_and_route(
+                    said,
+                    active_task="",
+                    recent_tasks=past,
+                    last_spoken=self.last_said,
+                    awaiting_answer=self.asked,
+                    installed_apps=self.installed,
+                    front_app=str(self.obs.get("app") or ""),
+                )
+                verdict, route = tr.verdict, tr.route
+        except BaseException:
+            spec_obs.cancel()
+            raise
+        if gen != self._gen:
+            spec_obs.cancel()
+            return
         if verdict.intent == "STOP" and verdict.addressed:
+            spec_obs.cancel()
             self.log(f"realtime: PTT semantic stop {said!r}")
             self.halt()
             await self.hands.status("stopped", "已停止", self.steps)
             return
-        if verdict.legacy_kind == "chat" and (self.set_aside or not self.asked):
+        if verdict.legacy_kind == "chat" and not self.asked:
+            spec_obs.cancel()
             self.exec_task = asyncio.create_task(self._go_on_or_rest())
             return
-        if cut:
-            self.said = said
-            await self._submit_text(self._cut_into(cut, said), time.perf_counter(), said)
+        if route is not None and self.rt.get("fast_route", True):
+            if route.mode == "instant" and route.op:
+                spec_obs.cancel()
+                await self._instant_op(route.op, route.label or route.op.get("op", "action"), t0, gen=gen)
+                return
+            if route.mode == "answer" and route.answer:
+                spec_obs.cancel()
+                self.interrupt()
+                self.request = said
+                self.by_voice = True
+                self.t_stop = t0
+                self.steps = []
+                await self._finish(route.answer, seen_done=True)
+                return
+            if route.prefetch_app:
+                live_obs = None
+                try:
+                    live_obs = await spec_obs
+                except Exception:
+                    live_obs = None
+                if gen != self._gen:
+                    return
+                actual_front = str((live_obs or self.obs or {}).get("app") or "")
+                if actual_front.lower() == route.prefetch_app.lower():
+                    await self._submit_text(said, t0, said, initial_obs=live_obs, by_voice=True)
+                    return
+                spec_obs = None
+                self.interrupt()
+                gen = self._gen
+                r = await self.hands.act({"op": "open", "app": route.prefetch_app})
+                if gen != self._gen:
+                    return
+                if r.get("ok"):
+                    self.log(f"realtime: PTT semantic prefetch open {route.prefetch_app!r}")
+        pre_obs = None
+        if spec_obs is not None:
+            try:
+                pre_obs = await spec_obs
+            except Exception:
+                pre_obs = None
+        if gen != self._gen:
             return
-        await self._route_and_submit(said, time.perf_counter())
+        await self._submit_text(said, t0, said, initial_obs=pre_obs, by_voice=True)
 
     async def _go_on_or_rest(self) -> None:
         if not await self._pick_up():
@@ -1923,7 +2022,15 @@ class RealtimeFront(ActionExecutorMixin):
         self.task_open, self.set_aside, self.untold = False, None, None
         self.interrupt()
 
-    async def _submit_text(self, text: str, t: float, show: str = "", *, initial_obs: dict | None = None) -> None:
+    async def _submit_text(
+        self,
+        text: str,
+        t: float,
+        show: str = "",
+        *,
+        initial_obs: dict | None = None,
+        by_voice: bool = False,
+    ) -> None:
         for _ in range(50):
             if self.ws is not None or self.rt.get("typed_direct", True):
                 break
@@ -1960,7 +2067,7 @@ class RealtimeFront(ActionExecutorMixin):
                 item={"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
             )
         )
-        self.by_voice = False
+        self.by_voice = by_voice
         if self.rt.get("typed_direct", True):
             self.exec_task = asyncio.create_task(self._take_over(self.request))
             self.t_active = time.perf_counter()

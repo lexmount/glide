@@ -181,8 +181,16 @@ class CaptionFront(RealtimeFront):
 
         # 4. INSERT / QUESTION -> keep original task actuation FROZEN, answer the detour/question
         #    FIRST aloud + in status pill from live screen state, THEN resume original task!
-        #    Fail safe: if detour answer fails completely, NEVER silently resume a pending Save/mutation.
+        #    If the user repeated the exact same idle question (0 steps executed so far), replace
+        #    the older in-flight response cleanly instead of letting two conflicting answers collide.
         if verdict.intent in ("INSERT", "QUESTION"):
+            same_q_no_work = (
+                verdict.intent == "QUESTION"
+                and not self.steps
+                and bare_alnum(said) == bare_alnum(self.request)
+            )
+            if same_q_no_work:
+                self.interrupt()
             answer = await self._answer_detour_now(said)
             if not answer:
                 self.log(f"realtime: detour answer unavailable for {said!r}; pausing task safely")
@@ -194,11 +202,12 @@ class CaptionFront(RealtimeFront):
             self.log(f"realtime: detour answered first ({verdict.intent}): {answer[:120]!r}")
             self.notes.append(f"（已先口头回答用户插队问题「{said}」：{answer}；现在继续完成原任务）")
             await self.hands.status("done", answer, self.steps)
-            try:
-                await self.hands.note(answer)
-            except Exception:
-                pass
             asyncio.create_task(self.speak(answer))
+            if same_q_no_work:
+                self.task_open = False
+                self._speech_frozen = False
+                self._audio_gate.set()
+                return
             # Brief readable dwell so the user actually sees the detour answer before the next acting pill.
             await asyncio.sleep(0.35)
             self._speech_frozen = False
@@ -229,8 +238,10 @@ class CaptionFront(RealtimeFront):
 
         screen_txt = fmt_obs(obs or {}, shot, limit_chars=4500)
         prompt = (
-            "Answer the user's urgent side question in ONE concise, direct spoken sentence in the user's language, "
-            "using ONLY facts visible on the current screen below. Return JSON: {\"answer\": \"...\"}\n\n"
+            "You are Glide, a full-duplex voice+vision macOS desktop assistant WITH live microphone ASR and TTS. "
+            "Answer the user's urgent side question in ONE concise, direct spoken sentence in the user's language "
+            "(if they ask whether you can hear them, confirm warmly that you CAN hear them — never claim you lack a microphone; "
+            "for screen questions use ONLY facts visible below). Return JSON: {\"answer\": \"...\"}\n\n"
             f"Current screen:\n{screen_txt}\n\nUser question/detour: {question}"
         )
         content: list[dict] = [{"type": "text", "text": prompt}]
@@ -246,9 +257,17 @@ class CaptionFront(RealtimeFront):
                 self.log(f"realtime: detour answer attempt failed ({client.spec.get('model')}): {exc}")
         return ""
 
-    async def _submit_text(self, text: str, t: float, show: str = "", *, initial_obs: dict | None = None) -> None:
+    async def _submit_text(
+        self,
+        text: str,
+        t: float,
+        show: str = "",
+        *,
+        initial_obs: dict | None = None,
+        by_voice: bool = False,
+    ) -> None:
         self.unjudged = False
-        await super()._submit_text(text, t, show, initial_obs=initial_obs)
+        await super()._submit_text(text, t, show, initial_obs=initial_obs, by_voice=by_voice)
 
     def _judge(self, said: str) -> None:
         pass
