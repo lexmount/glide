@@ -389,14 +389,23 @@ class IO:
             return out
 
         # Preserve per-step velocity (vx, vy) & avoid double-coasting when a 60Hz capture loop
-        # observes 1-3 unchanged 15-30Hz rendered frames (all blobs match visible tracks <0.8px).
-        # Decay speed_s every unchanged frame (and vx, vy after 3 unchanged frames or >0.08s)
-        # so stationary settling remains instant while 300ms swaps never lose momentum!
+        # observes 1-3 unchanged 15-30Hz rendered frames — EVEN when 1+ tracks are occluded
+        # (len(blobs) < len(tracks))! Compare against per-tracker `_pb` (previous raw blobs)
+        # so duplicate frames NEVER double-coast occluded tracks past their crossing!
+        prev_pb = tracks[0].get("_pb")
         vis_prev = [tr for tr in tracks if tr.get("missed", 0) == 0]
-        if blobs and len(blobs) == len(vis_prev) and all(
-            min(math.hypot(b["x"] - tr["x"], b["y"] - tr["y"]) for tr in vis_prev) < 0.8
-            for b in blobs
-        ):
+        is_dup = False
+        if blobs and isinstance(prev_pb, list) and len(blobs) == len(prev_pb):
+            is_dup = all(
+                min(math.hypot(b["x"] - px, b["y"] - py) for px, py in prev_pb) < 0.8
+                for b in blobs
+            )
+        elif blobs and len(blobs) == len(vis_prev):
+            is_dup = all(
+                min(math.hypot(b["x"] - tr["x"], b["y"] - tr["y"]) for tr in vis_prev) < 0.8
+                for b in blobs
+            )
+        if is_dup:
             last_mv = max((float(tr.get("_mv_t", tr.get("t", now))) for tr in tracks), default=now)
             dup_n = max((int(tr.get("_dup", 0)) for tr in tracks), default=0) + 1
             decay_v = (dup_n >= 4) or (now - last_mv > 0.08)
@@ -411,6 +420,8 @@ class IO:
                     "vx_s": nvx_s, "vy_s": nvy_s, "speed_s": math.hypot(nvx_s, nvy_s),
                     "t": now, "_dup": dup_n,
                 })
+            if settled and prev_pb is not None:
+                settled[0]["_pb"] = prev_pb
             return settled
 
         yw = max(0.2, float(y_weight))
@@ -527,6 +538,8 @@ class IO:
                     "vx_s": 0.0, "vy_s": 0.0, "speed_s": 0.0, "t": now, "_mv_t": now,
                     "area": int(b.get("area", 0)), "missed": 0, "blob": b,
                 })
+        if next_tracks:
+            next_tracks[0]["_pb"] = [(float(b["x"]), float(b["y"])) for b in blobs]
         return next_tracks
 
     # -- General Computer-Vision Helpers -----------------------------------
@@ -715,7 +728,7 @@ class IO:
         *,
         box=None,
         tag: str = "default",
-        min_interval_s: float = 0.30,
+        min_interval_s: float = 0.12,
         prev_rgb: np.ndarray | None = None,
     ) -> int:
         """Non-blocking (~1ms) async fast-VLM visual query! Poll result via `io.vlm_result(tag)`.
@@ -852,8 +865,15 @@ class IO:
         snow = (hsv[:, :, 1] <= 55) & (hsv[:, :, 2] >= int(bright_v))
         ground = ice | snow
         bot_start = int(rh * 0.65)
-        # Prefer solid colored ice columns so bright water reflections or bottom UI buttons never create fake banks.
-        cols = np.mean(ice[bot_start:, :], axis=0) > 0.35
+        # Prefer grounded solid ice banks reaching continuously into the bottom waterline
+        # (bottom 50px & 22px solid ice) so floating mid-gap ice rafts, water reflections,
+        # and previously drawn diagonal strokes NEVER create fake banks!
+        cols = (
+            (np.mean(ice[-min(50, rh):, :], axis=0) > 0.82)
+            & (np.mean(ice[-min(22, rh):, :], axis=0) > 0.85)
+        )
+        if not np.any(cols):
+            cols = np.mean(ice[bot_start:, :], axis=0) > 0.35
         if not np.any(cols):
             cols = np.mean(ground[bot_start:, :], axis=0) > 0.35
         cols = cv2.morphologyEx(cols.astype(np.uint8)[None, :], cv2.MORPH_CLOSE, np.ones((1, 11), np.uint8))[0] > 0
@@ -1027,17 +1047,19 @@ class IO:
             patch = rgb[ly1:ly2, lx1:lx2]
             if patch.size:
                 phsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
-                # Keep cyan strictly <=100 so royal-blue objects (H=104..122) never block lock!
-                green_px = int(np.count_nonzero(cv2.inRange(phsv, (42, 80, 130), (80, 255, 255))))
-                cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (84, 70, 130), (100, 255, 255))))
+                # Locked emerald-green reticle spans H=42..88 (including teal anti-aliased edge),
+                # while unlocked cyan reticle sits in pure cyan H=89..102 (1080-1320 px vs 50-134 px
+                # when locked, and immune to royal-blue cubes at H=104..122!).
+                green_px = int(np.count_nonzero(cv2.inRange(phsv, (42, 85, 140), (88, 255, 255))))
+                cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (89, 85, 140), (102, 255, 255))))
                 gold_px = int(np.count_nonzero(cv2.inRange(phsv, (14, 60, 130), (38, 255, 255))))
             # Check `holding` BEFORE `locked` so holding a giant green item (green_px=4600 + gold_px=110)
             # ALWAYS selects gold crosshair tracking instead of locking onto green items in bins!
             if holding_hint is not None:
                 holding = bool(holding_hint)
             else:
-                holding = (gold_px >= 35) and (cyan_px < 40)
-            locked = (not holding) and (green_px >= 90) and (cyan_px < 40)
+                holding = (gold_px >= 35) and (cyan_px < 220)
+            locked = (not holding) and (green_px >= 240) and (cyan_px < 220) and (green_px > cyan_px * 2.5)
             wrist_state = "gold" if holding else ("green" if locked else "cyan")
 
         found_gold = False

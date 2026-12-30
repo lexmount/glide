@@ -882,6 +882,7 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             ter[535:695, 480:780] = (170, 225, 245)      # right stepped icy bank, surface y=535
             ter[530:538, 480:780] = (245, 248, 255)      # right snow top, surface y=530
             ter[650:690, 360:425] = (235, 240, 250)      # white water reflection inside gap (must NOT create fake bank!)
+            ter[595:622, 345:445] = (170, 225, 245)      # floating mid-gap ice raft (must NOT create fake bank!)
             ter[550:556, 390:396] = (255, 255, 255)      # stray snowflake in gap (must NOT mark covered!)
             gaps = io_obj.terrain_gaps(ter, (30, 430, 1250, 695))
             self.assertEqual(len(gaps), 1)
@@ -923,9 +924,9 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(c1["x"], 1040, delta=4)
             self.assertAlmostEqual(c1["y"], 465, delta=4)
             self.assertFalse(c1["locked"])
-            # Now wrist crosshair turns solid green on top of a royal-blue cube (H=110) -> locked=True!
+            # Now wrist crosshair turns emerald-green (with teal edge!) on top of a royal-blue cube -> locked=True!
             rc_img[180:232, 1050:1110] = (30, 80, 220)  # royal-blue cube background!
-            cv2.circle(rc_img, (1080, 205), 16, (40, 235, 70), 3)
+            cv2.circle(rc_img, (1080, 205), 16, (40, 235, 130), 3)  # emerald-green H~76 + teal antialiasing!
             c2 = io_obj.ring_cursor(rc_img, (925, 435, 1235, 575), lock_box=(1050, 180, 1110, 232))
             self.assertIsNotNone(c2)
             self.assertTrue(c2["locked"])
