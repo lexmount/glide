@@ -1,26 +1,20 @@
-"""Persistent Computer Memory (inspired by MiniSkydive's HistoryStore).
+"""Persistent episodic computer memory (append-only timeline + bounded keyframe archive).
 
-Maintains an append-only, timestamped episodic log of:
-- Spoken instructions, corrections, and mid-task revisions
-- Screen observations & keyframes (compressed JPEG on disk or in-memory ring)
-- Executed actions and verified outcomes
-
-Supports exact on-demand `recall` queries (`last 2m`, `turns 1-5`, `all_speech`,
-`HH:MM:SS HH:MM:SS`, or keyword search) returning both structured history text
-and matching historical keyframes so long-horizon memory tasks (Skydive-Arena
-D1 Courier, D2 Festival, E2 Desk, E4 Robot, and long OSWorld workflows) never
-lose earlier visual legends, orders, or spoken overwrites.
+Supports on-demand `recall` queries (`last 2m`, `turns 1-5`, `all_speech`,
+`HH:MM:SS HH:MM:SS`, `start`, or keyword search) using pure structural parsing
+(zero regexes).
 """
 
 from __future__ import annotations
 
 import base64
 import collections
-import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from .text_utils import tokenize_words
 
 
 @dataclass
@@ -48,6 +42,53 @@ class RecallResult:
         if not self.lines:
             return f"[recall {self.query!r}: no matching entries]"
         return f"[recall {self.query!r}: {len(self.lines)} entries, {len(self.images)} keyframe(s)]\n" + "\n".join(self.lines)
+
+
+def _parse_last_seconds(q: str) -> float | None:
+    parts = q.lower().split()
+    if len(parts) < 2 or parts[0] != "last":
+        return None
+    rest = "".join(parts[1:])
+    idx = 0
+    while idx < len(rest) and (rest[idx].isdigit() or rest[idx] == "."):
+        idx += 1
+    if idx == 0:
+        return None
+    try:
+        val = float(rest[:idx])
+    except ValueError:
+        return None
+    unit = rest[idx:]
+    if unit in ("s", "sec", "secs"):
+        return val
+    if unit in ("m", "min", "mins"):
+        return val * 60.0
+    return None
+
+
+def _parse_seq_range(q: str) -> tuple[int, int] | None:
+    low = q.lower().strip()
+    for prefix in ("turns", "turn", "seq"):
+        if low.startswith(prefix):
+            rest = low[len(prefix) :].strip()
+            for sep in ("-", "–", ":"):
+                if sep in rest:
+                    a, b = rest.split(sep, 1)
+                    if a.strip().isdigit() and b.strip().isdigit():
+                        return int(a.strip()), int(b.strip())
+    return None
+
+
+def _is_hms(s: str) -> bool:
+    parts = s.split(":")
+    return len(parts) == 3 and all(len(p) == 2 and p.isdigit() for p in parts)
+
+
+def _parse_time_range(q: str) -> tuple[str, str] | None:
+    toks = [t for t in q.replace("-", " ").split() if t.lower() != "to"]
+    if len(toks) == 2 and _is_hms(toks[0]) and _is_hms(toks[1]):
+        return toks[0], toks[1]
+    return None
 
 
 class HistoryStore:
@@ -85,7 +126,6 @@ class HistoryStore:
                     fp.write_bytes(base64.b64decode(image_b64))
                 except Exception:
                     pass
-            # Evict oldest in-memory base64 payload when cap is reached (disk copy remains).
             if len(self._image_seqs) == self._image_seqs.maxlen:
                 evict_seq = self._image_seqs[0]
                 for e in self.entries:
@@ -150,30 +190,30 @@ class HistoryStore:
 
         if not q or q.lower() in ("all_speech", "speech"):
             matched = [e for e in all_entries if e.kind == "speech"][-30:]
-        elif m := re.match(r"^last\s+(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins)$", q, re.I):
-            val = float(m.group(1))
-            secs = val * 60.0 if m.group(2).lower().startswith("m") else val
+        elif (secs := _parse_last_seconds(q)) is not None:
             cutoff = time.monotonic() - secs
-            matched = [e for e in all_entries if e.mono_t >= cutoff]
-            if not matched:
-                matched = all_entries[-8:]
-        elif m := re.match(r"^(?:seq|turns?)\s*(\d+)\s*[-–:]\s*(\d+)$", q, re.I):
-            lo, hi = int(m.group(1)), int(m.group(2))
+            matched = [e for e in all_entries if e.mono_t >= cutoff] or all_entries[-8:]
+        elif (seq_rng := _parse_seq_range(q)) is not None:
+            lo, hi = seq_rng
             matched = [e for e in all_entries if lo <= e.seq <= hi]
-        elif m := re.match(r"^(\d{2}:\d{2}:\d{2})\s+(?:to\s+|\-\s+)?(\d{2}:\d{2}:\d{2})$", q, re.I):
-            t1, t2 = m.group(1), m.group(2)
+        elif (ts_rng := _parse_time_range(q)) is not None:
+            t1, t2 = ts_rng
             matched = [e for e in all_entries if t1 <= e.ts_str <= t2]
         elif q.lower() in ("start", "beginning", "initial", "first"):
             matched = all_entries[:18]
         else:
-            words = [w.lower() for w in re.findall(r"[\w\u4e00-\u9fff]+", q) if len(w) >= 2]
+            words = [w for w in tokenize_words(q) if len(w) >= 2]
             if words:
                 matched = [e for e in all_entries if any(w in e.text.lower() for w in words)]
             if not matched:
                 matched = all_entries[-20:]
 
-        # Pick evenly spaced keyframes across matched entries.
-        img_entries = [e for e in matched if e.image_b64 is not None or (self.archive_dir and (self.archive_dir / "frames" / f"{e.seq:05d}.jpg").is_file())]
+        img_entries = [
+            e
+            for e in matched
+            if e.image_b64 is not None
+            or (self.archive_dir and (self.archive_dir / "frames" / f"{e.seq:05d}.jpg").is_file())
+        ]
         chosen: list[MemoryEntry] = []
         if img_entries and max_frames > 0:
             if len(img_entries) <= max_frames:

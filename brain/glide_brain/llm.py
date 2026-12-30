@@ -1,10 +1,9 @@
-"""OpenAI-compatible chat completions, returning one JSON object."""
+"""OpenAI-compatible streaming chat & responses client returning structured JSON."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import re
 import socket
 import sys
 import time
@@ -12,48 +11,67 @@ import time
 import httpx
 
 from . import config
+from .text_utils import strip_code_fences
 
-
-THINK_S = 20  # a model told to think by its own switch gets this long for one answer
+THINK_S = 18
 TOO_LONG = f"still thinking after {THINK_S} s"
-RAMBLING = 800  # characters: this long without an action is no answer any more
+RAMBLING = 800
 
 
 def _on_its_way(sock) -> int:
-    """Bytes handed to macOS for sending that the other side has not got yet: a
-    screenshot fits into that buffer, and seems sent long before it is."""
+    """Unsent bytes still buffered in macOS kernel socket send buffer."""
     try:
-        return sock.getsockopt(socket.SOL_SOCKET, 0x1024) if sys.platform == "darwin" else 0  # SO_NWRITE
-    except OSError:  # closed
+        return sock.getsockopt(socket.SOL_SOCKET, 0x1024) if sys.platform == "darwin" else 0
+    except OSError:
         return 0
+
+
+def _uses_responses_api(spec: dict) -> bool:
+    api = str(spec.get("api") or "").lower().strip()
+    if api == "chat":
+        return False
+    if api == "responses":
+        return True
+    return str(spec.get("model") or "").startswith("gpt-")
 
 
 class LLM:
     def __init__(self, spec: dict):
         self.spec = spec
         self.key = config.secret(spec["key"])
-        self.http = httpx.AsyncClient(timeout=60, trust_env=False)
+        self.http = httpx.AsyncClient(
+            timeout=httpx.Timeout(45.0, connect=10.0),
+            trust_env=False,
+            limits=httpx.Limits(max_keepalive_connections=16, max_connections=32, keepalive_expiry=60.0),
+        )
         self.last_ms = 0.0
         self.last_usage: dict = {}
-        self.last_note = ""  # what went wrong on the way to the last answer, if anything
-        self.unsent: dict[object, float] = {}  # requests not sent off yet, and since when
+        self.last_note = ""
+        self.unsent: dict[object, float] = {}
         self.t_ask = 0.0
         self.socks: list = []
 
     def stuck(self) -> bool:
-        """Connecting or sending takes long: that is the network, not the model."""
         now = time.perf_counter()
         return any(now - t > 2 for t in self.unsent.values()) or now - self.t_ask > 2 and any(map(_on_its_way, self.socks))
 
     async def json(self, messages: list[dict], max_tokens: int = 1200) -> dict:
         t0 = time.perf_counter()
-        # OpenAI's own service refuses max_tokens for models that reason, and counts the reasoning.
-        limit = {"max_completion_tokens": max_tokens + 1000} if self.spec["model"].startswith("gpt-") else {"max_tokens": max_tokens}
-        body = {"model": self.spec["model"], "messages": messages, **limit, **self.spec.get("extra", {})}
+        extra = dict(self.spec.get("extra") or {})
+        eff = str(extra.get("reasoning_effort") or "none").lower()
+        needs_headroom = self.spec["model"].startswith("gpt-") or eff not in ("", "none", "disabled")
+        if self.spec["model"].startswith("gpt-"):
+            limit = {"max_completion_tokens": max_tokens + 1000}
+        else:
+            limit = {"max_tokens": max(max_tokens, 1600) if needs_headroom else max_tokens}
+        body = {"model": self.spec["model"], "messages": messages, **limit, **extra}
         last_err = ""
-        for _ in range(2):  # one retry for an empty or unreadable reply
-            r = await self.http.post(self.spec["base_url"].rstrip("/") + "/chat/completions", json=body,
-                                     headers={"Authorization": f"Bearer {self.key}"})
+        for _ in range(2):
+            r = await self.http.post(
+                self.spec["base_url"].rstrip("/") + "/chat/completions",
+                json=body,
+                headers={"Authorization": f"Bearer {self.key}"},
+            )
             if r.status_code != 200:
                 last_err = f"HTTP {r.status_code}: {r.text[:200]}"
                 if r.status_code < 500:
@@ -62,7 +80,7 @@ class LLM:
             data = r.json()
             self.last_usage = data.get("usage") or {}
             choices = data.get("choices") or []
-            if not choices:  # the gateway sometimes answers 200 with no choices
+            if not choices:
                 last_err = f"empty reply: {str(data)[:160]}"
                 continue
             text = (choices[0].get("message", {}).get("content") or "").strip()
@@ -74,11 +92,10 @@ class LLM:
         self.last_ms = (time.perf_counter() - t0) * 1000
         raise RuntimeError(f"{self.spec['model']}: {last_err}")
 
-
     async def quick_vision(self, prompt: str, image_b64: str, *, max_tokens: int = 80, timeout: float = 4.5) -> str:
-        """Sub-second single-turn multimodal query returning plain text (used by 60Hz controller semantic eye)."""
+        """Sub-second single-turn multimodal query returning plain text."""
         model = self.spec["model"]
-        use_resp = model.startswith("gpt-") and self.spec.get("api") != "chat"
+        use_resp = _uses_responses_api(self.spec)
         base = self.spec["base_url"].rstrip("/")
         if use_resp:
             url = base + "/responses"
@@ -98,10 +115,12 @@ class LLM:
             }
         else:
             url = base + "/chat/completions"
-            extra = {k: v for k, v in (self.spec.get("extra") or {}).items()}
+            extra = dict(self.spec.get("extra") or {})
+            eff = str(extra.get("reasoning_effort") or "none").lower()
+            budget = max(max_tokens, 600) if eff not in ("", "none", "disabled") else max_tokens
             body = {
                 "model": model,
-                "max_tokens": max_tokens,
+                "max_tokens": budget,
                 "messages": [{
                     "role": "user",
                     "content": [
@@ -125,47 +144,83 @@ class LLM:
         choices = data.get("choices") or []
         return ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
 
-    async def act(self, system: str, text: str, image: str | None, max_tokens: int = 1500,
-                  effort: str | None = None, late_s: float = 7, before: str | None = None,
-                  extra_images: list[str] | None = None) -> dict:
-        """One JSON object from the Responses API, streamed: it answers a
-        screenshot about a second sooner than chat completions do. The service
-        is now and then several times slower than usual: when nothing has come
-        after `late_s`, ask a second time and take whichever answers first.
-        `before` is an earlier picture, shown ahead of the current one.
-        `extra_images` appends additional pictures (close-up zoom, audio-onset
-        frames, or recalled historical keyframes) after the current one."""
+    async def act(
+        self,
+        system: str,
+        text: str,
+        image: str | None,
+        max_tokens: int = 1500,
+        effort: str | None = None,
+        late_s: float = 4.5,
+        before: str | None = None,
+        extra_images: list[str] | None = None,
+    ) -> dict:
+        """Stream one JSON action plan with hedged retry on slow tail latency."""
         images = [x for x in (before, image, *(extra_images or ())) if x]
         t0 = time.perf_counter()
-        content: list[dict] = [{"type": "input_text", "text": text}]
-        content += [{"type": "input_image", "image_url": "data:image/jpeg;base64," + x} for x in images]
-        harder = self.spec.get("think_extra", {}) if effort else {}  # how a chat model is told to think more
-        effort = effort or (self.spec.get("extra") or {}).get("reasoning_effort", "low")
-        body = {"model": self.spec["model"], "stream": True, "max_output_tokens": max_tokens, "reasoning": {"effort": effort},
-                "instructions": system, "input": [{"role": "user", "content": content}]}
-        if self.spec.get("api") == "chat":
-            body = {"model": self.spec["model"], "stream": True, "max_tokens": max_tokens, "stream_options": {"include_usage": True},
-                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": [
-                        {"type": "text", "text": text}, *[{"type": "image_url", "image_url": {
-                            "url": "data:image/jpeg;base64," + x}} for x in images]]}], **self.spec.get("extra", {}), **harder}
+        use_resp = _uses_responses_api(self.spec)
+        harder = dict(self.spec.get("think_extra") or {}) if effort else {}
+        if effort and "reasoning_effort" in (self.spec.get("extra") or {}):
+            harder["reasoning_effort"] = effort
+        elif effort and not harder:
+            harder["reasoning_effort"] = effort
+        eff = effort or (self.spec.get("extra") or {}).get("reasoning_effort", "low")
+        if use_resp:
+            content: list[dict] = [{"type": "input_text", "text": text}]
+            content += [{"type": "input_image", "image_url": "data:image/jpeg;base64," + x} for x in images]
+            body: dict = {
+                "model": self.spec["model"],
+                "stream": True,
+                "max_output_tokens": max_tokens,
+                "reasoning": {"effort": eff},
+                "instructions": system,
+                "input": [{"role": "user", "content": content}],
+            }
+        else:
+            extra = dict(self.spec.get("extra") or {})
+            eff_chat = str(harder.get("reasoning_effort") or extra.get("reasoning_effort") or "none").lower()
+            chat_budget = max(max_tokens, 2600) if eff_chat not in ("", "none", "disabled") else max_tokens
+            body = {
+                "model": self.spec["model"],
+                "stream": True,
+                "max_tokens": chat_budget,
+                "stream_options": {"include_usage": True},
+                "messages": [
+                    {"role": "system", "content": system},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": text},
+                            *[{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + x}} for x in images],
+                        ],
+                    },
+                ],
+                **extra,
+                **harder,
+            }
         errs: list[str] = []
         self.last_note = ""
         self.unsent.clear()
         self.t_ask = t0
-        plain = {k: v for k, v in body.items() if k not in harder} | {k: v for k, v in (self.spec.get("extra") or {}).items() if k in harder}
-        started = asyncio.Event()  # the first words of an answer: no need for a second try
+        plain = {k: v for k, v in body.items() if k not in harder} | {
+            k: v for k, v in (self.spec.get("extra") or {}).items() if k in harder
+        }
+        started = asyncio.Event()
         tries = {asyncio.create_task(self._bounded(body, started))}
         sent, second = 1, False
         first_words = asyncio.create_task(started.wait())
         try:
             while tries:
                 wait = max(0.0, late_s - (time.perf_counter() - t0)) if not second and not started.is_set() else None
-                done, _ = await asyncio.wait(tries | (set() if started.is_set() else {first_words}), timeout=wait,
-                                             return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(
+                    tries | (set() if started.is_set() else {first_words}),
+                    timeout=wait,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
                 if not done:
                     second = True
                     sent += 1
-                    errs.append(f"nothing after {late_s:.0f} s, asked again")
+                    errs.append(f"nothing after {late_s:.1f} s, asked again")
                     tries.add(asyncio.create_task(self._bounded(body, started)))
                     continue
                 for t in done & tries:
@@ -179,10 +234,9 @@ class LLM:
                     if fatal:
                         raise RuntimeError(f"{self.spec['model']}: {err}")
                     if err.startswith(("thinks aloud", "no JSON")) and self.spec.get("think_extra"):
-                        # It has something to work out: let it, where that belongs.
                         body = {**plain, **self.spec["think_extra"], "max_tokens": max(max_tokens, 6000)}
                     elif err.startswith(("thinks aloud", "no JSON")):
-                        nudge = "\n\nIMPORTANT: Your previous attempt was not valid JSON. Reply ONLY with a single raw JSON object {\"actions\": [...]}. Do not write prose or markdown."
+                        nudge = '\n\nIMPORTANT: Reply ONLY with a single raw JSON object {"actions": [...]}. No prose or markdown.'
                         if "input" in body and body["input"]:
                             inp = [dict(body["input"][0])]
                             c0 = list(inp[0].get("content") or [])
@@ -192,16 +246,24 @@ class LLM:
                                 body = {**body, "input": inp}
                         elif "messages" in body:
                             body = {**plain, "messages": [*plain["messages"], {"role": "user", "content": nudge.strip()}]}
-                    elif err == TOO_LONG:  # enough of that
-                        body = {**plain, "messages": [*plain["messages"], {"role": "user", "content": "不要再推理了，现在就只回复 JSON，给出最有把握的下一步。"}]}
+                    elif err == TOO_LONG:
+                        body = {
+                            **plain,
+                            "messages": [*plain["messages"], {"role": "user", "content": "不要再推理了，现在就只回复 JSON，给出最有把握的下一步。"}],
+                        }
                 if not tries and sent < 4:
-                    await asyncio.sleep(1.5 * (sent - 1) if sent > 1 else 0.5)
+                    await asyncio.sleep(1.0 * (sent - 1) if sent > 1 else 0.35)
                     sent += 1
                     tries.add(asyncio.create_task(self._bounded(body, started)))
             raise RuntimeError(f"{self.spec['model']}: {errs[-1] if errs else 'no answer'}")
         finally:
             for t in (*tries, first_words):
                 t.cancel()
+            if tries or first_words:
+                await asyncio.gather(*tries, first_words, return_exceptions=True)
+
+    async def aclose(self) -> None:
+        await self.http.aclose()
 
     async def _bounded(self, body: dict, started: asyncio.Event) -> tuple[dict | None, dict, str, bool]:
         think = self.spec.get("think_extra")
@@ -213,7 +275,6 @@ class LLM:
             return None, {}, TOO_LONG, False
 
     async def _stream(self, body: dict, started: asyncio.Event) -> tuple[dict | None, dict, str, bool]:
-        """One try: (the object, token usage, what went wrong, no use trying again)."""
         out, err, usage = "", "", {}
         self.unsent[object()] = time.perf_counter()
 
@@ -221,11 +282,17 @@ class LLM:
             if event == "connection.connect_tcp.complete":
                 self.socks = [s for s in self.socks if s.fileno() >= 0] + [info["return_value"].get_extra_info("socket")]
             if event.endswith("send_request_body.complete"):
-                self.unsent.clear()  # (a try that failed to connect counts until one goes through)
+                self.unsent.clear()
+
         try:
-            async with self.http.stream("POST", self.spec["base_url"].rstrip("/")
-                                        + ("/chat/completions" if "messages" in body else "/responses"), json=body, timeout=25, extensions={"trace": trace},
-                                        headers={"Authorization": f"Bearer {self.key}"}) as r:
+            async with self.http.stream(
+                "POST",
+                self.spec["base_url"].rstrip("/") + ("/chat/completions" if "messages" in body else "/responses"),
+                json=body,
+                timeout=25,
+                extensions={"trace": trace},
+                headers={"Authorization": f"Bearer {self.key}"},
+            ) as r:
                 if r.status_code != 200:
                     return None, {}, f"HTTP {r.status_code}: {(await r.aread())[:200]!r}", r.status_code in (400, 401, 403, 404)
                 async for line in r.aiter_lines():
@@ -259,52 +326,77 @@ class LLM:
         return obj, usage, err or f"no JSON in reply: …{out[-160:]!r}", False
 
 
+def _extract_actions_array(text: str) -> list[dict]:
+    """Recover valid JSON action objects from a partially malformed `{"actions": [...]}` payload."""
+    idx = text.find('"actions"')
+    if idx < 0:
+        return []
+    bracket = text.find("[", idx + len('"actions"'))
+    if bracket < 0:
+        return []
+    decoder = json.JSONDecoder(strict=False)
+    acts: list[dict] = []
+    pos = bracket + 1
+    n = len(text)
+    while pos < n:
+        while pos < n and text[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= n or text[pos] != "{":
+            break
+        try:
+            obj, pos = decoder.raw_decode(text, pos)
+        except ValueError:
+            break
+        if isinstance(obj, dict):
+            acts.append(obj)
+    return acts
+
+
 def parse_json(text: str) -> dict | None:
-    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    """Structural JSON object parser with recovery for minor truncation or prose wrapping (zero regex)."""
+    cleaned = strip_code_fences(text)
+    if not cleaned:
+        return None
     try:
-        obj = json.loads(text, strict=False)  # (a line break inside a string is no reason to ask again)
+        obj = json.loads(cleaned, strict=False)
         return obj if isinstance(obj, dict) else None
     except ValueError:
         pass
-    # Sometimes the answer comes twice in a row, the second thought last.
-    found, at = [], text.find("{")
+
+    decoder = json.JSONDecoder(strict=False)
+    found: list[dict] = []
+    at = cleaned.find("{")
     while at >= 0:
         try:
-            obj, end = json.JSONDecoder().raw_decode(text, at)
+            obj, end = decoder.raw_decode(cleaned, at)
         except ValueError:
             break
         if isinstance(obj, dict):
             found.append(obj)
-        at = text.find("{", end)
+        at = cleaned.find("{", end)
     if found:
-        # Take the FIRST non-empty action plan so a multi-turn self-simulation
-        # ending in a premature {"type": "done"} never skips step 1.
         return next((o for o in found if o.get("actions")), found[-1])
-    # A note to itself with quotation marks in it, or one action written wrongly,
-    # spoils the whole: the actions up to the first unreadable one still hold.
-    if text.startswith("{") and (m := re.search(r'"actions"\s*:\s*\[', text)):
-        acts, at = [], m.end()
-        while (m := re.compile(r"[\s,]*(?=\{)").match(text, at)):
-            try:
-                obj, at = json.JSONDecoder(strict=False).raw_decode(text, m.end())
-            except ValueError:
-                break
-            acts.append(obj)
+
+    if cleaned.startswith("{"):
+        acts = _extract_actions_array(cleaned)
         if acts:
             return {"actions": acts}
-    m = re.search(r"\{.*\}", text, re.S)
-    if m:
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start >= 0 and end > start:
         try:
-            obj = json.loads(m.group(0))
-            return obj if isinstance(obj, dict) else None
+            obj = json.loads(cleaned[start : end + 1], strict=False)
+            if isinstance(obj, dict):
+                return obj
         except ValueError:
             pass
-    # A bracket or two missing at the very end is all that keeps some replies
-    # from being read; asking again would take seconds.
+
     for tail in ("}", "]}", "}]}"):
         try:
-            obj = json.loads(text + tail)
-            return obj if isinstance(obj, dict) else None
+            obj = json.loads(cleaned + tail, strict=False)
+            if isinstance(obj, dict):
+                return obj
         except ValueError:
             continue
     return None

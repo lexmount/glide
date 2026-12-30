@@ -32,7 +32,12 @@ struct Setup {
         (tasksOff, voiceOff, error, conf) = (text(j, "tasks_off"), text(j, "voice_off"), text(j, "error"), text(j, "conf"))
     }
 
-    static let titles = ["openai": "GPT（默认）", "volcano": "火山引擎（豆包）", "mixed": "GPT 听，豆包操作"]
+    static let titles = [
+        "deepseek": "DeepSeek V4.1 Flash（默认・极速）",
+        "openai": "OpenAI Realtime + DeepSeek",
+        "volcano": "火山引擎（豆包）",
+        "mixed": "Realtime 听，豆包操作",
+    ]
 
     static func title(_ s: Models) -> String {
         (titles[s.name] ?? s.name) + (s.missing.isEmpty ? "" : "（缺 key）")

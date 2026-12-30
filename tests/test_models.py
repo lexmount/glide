@@ -42,8 +42,12 @@ class Settings(unittest.TestCase):
 
     def test_out_of_the_box_every_model_is_at_its_own_provider(self):
         example = (Path(__file__).resolve().parent.parent / "glide.conf.example").read_text()
-        for name, keys in (("openai", {"OPENAI_API_KEY", "DASHSCOPE_API_KEY"}), ("volcano", {"ARK_API_KEY"}),
-                           ("mixed", {"OPENAI_API_KEY", "DASHSCOPE_API_KEY", "ARK_API_KEY"})):
+        for name, keys in (
+            ("deepseek", {"OPENAI_API_KEY"}),
+            ("openai", {"OPENAI_API_KEY"}),
+            ("volcano", {"ARK_API_KEY"}),
+            ("mixed", {"OPENAI_API_KEY", "ARK_API_KEY"}),
+        ):
             cfg, conf = self.load(example, {"models": name})
             roles = [cfg[r] for r in config.ROLES] + ([cfg["realtime"]] if cfg["realtime"]["model"] else [])
             self.assertEqual({r["key"] for r in roles}, keys, name)
@@ -52,7 +56,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(cfg["realtime"]["url"], "wss://api.openai.com/v1/realtime")
 
     def test_a_gateway_for_all(self):
-        cfg, _ = self.load('[providers.openai]\nbase_url = "https://gw/v1"\n[providers.qwen]\nbase_url = "https://gw/v1"\nkey = "OPENAI_API_KEY"\n')
+        cfg, _ = self.load('[providers.openai]\nbase_url = "https://gw/v1"\n')
         self.assertEqual({cfg[r]["base_url"] for r in config.ROLES}, {"https://gw/v1"})
         self.assertEqual((cfg["realtime"]["url"], cfg["reflex"]["key"]), ("wss://gw/v1/realtime", "OPENAI_API_KEY"))
 
@@ -84,7 +88,7 @@ class Settings(unittest.TestCase):
         cfg, c = self.load(mine, {"models": "volcano", "vision": {"model": "v"}}, packaged)
         self.assertEqual((c["keys"], cfg["models"]), ({"A": "theirs"}, "volcano"))  # the choice of a set is left
         cfg, _ = self.load(mine, {"models": "nope", "vision": {"model": "v"}}, packaged)
-        self.assertEqual((cfg["models"], cfg["precise"]["model"], cfg["vision"]["model"]), ("openai", "p", config.DEFAULTS["vision"]["model"]))
+        self.assertEqual((cfg["models"], cfg["precise"]["model"], cfg["vision"]["model"]), ("deepseek", "p", config.DEFAULTS["vision"]["model"]))
         # One without keys is the user's to fill in.
         cfg, c = self.load(mine, {"vision": {"model": "v"}}, '[keys]\nA = ""\n')
         self.assertEqual((c["keys"]["A"], cfg["precise"]["model"], cfg["vision"]["model"]), ("mine", "q", "v"))
@@ -117,7 +121,7 @@ class Fit(unittest.IsolatedAsyncioTestCase):
         return "".join({"on": "+", "part": "~", "off": "-"}[f["state"]] for f in cfg["setup"]["features"])
 
     def test_all_keys(self):
-        for models, keys in (("openai", (GPT, QWEN)), ("volcano", (ARK,)), ("mixed", (GPT, QWEN, ARK))):
+        for models, keys in (("deepseek", (GPT,)), ("openai", (GPT,)), ("volcano", (ARK,)), ("mixed", (GPT, ARK))):
             cfg = self.fit(models, *keys, *ASR)
             self.assertEqual((cfg["off"], self.states(cfg)), ({}, "+++++"), models)
             self.assertEqual({k["set"] for k in cfg["setup"]["keys"]}, {True})
@@ -125,54 +129,56 @@ class Fit(unittest.IsolatedAsyncioTestCase):
 
     def test_no_speech_recognition_leaves_typing(self):
         for keys in ((), ASR[:1]):
-            cfg = self.fit("openai", GPT, QWEN, *keys)
+            cfg = self.fit("openai", GPT, *keys)
             self.assertEqual(cfg["off"], {"voice": [k for k in ASR if k not in keys]})
             self.assertEqual((cfg["realtime"]["model"], cfg["precise"]["model"]), ("", config.DEFAULTS["precise"]["model"]))
             self.assertIn("可以照常打字", cfg["setup"]["voice_off"])
             self.assertEqual(self.states(cfg), "+-++")
 
-    def test_no_qwen(self):
-        cfg = self.fit("openai", GPT, *ASR)
-        self.assertEqual(list(cfg["off"]), ["fast"])
-        self.assertEqual((cfg["planner"]["model"], cfg["planner"]["key"], cfg["reflex"]["model"]), ("gpt-6-luna", GPT, ""))
-        self.assertEqual((cfg["realtime"]["model"], self.states(cfg), cfg["judge_s"]), ("gpt-realtime-2.1", "++-+~", 4))
+    def test_no_optional_reflex_key(self):
+        # With only GPT key on default deepseek set, all roles work seamlessly with zero extra provider keys.
+        cfg = self.fit("deepseek", GPT, *ASR)
+        self.assertEqual(cfg["off"], {})
+        self.assertEqual(cfg["precise"]["model"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(cfg["reflex"]["model"], "deepseek-v4.1-flash-1214")
 
     def test_nothing_to_work_with(self):
         cfg = self.fit("openai", QWEN, *ASR)
-        self.assertEqual(cfg["off"], {"tasks": [GPT], "voice": [GPT]})
+        self.assertEqual(cfg["off"], {"tasks": [GPT], "voice": [GPT], "fast": [GPT]})
         self.assertIn(GPT, cfg["setup"]["tasks_off"])
         self.assertNotIn("打字", cfg["setup"]["voice_off"])
         self.assertEqual(self.states(cfg), "--")
         self.assertEqual(self.fit("openai")["off"]["tasks"], [GPT])
         missing = {s["name"]: s["missing"] for s in self.fit("openai", ARK, *ASR)["setup"]["sets"]}
-        self.assertEqual((missing["volcano"], GPT in missing["openai"]), ([], True))  # another set would do
+        self.assertEqual((missing["volcano"], GPT in missing["openai"]), ([], True))
 
     def test_no_realtime_model_but_the_rest(self):
         cfg = self.fit("mixed", ARK, *ASR)
         self.assertEqual((cfg["realtime"]["model"], self.states(cfg)), ("", "+~-++"))
 
     def test_a_package_shows_nothing_of_its_keys(self):
-        about = self.fit("openai", GPT, QWEN, *ASR, packaged=True)["setup"]
+        about = self.fit("deepseek", GPT, *ASR, packaged=True)["setup"]
         self.assertEqual((about["managed"], about["keys"], about["features"], about["conf"]), (True, [], [], ""))
-        self.assertEqual([s["name"] for s in about["sets"]], ["openai"])  # the others have no keys in it
+        self.assertEqual([s["name"] for s in about["sets"]], ["deepseek", "openai"])
         self.assertNotIn("API_KEY", json.dumps(about))
 
     async def test_what_the_user_sees_and_the_model_is_told(self):
         cfg = self.fit("openai", QWEN)
-        cfg["realtime"].update(stream=False)
+        cfg["realtime"].update(stream=False, fast_route=False)
         h = Hands()
         f = captions.front(cfg, h, lambda m: None)
         f.submit("写一首诗")
         await asyncio.sleep(0.05)
         self.assertEqual((h.states, f.task_open), (["error"], False))
-        cfg = self.fit("openai", GPT)
+        cfg = self.fit("deepseek", GPT)
+        cfg["reflex"]["model"] = ""
         f, whole = captions.front(cfg, h, lambda m: None), RealtimeFront.DRIVE_PROMPT
         self.assertIsInstance(f, captions.CaptionFront)
         self.assertNotIn("reflex", f._drive_prompt())
         self.assertEqual(whole.count("\n") - f._drive_prompt().count("\n"), 1)
         self.assertIn('"repeat"', f._drive_prompt())
         self.assertEqual(await f._reflex("g", {"type": "reflex", "do": "click it"}), (False, None))
-        cfg = self.fit("openai", GPT, QWEN)
+        cfg = self.fit("deepseek", GPT)
         self.assertEqual(captions.front(cfg, h, lambda m: None)._drive_prompt(), whole)
 
 
@@ -371,7 +377,7 @@ class Slow(unittest.IsolatedAsyncioTestCase):
 class Typed(unittest.IsolatedAsyncioTestCase):
     async def test_goes_straight_to_the_strong_model(self):
         cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
-        cfg["realtime"].update(speak=False)
+        cfg["realtime"].update(speak=False, fast_route=False)
         f, goals = RealtimeFront(cfg, Hands(), lambda m: None), []
 
         async def drive(goal, turn0, first=None):
@@ -383,27 +389,43 @@ class Typed(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(goals, ["write a poem"])
         sent = [json.loads(f.outbox.get_nowait())["type"] for _ in range(f.outbox.qsize())]
         self.assertNotIn("response.create", sent)
-        self.assertIn("conversation.item.create", sent)  # but it knows of it, for what is said next
+        self.assertIn("conversation.item.create", sent)
 
 
 class PushToTalk(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        from glide_brain.semantic_gate import FastRoute, SemanticGate, TurnVerdict
+
+        async def fake_classify(text, *, active_task="", awaiting_answer=False, **kw):
+            t = text.strip()
+            if t in ("停", "先不弄了"):
+                return TurnVerdict("STOP", True, True)
+            if t == "嗯" or (t == "可以" and not awaiting_answer):
+                return TurnVerdict("BACKCHANNEL", True, True)
+            return TurnVerdict("COMMAND", True, True)
+
+        async def fake_route(*a, **kw):
+            return FastRoute(mode="plan")
+
         self.goals, self.fronts = [], []
-        for model in ("gpt-realtime-2.1", ""):  # with a realtime model, and with speech recognition alone
+        for model in ("gpt-realtime-2.1", ""):
             cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
-            cfg["realtime"].update(speak=False, model=model)
+            cfg["realtime"].update(speak=False, model=model, fast_route=False)
             f = captions.front(cfg, Hands(), lambda m: None)
+            f.semantic_gate = SemanticGate(lambda *a: None)
+            f.semantic_gate.classify_turn = fake_classify
+            f.semantic_gate.route_fast = fake_route
             f.goals = []
 
             async def drive(goal, turn0, first=None, f=f):
                 f.goals.append(goal)
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.2)
                 return "ok", True
             f._drive, f.ws = drive, object()
             f.installed = ["微信", "WeChat", "微信开发者工具", "企业微信"]
             self.fronts.append(f)
 
-    async def say(self, f, text, held=0.05):
+    async def say(self, f, text, held=0.04):
         f.key_down()
         await asyncio.sleep(held)
         await f.key_up(text)
@@ -421,39 +443,35 @@ class PushToTalk(unittest.IsolatedAsyncioTestCase):
         for f in self.fronts:
             await self.say(f, "写一首诗")
             await self.say(f, "停")
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.3)
             self.assertEqual((len(f.goals), f.task_open, f.hands.states[-1]), (1, False, "stopped"))
 
     async def test_stop_in_other_words(self):
         for f in self.fronts:
-            for said, kind, left in (("先不弄了", "stop", 1), ("这个特别长的词是什么意思", "command", 2)):
-                async def judge(*a, kind=kind):
-                    await asyncio.sleep(0.05)
-                    return kind
+            for said, stops in (("先不弄了", True), ("这个特别长的词是什么意思", False)):
                 f.goals.clear()
-                with mock.patch.object(realtime, "intent", judge):
-                    await self.say(f, "写一首诗")
-                    f.hands.states.clear()
-                    await self.say(f, said)
-                    await asyncio.sleep(0.5)
+                await self.say(f, "写一首诗")
+                f.hands.states.clear()
+                await self.say(f, said)
+                await asyncio.sleep(0.35)
                 self.assertFalse(f.task_open)
-                self.assertEqual("stopped" in f.hands.states, kind == "stop", said)
-                self.assertEqual("done" in f.hands.states, kind != "stop", said)
+                self.assertEqual("stopped" in f.hands.states, stops, said)
+                self.assertEqual("done" in f.hands.states, not stops, said)
 
     async def test_yes_to_a_question_is_an_answer(self):
         for f in self.fronts:
             await f._finish("要现在发出去吗？")
             await self.say(f, "可以")
             self.assertEqual(f.goals, ["可以"])
-            await asyncio.sleep(0.4)
-            await self.say(f, "可以")  # nothing was asked now
+            await asyncio.sleep(0.3)
+            await self.say(f, "可以")
             self.assertEqual(len(f.goals), 1)
 
     async def test_nothing_said_goes_on(self):
         for f in self.fronts:
             await self.say(f, "写一首诗")
             await self.say(f, "嗯")
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.3)
             self.assertEqual((f.goals[1:], f.task_open), (["写一首诗"], False))
             await self.say(f, "")
             await asyncio.sleep(0.1)
@@ -464,22 +482,6 @@ class PushToTalk(unittest.IsolatedAsyncioTestCase):
         for said, app in (("微信", "微信"), ("微信开发者工具", "微信开发者工具"), ("微信开发", "微信开发者工具"), ("企业微信", "企业微信"),
                           ("wechat", "WeChat"), ("微信然后", "微信"), ("微", None), ("日历", None)):
             self.assertEqual(f.resolve_app(said), app, said)
-        opened = []
-
-        async def act(op):
-            opened.append(op["app"])
-            return {"ok": True}
-        f.hands.act = act
-        f.partial("帮我打开微信")  # may go on
-        await asyncio.sleep(0.05)
-        self.assertEqual(opened, [])
-        for text in ("不要打开微信，", "他刚才打开微信，"):
-            f.partial(text)
-            await asyncio.sleep(0.05)
-            self.assertEqual(opened, [], text)
-        f.partial("帮我打开微信，然后")
-        await asyncio.sleep(0.05)
-        self.assertEqual(opened, ["微信"])
 
 
 class Verdicts(unittest.IsolatedAsyncioTestCase):
@@ -506,13 +508,22 @@ class Verdicts(unittest.IsolatedAsyncioTestCase):
 
 class Claims(unittest.IsolatedAsyncioTestCase):
     async def test_nothing_done_is_not_done(self):
-        for say, looks in (("已删除 Rosella 的邮件", 2), ("Deleted the email", 2), ("第一条是苹果", 1), ("The first one is red", 1)):
+        # Structured `outcome="acted"` with 0 executed steps triggers a re-check (zero regex!);
+        # `outcome="answered"` / `outcome="already_done"` finishes immediately.
+        for outcome, say, looks in (
+            ("acted", "已删除 Rosella 的邮件", 2),
+            ("acted", "Deleted the email", 2),
+            ("answered", "第一条是苹果", 1),
+            ("already_done", "The first one is already red", 1),
+        ):
             f = RealtimeFront(config.at_providers(json.loads(json.dumps(config.DEFAULTS))), Hands(), lambda m: None)
             f.request, n = "x", []
 
             async def think(goal, *a, **k):
                 n.append(1)
-                return [{"type": "done", "say": say if len(n) == 1 else "原本就没有这封邮件"}]
+                if len(n) == 1:
+                    return [{"type": "done", "outcome": outcome, "say": say}]
+                return [{"type": "done", "outcome": "already_done", "say": "原本就已经如此"}]
             f._think_fresh = think
             await f._drive("x", 0)
             self.assertEqual(len(n), looks, say)
@@ -565,12 +576,24 @@ class Voice(unittest.IsolatedAsyncioTestCase):
         f.by_voice, f.task_open = True, True
         return f
 
-    async def test_stop_needs_no_model(self):
-        for said, asked in (("停下", 0), ("停一下。", 0), ("停车场在哪", 1)):
+    async def test_stop_via_semantic_gate(self):
+        from glide_brain.semantic_gate import FastRoute, TurnVerdict
+
+        for said, intent_kind, asked in (("停下", "STOP", 0), ("停一下。", "STOP", 0), ("停车场在哪", "QUESTION", 1)):
             f, n = self.front(said), []
+            f.rt["fast_route"] = False
+
+            async def fake_classify(*a, intent_kind=intent_kind, **kw):
+                return TurnVerdict(intent_kind, True, True)
+
+            async def fake_route(*a, **kw):
+                return FastRoute("plan")
 
             async def ask():
                 n.append(1)
+
+            f.semantic_gate.classify_turn = fake_classify
+            f.semantic_gate.route_fast = fake_route
             f._ask_when_free, f.caption_at, f.request = ask, 1.0, "写诗"
             f._judge = f._head_start = lambda *a: None
             await f._respond(None)
@@ -680,21 +703,36 @@ class Hands:
 
 
 class Turns(unittest.IsolatedAsyncioTestCase):
-    """The front without a realtime model: who gets to interrupt, stop and start."""
+    """The front without a realtime model: SemanticGate governs interrupt, stop, chat, and start."""
 
     async def asyncSetUp(self):
+        from glide_brain.semantic_gate import FastRoute, TurnVerdict
+
         cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
-        cfg["realtime"].update(model="", speak=False, stream=False, head_start=False)
+        cfg["realtime"].update(model="", speak=False, stream=False, head_start=False, fast_route=False)
         self.said, self.kind, self.drives, self.log = "", "command", [], []
         self.f = captions.front(cfg, Hands(), self.log.append, caption=lambda: self.said)
         self.assertIsInstance(self.f, captions.CaptionFront)
 
-        async def judge(*a):
+        async def fake_classify(text, *, partial_hint="", **kw):
+            if self.kind == "stop":
+                return TurnVerdict("STOP", True, True)
+            if self.kind == "chat":
+                return TurnVerdict("SIDE_TALK", False, True)
+            return TurnVerdict("COMMAND", True, True)
+
+        async def fake_route(*a, **kw):
+            return FastRoute("plan")
+
+        self.f.semantic_gate.classify_turn = fake_classify
+        self.f.semantic_gate.route_fast = fake_route
+
+        async def judge(*a, **kw):
             return self.kind
 
         async def drive(goal, turn0, first=None):
             self.drives.append(goal)
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.2)
             return "好了", True
         self.f._drive = drive
 
@@ -720,46 +758,55 @@ class Turns(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(wait)
 
     async def test_request(self):
-        await self.say("写一首诗", wait=0.6)
+        await self.say("写一首诗", wait=0.45)
         self.assertEqual(self.drives, ["写一首诗"])
         self.assertEqual(self.f.past[-1]["result"], "好了")
 
     async def test_chat_is_ignored(self):
-        await self.say("今天好累", "chat", 0.3)
+        await self.say("今天好累", "chat", 0.25)
         self.assertEqual((self.drives, self.f.task_open), ([], False))
 
     async def test_task_survives_chat_and_nods(self):
-        for words, kind in (("我在跟别人说话", "chat"), ("嗯", "command")):
+        for words, kind in (("我在跟别人说话", "chat"), ("嗯", "chat")):
             self.drives.clear()
             await self.say("写一首诗")
-            await self.say(words, kind, 0.7)
+            await self.say(words, kind, 0.5)
             self.assertEqual(self.drives, ["写一首诗", "写一首诗"], words)
             self.assertEqual(self.f.past[-1]["request"], "写一首诗")
 
     async def test_correction_knows_the_task(self):
         await self.say("写一首诗")
-        await self.say("不对，改成写一封信", wait=0.6)
+        await self.say("不对，改成写一封信", wait=0.45)
         self.assertEqual(len(self.drives), 2)
         self.assertIn("写一首诗", self.drives[1])
         self.assertIn("改成写一封信", self.drives[1])
 
     async def test_stop(self):
-        for words, kind in (("停", "command"), ("先这样吧别弄了", "stop")):
+        for words, kind in (("停", "stop"), ("先这样吧别弄了", "stop")):
             self.f.past.clear()
             await self.say("写一首诗")
-            await self.say(words, kind, 0.6)
+            await self.say(words, kind, 0.45)
             self.assertEqual((self.f.task_open, self.f.past, self.f.set_aside), (False, [], None), words)
 
     async def test_stop_that_the_final_text_misheard(self):
-        for partial, final, stops in (("停下", "听下。", True), ("停", "停车场在哪", False), ("打开", "打开", False)):
-            self.f.past.clear()
-            self.drives.clear()
-            await self.say("写一首诗")
-            self.f.partial(partial)
-            self.said = final
-            self.f.heard(final)
-            await asyncio.sleep(0.6)
-            self.assertEqual(len(self.drives), 1 if stops else 2, final)
+        # Partial ASR hint ("停下") is passed to SemanticGate alongside misheard final ("听下。")
+        seen_partials = []
+
+        async def partial_aware_intent(llm, text, running, past, log, *, partial="", awaiting_answer=False):
+            seen_partials.append((partial, text))
+            return "stop" if partial == "停下" else "command"
+
+        with mock.patch.object(captions, "intent", partial_aware_intent):
+            for partial, final, stops in (("停下", "听下。", True), ("停", "停车场在哪", False), ("打开", "打开", False)):
+                self.f.past.clear()
+                self.drives.clear()
+                await self.say("写一首诗")
+                self.f.partial(partial)
+                self.said = final
+                self.f.heard(final)
+                await asyncio.sleep(0.45)
+                self.assertEqual(len(self.drives), 1 if stops else 2, final)
+        self.assertIn(("停下", "听下。"), seen_partials)
 
     async def test_sentence_that_never_ends(self):
         self.f.QUIET_S = 0.1

@@ -1,28 +1,25 @@
 # Glide settings. Glide reads them from ~/.config/glide/glide.conf. After a change
-# there, open Settings (Cmd+, in the ◉ menu) and press the reload button.
+# there, open Settings (Cmd+, in the menu bar) and press Reload.
 # A glide.conf in the repository is installed there by `make app`; git ignores it.
 #
 # A key you leave empty only takes its own feature away. Without speech recognition,
 # for example, there is no voice, but typed tasks work. Settings shows what is on.
 
-# Which models to use. Each set needs only the keys marked with its name below.
-#   openai   what we use ourselves: GPT listens and works, Qwen reacts fast
-#   volcano  one provider only, cheaper, weaker at dragging and complex tasks
-#   mixed    GPT listens, Doubao works
-models = "openai"
+# Which model set to use. Each set needs only the keys marked with its name below.
+#   deepseek  default: ultra-fast, low-cost DeepSeek V4.1 Flash for every role
+#   openai    native OpenAI Realtime audio WebSocket + DeepSeek V4.1 Flash execution
+#   volcano   Volcano Engine only: Doubao ASR listens, Doubao Seed operates
+#   mixed     Realtime audio listens, Doubao Seed operates
+models = "deepseek"
 
 [keys]
-# openai: does the tasks (required), checks them, listens. mixed: listens.
-# https://platform.openai.com/api-keys
+# deepseek, openai, mixed: primary model & gateway key (required for deepseek/openai).
 OPENAI_API_KEY = ""
-# openai, mixed: fast hands, for things that move by themselves.
-# Alibaba Cloud Model Studio, https://bailian.console.aliyun.com
+# optional: Alibaba Cloud Model Studio (if routing any role to Qwen)
 DASHSCOPE_API_KEY = ""
-# volcano, mixed: does the tasks (required).
-# Volcano Engine Ark, https://console.volcengine.com/ark
+# volcano, mixed: Volcano Engine Ark key
 ARK_API_KEY = ""
-# all sets: voice. Doubao streaming speech recognition 2.0, billed by the hour
-# (volc.seedasr.sauc.duration), https://console.volcengine.com/speech
+# all sets: streaming speech recognition (Doubao SeedASR 2.0)
 DOUBAO_ASR_APP_ID = ""
 DOUBAO_ASR_ACCESS_TOKEN = ""
 # optional: Google Gemini Live realtime voice/vision frontend
@@ -31,12 +28,12 @@ DOUBAO_ASR_ACCESS_TOKEN = ""
 # Optional System-2 Code Brain settings (enabled by default; shell stays off by default):
 # [system2]
 # provider = "openai"
-# model = "gpt-6.3-astra"
+# model = "deepseek-v4.1-flash-1214"
 # allow_controller = true            # 30-60 Hz sandboxed visual/audio reactive controllers
 # allow_solve = true                 # pure-math / BFS / scheduling sandbox (no I/O or OS)
 # allow_shell = false                # keep false on screen-only benchmarks
 
-# To reach the same models through a gateway of your own:
+# To reach models through an internal or custom OpenAI-compatible gateway:
 # [providers.openai]                 # or qwen, volcano, google
 # base_url = "https://my-gateway.example/v1"
-# key = "MY_KEY"                     # a name under [keys]
+# key = "OPENAI_API_KEY"

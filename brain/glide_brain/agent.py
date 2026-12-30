@@ -1,72 +1,63 @@
-"""The task loop: observe the front app's accessibility elements, ask the
-planner for the next few actions and whether the task is done, run them,
-repeat. One model call per step; a screenshot only when the list is not
-enough. Recent tasks are kept so "不对，撤回" or "再长一点" refer back."""
+"""Core observation formatter, action narrator, semantic intent helper, and standalone agent loop.
+
+All natural-language intent classification uses `SemanticGate` (zero regex rules).
+Conversation history is carried structurally so follow-up revisions and corrections
+resolve naturally against recent actions.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import re
 import subprocess
 import time
 
 from .hands import Hands
 from .llm import LLM
+from .semantic_gate import SemanticGate
 
-SYSTEM = """你是 Glide，替用户操作这台 Mac 的助手。每一步你会拿到：屏幕截图、当前最前面的 App、它窗口里可操作的界面元素清单（带编号，坐标是截图像素）、正在运行的 App、最近的任务记录。先看截图理解界面，再决定操作。你只回复一个 JSON 对象，不要别的文字：
+SYSTEM = """You are Glide, a fast and reliable computer-use assistant operating this desktop.
+On each step you receive the current screenshot, frontmost application, numbered accessibility
+elements (coordinates match screenshot pixels), running apps, and recent task history.
+Reply ONLY with a single raw JSON object (no prose, no markdown fences):
 
-{"plan": "一句话说明这一步要做什么", "actions": [...], "done": false, "say": ""}
+{"plan": "brief step summary", "actions": [...], "done": false, "say": ""}
 
-actions 里每一项是下面之一（按顺序执行）：
-- {"op":"open","app":"飞书"}  打开或切换到某个 App（用它显示的名字）
-- {"op":"press","id":12}  点击/按下清单里的元素（有编号时优先用它，最准）
-- {"op":"click","x":430,"y":150}  点击截图上的像素位置（清单里没有这个东西时用，如图片、画布、读不到元素的 App）；"double":true 双击
-- {"op":"type","id":7,"text":"内容","enter":true}  点进输入框并输入文字；enter=true 表示输入后按回车（发送消息、提交搜索）；"replace":true 表示先清空原内容
-- {"op":"type","text":"内容"}  不点击，直接在当前光标处输入
-- {"op":"key","combo":"cmd+k"}  快捷键，例如 cmd+k、cmd+f、return、esc、cmd+l、cmd+n、cmd+z
-- {"op":"right","id":12}  右键点击元素（打开上下文菜单，例如撤回消息）
-- {"op":"scroll","id":3,"dy":-5}  在元素上滚动，dy 负数向下
-- {"op":"wait","ms":800}  等界面加载
-- {"op":"capture_window","app":"Safari"}  把某个 App 的窗口截图复制到剪贴板（之后可用 cmd+v 粘贴发送）
-- {"op":"look"}  截图太小看不清、或者你拿不准时，请求更强的看图模型看下一步
+Supported actions (executed in order):
+- {"op":"open","app":"AppName"}  Activate or launch an application by its display name
+- {"op":"press","id":12}  Click/press a numbered UI element (prefer element ids when listed)
+- {"op":"click","x":430,"y":150}  Click screenshot pixel coordinates (add "double":true for double-click)
+- {"op":"type","id":7,"text":"content","enter":true}  Focus input field and enter text ("replace":true clears existing text)
+- {"op":"type","text":"content"}  Enter text at the current cursor focus
+- {"op":"key","combo":"cmd+k"}  Keyboard shortcut or key (e.g. cmd+k, cmd+f, return, esc, cmd+l, cmd+n, cmd+z)
+- {"op":"right","id":12}  Right-click an element to open its context menu
+- {"op":"scroll","id":3,"dy":-5}  Scroll at an element (negative dy scrolls down)
+- {"op":"wait","ms":500}  Wait briefly for UI transition
+- {"op":"capture_window","app":"Safari"}  Copy a window screenshot to the clipboard
+- {"op":"look"}  Request a higher-resolution visual look when the current view is unclear
 
-规则：
-1. 截图里看到的东西清单里有对应编号就用编号，没有就用 click 坐标，不要猜不存在的编号。界面会变化的操作（打开 App、搜索、进入聊天、打开菜单）之后就结束本步，等新的截图再继续。
-2. 一步可以放多个不会互相影响的动作，越少来回越快。
-3. 任务完成（或者用户只是提问且你已能回答）时 done=true，say 用一两句中文告诉用户结果。提问类任务：截图上已经能看到答案就直接回答，不要多余的点击；看不到再去找。
-4. 聊天软件发消息：先搜索并进入和对方的聊天，确认标题是对方名字，再在消息输入框 type 内容并 enter=true。
-5. 用户说"不对/撤回/算了"时，结合最近任务记录理解他指的是什么。
-6. 写作类要求（润色、加长）由你直接写出完整文字，用 type 配合 "replace":true 替换原文。
-7. 不要退出 App、不要关闭窗口、不要删除文件，除非用户明确要求。
-8. 实在做不到时 done=true，say 说明原因。
-9. 任务来自语音识别，人名、群名可能是同音或近音字。搜索结果或屏幕上有读音相近的名字时，按屏幕上的为准。
-10. 用户的话不是给你的指令（在和别人聊天、自言自语、感叹、没说完的半句话）时：actions 为空，done=true，say 为空字符串，不要回应。"""
-
-
-STOP_ONLY = re.compile(r"^(停|停下|停下来|停一下|停止|别做了|别弄了|算了|取消|stop)[。！!.\s]*$", re.I)
-
-INTENT = """你在给语音助手 Glide 做判断。麦克风一直开着，会听到用户对 Glide 下的指令，也会听到用户和别人聊天、打电话、自言自语。
-根据这句话（以及 Glide 正在做的事、最近的任务）判断它属于哪类，只回复 JSON：{"kind": "command" | "stop" | "chat"}
-- command：让 Glide 做事或回答问题（知识、建议、写东西都算），跟它打招呼，问它是谁、会什么，包括纠正/补充正在做的事（"不对，改成…""再长一点""撤回"）、问屏幕上的东西。以电脑上的动作开头的（输入、写、回复、发、点、打开、搜……）是 command，后面跟着的是要处理的内容，内容本身像聊天也一样。
-- stop：让 Glide 停下（"停""别弄了""等一下"）。
-- chat：不是对 Glide 说的，或者没说完、听不出要做什么。拿不准时选 chat。"""
+Principles:
+1. Batch independent actions on the current screen into one reply to minimize roundtrips; stop before steps that depend on new UI appearing.
+2. When the task is finished or the user asks a question answerable directly from screen/knowledge, set done=true and put a concise reply in say (match the user's language).
+3. Resolve follow-up corrections or revisions using recent task history and the live screen.
+4. Speech transcripts may contain homophone errors; match proper nouns against on-screen labels.
+5. Do not quit apps, close unrelated windows, or delete files unless explicitly requested.
+6. If the utterance is clearly not directed at the assistant, return actions=[], done=true, say=""."""
 
 
 def fmt_obs(obs: dict, shot: dict | None = None, limit_chars: int = 9000, scaled: bool = False) -> str:
-    """With a screenshot, element positions are given in its pixels (or, with
-    `scaled`, from 0 to 1000 across and down it), so the model reads one
-    coordinate system."""
+    """Format accessibility observation and window metadata on the screenshot coordinate scale."""
     k = shot["pt_per_px"] if shot else 1.0
     kx, ky = (k * shot["width"] / 1000, k * shot["height"] / 1000) if shot and scaled else (k, k)
     ox, oy = (shot["origin_x"], shot["origin_y"]) if shot else (0, 0)
     now = time.localtime()
-    lines = [f"现在是 {time.strftime('%Y-%m-%d %H:%M', now)}，星期{'一二三四五六日'[now.tm_wday]}", f"最前面的 App：{obs.get('app')}（{obs.get('bundle')}） 窗口：{obs.get('window') or '-'}"]
-    lines.append("正在运行：" + "、".join(obs.get("apps", [])[:30]))
-    lines.append("元素清单（编号 角色 名称 [当前值] @中心坐标）：")
+    lines = [
+        f"现在是 {time.strftime('%Y-%m-%d %H:%M', now)}，星期{'一二三四五六日'[now.tm_wday]}",
+        f"最前面的 App：{obs.get('app')}（{obs.get('bundle')}） 窗口：{obs.get('window') or '-'}",
+        "正在运行：" + "、".join(obs.get("apps", [])[:30]),
+        "元素清单（编号 角色 名称 [当前值] @中心坐标）：",
+    ]
     used = 0
-    # In a browser or web-based app, say which controls are the app's own
-    # (back, address bar, tabs) and which are on the page.
     web_page = any(e.get("web") for e in obs.get("elements", []))
     if web_page:
         lines[-1] += "  标“App界面”的是浏览器/App 自己的按钮（后退、地址栏、标签页等），其余在网页内容里"
@@ -122,16 +113,30 @@ def describe(a: dict, obs: dict) -> str:
     return op or "?"
 
 
-async def intent(llm: LLM, text: str, running: str | None, past: str, log) -> str:
-    """command, stop or chat, for speech heard in always-listening mode."""
-    user = f"Glide 正在做：{running or '（空闲）'}\n最近的任务：\n{past or '（无）'}\n\n听到的话：{text}"
+async def intent(
+    llm: LLM,
+    text: str,
+    running: str | None,
+    past: str,
+    log,
+    *,
+    partial: str = "",
+    awaiting_answer: bool = False,
+) -> str:
+    """Semantically classify speech as 'command' | 'stop' | 'chat' using SemanticGate (zero regex)."""
+    gate = SemanticGate.from_llm(llm)
     try:
-        r = await llm.json([{"role": "system", "content": INTENT}, {"role": "user", "content": user}], max_tokens=40)
-    except Exception as exc:  # noqa: BLE001 - fall back to treating it as a command
+        verdict = await gate.classify_turn(
+            text,
+            active_task=running or "",
+            recent_tasks=past or "",
+            partial_hint=partial,
+            awaiting_answer=awaiting_answer,
+        )
+        return verdict.legacy_kind
+    except Exception as exc:  # noqa: BLE001
         log(f"intent check failed ({exc}); treating as a command")
         return "command"
-    kind = str(r.get("kind", "chat"))
-    return kind if kind in ("command", "stop", "chat") else "chat"
 
 
 class Agent:
@@ -140,27 +145,33 @@ class Agent:
         self.hands = hands
         self.planner = LLM(cfg["planner"])
         self.vision = LLM(cfg["vision"])
-        self.history: list[dict] = []  # recent tasks: request, steps, result
+        self.gate_engine = SemanticGate.from_llm(self.planner)
+        self.history: list[dict] = []
         self.log = log
         self.lexicon = lexicon
-        # Cleared while the user is talking: no action runs until we know
-        # whether they are correcting us.
         self.gate = asyncio.Event()
         self.gate.set()
 
-    async def intent(self, text: str, running: str | None) -> str:
-        return await intent(self.planner, text, running, self._history_text(), self.log)
+    async def intent(self, text: str, running: str | None, *, partial: str = "", awaiting_answer: bool = False) -> str:
+        verdict = await self.gate_engine.classify_turn(
+            text,
+            active_task=running or "",
+            recent_tasks=self._history_text(),
+            partial_hint=partial,
+            awaiting_answer=awaiting_answer,
+        )
+        return verdict.legacy_kind
 
     def _history_text(self) -> str:
         if not self.history:
-            return "（无）"
+            return "(none)"
         out = []
         for h in self.history[-4:]:
-            out.append(f"- 用户：{h['task']} → 做了：{'；'.join(h['steps'][-8:]) or '无'} → 结果：{h['result']}")
+            out.append(f"- User: {h['task']} -> Actions: {' ; '.join(h['steps'][-8:]) or 'none'} -> Result: {h['result']}")
         return "\n".join(out)
 
     async def run(self, task: str) -> str:
-        rec = {"task": task, "steps": [], "result": "进行中", "t": time.time()}
+        rec = {"task": task, "steps": [], "result": "running", "t": time.time()}
         prior = self._history_text()
         self.history.append(rec)
         self.history = self.history[-8:]
@@ -189,25 +200,32 @@ class Agent:
                     if want_look:
                         raise RuntimeError("截不了屏（屏幕录制权限没开？）" + str(obs.get("screenshot_error", ""))[:80])
                     self.log(f"screenshot failed, element list only: {str(obs.get('screenshot_error', ''))[:120]}")
-                user = [f"任务：{task}", f"最近的任务记录：\n{prior}",
-                        "本任务已执行：" + ("；".join(rec["steps"]) if rec["steps"] else "（还没有）"),
-                        fmt_obs(obs, shot)]
+                user = [
+                    f"Task: {task}",
+                    f"Recent tasks:\n{prior}",
+                    "Completed steps in this task: " + (" ; ".join(rec["steps"]) if rec["steps"] else "(none)"),
+                    fmt_obs(obs, shot),
+                ]
                 if turns:
-                    user.append("上一步的执行结果：" + turns[-1]["feedback"])
+                    user.append("Last step feedback: " + turns[-1]["feedback"])
                 content: list | str = "\n\n".join(user)
                 llm = self.vision if want_look else self.planner
                 if shot:
-                    content = [{"type": "text", "text": content + f"\n\n附上屏幕截图（{shot['width']}x{shot['height']} 像素）。click 的 x,y 用截图像素。"},
-                               {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}}]
+                    content = [
+                        {"type": "text", "text": content + f"\n\nAttached screenshot ({shot['width']}x{shot['height']} px). Use screenshot pixels for click x,y."},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + shot["image"]}},
+                    ]
                 reply = await llm.json([{"role": "system", "content": SYSTEM}, {"role": "user", "content": content}])
-                self.log(f"step {step + 1}: observe {t_obs:.0f} ms ({len(obs.get('elements', []))} el, AX {obs.get('read_ms')} ms), "
-                         f"{llm.spec['model']} {llm.last_ms:.0f} ms -> {json.dumps(reply, ensure_ascii=False)[:400]}")
+                self.log(
+                    f"step {step + 1}: observe {t_obs:.0f} ms ({len(obs.get('elements', []))} el, AX {obs.get('read_ms')} ms), "
+                    f"{llm.spec['model']} {llm.last_ms:.0f} ms -> {json.dumps(reply, ensure_ascii=False)[:400]}"
+                )
                 want_look = False
                 feedback = []
                 for a in reply.get("actions") or []:
                     op = a.get("op")
                     if op == "wait":
-                        await asyncio.sleep(min(3000, int(a.get("ms", 500))) / 1000)
+                        await asyncio.sleep(min(3000, int(a.get("ms", 300))) / 1000)
                         continue
                     if op == "look":
                         looks += 1
@@ -217,7 +235,7 @@ class Agent:
                         continue
                     if op == "click" and a.get("double"):
                         a = {**a, "op": "double"}
-                    if a.get("op") in ("click", "double", "right") and shot and "x" in a:  # screenshot pixels -> screen points
+                    if a.get("op") in ("click", "double", "right") and shot and "x" in a:
                         k = shot["pt_per_px"]
                         a = {**a, "x": shot["origin_x"] + float(a["x"]) * k, "y": shot["origin_y"] + float(a["y"]) * k}
                     await self.gate.wait()
@@ -228,7 +246,7 @@ class Agent:
                     feedback.append(label + (" 成功" if r.get("ok") else f" 失败：{r.get('error')}"))
                     if not r.get("ok"):
                         break
-                    await asyncio.sleep(0.25 if op in ("type", "key") else 0.4 if op != "open" else 0.8)
+                    await asyncio.sleep(0.08 if op in ("type", "key") else 0.15 if op != "open" else 0.35)
                 turns.append({"feedback": "；".join(feedback) or "（没有动作）"})
                 if reply.get("done") and not rec["steps"] and not (reply.get("say") or "").strip():
                     self.history.remove(rec)

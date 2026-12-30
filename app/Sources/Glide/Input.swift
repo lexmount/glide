@@ -28,15 +28,14 @@ enum Input {
     nonisolated(unsafe) static var onTravel: (([CGPoint], Double, Bool) -> Void)?
     nonisolated(unsafe) static var onRipple: ((CGPoint, Bool) -> Void)?
 
-    /// Move the pointer to `p` the way a hand would: eased, quick, visible
-    /// (a jump would leave the user wondering what happened).
+    /// Move the pointer to `p` swiftly and smoothly with minimal actuation latency.
     static func glide(to p: CGPoint) {
         let from = CGEvent(source: nil)?.location ?? p
         let d = hypot(p.x - from.x, p.y - from.y)
         guard d > 3 else { return }
-        let dur = min(0.35, 0.12 + Double(d) / 3000)
+        let dur = min(0.11, 0.04 + Double(d) / 9000)
         onTravel?([from, p], dur, false)
-        let steps = max(6, Int(dur / 0.008))
+        let steps = max(4, Int(dur / 0.008))
         for i in 1...steps where !abort {
             let t = Double(i) / Double(steps)
             let e = t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2
@@ -50,26 +49,27 @@ enum Input {
     static func nudge(_ p: CGPoint) {
         for d in [1.0, 0.0] as [CGFloat] {
             CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: p.x + d, y: p.y), mouseButton: .left)?.glidePost()
-            usleep(30_000)
+            usleep(12_000)
         }
     }
 
-    /// `quick` jumps there: for targets that are gone in a second.
+    /// `quick` jumps directly there for sub-second real-time targets.
     static func click(_ p: CGPoint, right: Bool = false, count: Int = 1, quick: Bool = false) {
         if !quick { glide(to: p) }
+        if abort { return }
         onRipple?(p, right)
         let (down, up, btn): (CGEventType, CGEventType, CGMouseButton) =
             right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn)?.glidePost()
-        usleep(quick ? 8_000 : 30_000)
-        for i in 1...max(1, count) {
+        usleep(quick ? 5_000 : 12_000)
+        for i in 1...max(1, count) where !abort {
             let d = CGEvent(mouseEventSource: src, mouseType: down, mouseCursorPosition: p, mouseButton: btn)
             d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
             d?.glidePost()
             let u = CGEvent(mouseEventSource: src, mouseType: up, mouseCursorPosition: p, mouseButton: btn)
             u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
             u?.glidePost()
-            usleep(quick ? 8_000 : 40_000)
+            usleep(quick ? 5_000 : 18_000)
         }
     }
 
@@ -94,6 +94,7 @@ enum Input {
         let path = (held.map { [$0] } ?? []) + given
         guard let first = path.first else { return }
         if held == nil { glide(to: first) }
+        if abort { return }
         var length: CGFloat = 0
         for (a, b) in zip(path, path.dropFirst()) { length += hypot(b.x - a.x, b.y - a.y) }
         onTravel?(path, max(0.08, Double(length / stepPt) * (Double(stepUs) / 1_000_000 + 0.0004)) + 0.06, true)
@@ -122,6 +123,7 @@ enum Input {
 
     static func scroll(_ p: CGPoint, dy: Int) {
         glide(to: p)
+        if abort { return }
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.glidePost()
         usleep(20_000)
         CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: Int32(dy), wheel2: 0, wheel3: 0)?
@@ -140,7 +142,9 @@ enum Input {
         "right": kVK_RightArrow, "up": kVK_UpArrow, "down": kVK_DownArrow, "home": kVK_Home, "end": kVK_End,
         "pageup": kVK_PageUp, "pagedown": kVK_PageDown, "forwarddelete": kVK_ForwardDelete,
         "-": kVK_ANSI_Minus, "=": kVK_ANSI_Equal, ",": kVK_ANSI_Comma, ".": kVK_ANSI_Period, "/": kVK_ANSI_Slash,
-        ";": kVK_ANSI_Semicolon, "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket, "f4": kVK_F4,
+        ";": kVK_ANSI_Semicolon, "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket,
+        "f1": kVK_F1, "f2": kVK_F2, "f3": kVK_F3, "f4": kVK_F4, "f5": kVK_F5, "f6": kVK_F6,
+        "f7": kVK_F7, "f8": kVK_F8, "f9": kVK_F9, "f10": kVK_F10, "f11": kVK_F11, "f12": kVK_F12,
     ]
 
     /// "cmd+shift+k", "return", "cmd+v".
@@ -166,7 +170,7 @@ enum Input {
         // The app switcher lands wherever the user last was: use open_app.
         if flags.contains(.maskCommand) && c == kVK_Tab { return "refused: cmd+tab, use open_app to switch apps" }
         chord(c, flags)
-        usleep(30_000)
+        usleep(15_000)
         return nil
     }
 
@@ -272,31 +276,55 @@ enum Input {
         }
     }
 
+    private static let pasteLock = NSLock()
+    private static var savedClipboard: (items: [[NSPasteboard.PasteboardType: Data]], mine: Int)?
+
     /// Types any text (Chinese included, whatever the input method) by
-    /// pasting it, then puts the user's clipboard back.
+    /// pasting it, then restores the user's clipboard asynchronously so text
+    /// input never stalls 500 ms synchronously. Back-to-back pastes preserve
+    /// the original user clipboard (including an originally empty clipboard)
+    /// and serialize write+cmd+v under `pasteLock`.
     static func paste(_ text: String) {
         guard !text.isEmpty else { return }
+        pasteLock.lock()
         let pb = NSPasteboard.general
-        // Save everything on the clipboard (an image from capture_window too),
-        // not just its text, and put it back afterwards.
-        let saved: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
-            var d: [NSPasteboard.PasteboardType: Data] = [:]
-            for t in item.types { if let v = item.data(forType: t) { d[t] = v } }
-            return d
+        let saved: [[NSPasteboard.PasteboardType: Data]]
+        if let prev = savedClipboard, pb.changeCount == prev.mine {
+            saved = prev.items
+        } else {
+            saved = (pb.pasteboardItems ?? []).map { item in
+                var d: [NSPasteboard.PasteboardType: Data] = [:]
+                for t in item.types { if let v = item.data(forType: t) { d[t] = v } }
+                return d
+            }
         }
         pb.clearContents()
         pb.setString(text, forType: .string)
         let mine = pb.changeCount
-        usleep(40_000)
-        _ = key("cmd+v")
-        usleep(500_000)
-        guard pb.changeCount == mine, !saved.isEmpty else { return }
-        pb.clearContents()
-        pb.writeObjects(saved.map { d -> NSPasteboardItem in
-            let item = NSPasteboardItem()
-            for (t, v) in d { item.setData(v, forType: t) }
-            return item
-        })
+        savedClipboard = (saved, mine)
+        usleep(20_000)
+        if !abort { _ = key("cmd+v") }
+        usleep(35_000)
+        pasteLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.22) {
+            pasteLock.lock()
+            defer { pasteLock.unlock() }
+            guard let curSaved = savedClipboard, curSaved.mine == mine else { return }
+            let cur = NSPasteboard.general
+            guard cur.changeCount == mine else {
+                savedClipboard = nil
+                return
+            }
+            cur.clearContents()
+            if !curSaved.items.isEmpty {
+                cur.writeObjects(curSaved.items.map { d -> NSPasteboardItem in
+                    let item = NSPasteboardItem()
+                    for (t, v) in d { item.setData(v, forType: t) }
+                    return item
+                })
+            }
+            savedClipboard = nil
+        }
     }
 
     /// Whose window a click at `p` would land on, when it is one of the system's
@@ -325,8 +353,9 @@ enum Input {
         // another of its windows, over the one being worked in.
         if let f = NSWorkspace.shared.frontmostApplication, (f.localizedName ?? "").lowercased() == n, hasWindow(f.processIdentifier) { return nil }
         let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
-        if let a = running.first(where: { ($0.localizedName ?? "").lowercased() == n })
-            ?? running.first(where: { ($0.localizedName ?? "").lowercased().contains(n) }) {
+        let exactRunning = running.first(where: { ($0.localizedName ?? "").lowercased() == n })
+        let targetApp = exactRunning ?? (appURL(name) == nil ? running.first(where: { ($0.localizedName ?? "").lowercased().contains(n) }) : nil)
+        if let a = targetApp {
             // Since macOS 14 a background app's activate() is often ignored
             // (cooperative activation), and activating an app whose windows
             // are all closed (WeChat after cmd+w) shows nothing. Opening it
@@ -345,8 +374,8 @@ enum Input {
                 a.activate(options: [.activateAllWindows])
                 if !isFront(pid, within: 1.5) { return "\(name) did not come to the front" }
             }
-            for _ in 0..<15 where !hasWindow(pid) { usleep(100_000) }
-            usleep(200_000)
+            for _ in 0..<40 where !hasWindow(pid) { usleep(25_000) }
+            usleep(60_000)
             return nil
         }
         if let url = appURL(name) {
@@ -359,7 +388,7 @@ enum Input {
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 8)
-            return pid == 0 ? "could not launch \(name)" : waitFront(pid)
+            return pid == 0 ? "could not launch \(name)" : waitFront(pid, name: name)
         }
         return "no app named \(name)"
     }
@@ -420,18 +449,18 @@ enum Input {
     }
 
     static func isFront(_ pid: pid_t, within s: Double) -> Bool {
-        for _ in 0..<Int(s * 10) {
+        for _ in 0..<Int(s * 40) {
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return true }
-            usleep(100_000)
+            usleep(25_000)
         }
         return false
     }
 
-    static func waitFront(_ pid: pid_t) -> String? {
-        for _ in 0..<40 {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { usleep(250_000); return nil }
-            usleep(100_000)
+    static func waitFront(_ pid: pid_t, name: String = "app") -> String? {
+        for _ in 0..<140 {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { usleep(80_000); return nil }
+            usleep(25_000)
         }
-        return nil  // launched; it may come to the front a little later
+        return "\(name) did not come to the front"
     }
 }

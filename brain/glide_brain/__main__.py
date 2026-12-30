@@ -2,7 +2,7 @@
 glide_brain task "..."   run one task against a running Glide.app
 glide_brain run ...      run one headless task (Linux X11 or macOS) with full synthesis stack
 glide_brain observe      print what the planner would see now
-glide_brain hotwords     print the words speech recognition is told to expect
+glide_brain hotwords     print the dynamic words speech recognition is told to expect
 glide_brain check        check keys, models, speech recognition and Glide.app permissions"""
 
 from __future__ import annotations
@@ -11,26 +11,24 @@ import argparse
 import asyncio
 import base64
 import json
-import re
 import sys
 import time
 from pathlib import Path
 
 from . import config
-from .agent import STOP_ONLY, Agent, fmt_obs
+from .agent import Agent, fmt_obs
 from .asr import REFUSED, Listener, Utterance, refused
+from .captions import CaptionFront, front as make_front
 from .hands import Hands, make_hands
 from .lexicon import Lexicon
-from .captions import CaptionFront, front as make_front
-from .realtime import UNREACHABLE, RealtimeFront, unreachable
 from .llm import LLM
+from .realtime import UNREACHABLE, RealtimeFront, unreachable
+from .text_utils import bare_alnum
 
-END_S = 2.0  # so long without a new word, and the sentence begun with the button is over
-NOTHING_S = 8.0  # the same, when nothing was said at all
-# Noises and backchannel that should not interrupt anything.
-FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好的?|对|是|ok)$", re.I)
+END_S = 1.6
+NOTHING_S = 8.0
 PAUSE_TIMEOUT_S = 8
-BAD_CONF = 78  # exit status: starting again is no use before the conf file is put right
+BAD_CONF = 78
 
 
 def log(msg: str) -> None:
@@ -41,7 +39,7 @@ async def serve() -> None:
     hands = Hands()
     try:
         cfg = config.fit(config.load())
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:  # a slip in a conf file
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         why = f"配置文件有错：{exc if isinstance(exc, ValueError) else f'{type(exc).__name__} {exc}'}"
         log(why)
         await hands.setup({"error": why, "conf": str(config.CONF_PATH), "managed": config.CONF_PATH not in config.conf_files()})
@@ -50,7 +48,7 @@ async def serve() -> None:
     no_voice = config.why_off(cfg, "voice")
     for what, keys in cfg["off"].items():
         log(f"{what}: off, no {', '.join(keys)}")
-    lexicon = Lexicon()
+    lexicon = Lexicon(contact_cmd=str((cfg.get("lexicon") or {}).get("contact_cmd") or ""))
     agent = Agent(cfg, hands, log, lexicon)
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
@@ -62,17 +60,17 @@ async def serve() -> None:
     caption = ""
     resume_later: asyncio.Handle | None = None
     t_speech = 0.0
-    t_listen = 0.0  # when always listening was switched on
-    pressed: asyncio.TimerHandle | None = None  # push to talk
-    ending: asyncio.Task | None = None  # noqa: F841 - kept, or it may be collected
-    asyncio.create_task(lexicon.refresh_feishu(log))
+    t_listen = 0.0
+    pressed: asyncio.TimerHandle | None = None
+    ending: asyncio.Task | None = None  # noqa: F841
+    asyncio.create_task(lexicon.refresh_contacts(log))
     if cfg["realtime"].get("enabled"):
-        # One realtime session for typed, push-to-talk and always-listening requests,
-        # so every request sees the same conversation ("撤回刚才那条").
         front = make_front(cfg, hands, log, lexicon, caption=lambda: caption)
         front.start()
-    log(f"brain ready: models {cfg['models']}, planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, "
-        f"precise {cfg['precise']['model']}, asr {cfg['asr']['resource']}")
+    log(
+        f"brain ready: models {cfg['models']}, planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, "
+        f"precise {cfg['precise']['model']}, asr {cfg['asr']['resource']}"
+    )
 
     def busy() -> bool:
         return bool(running and not running.done())
@@ -85,8 +83,6 @@ async def serve() -> None:
         agent.gate.set()
 
     def pause() -> None:
-        # Hold the next action until the sentence is finished; a cough or a
-        # word that never becomes a sentence lets the task go on.
         nonlocal resume_later, t_speech
         t_speech = time.perf_counter()
         if busy() and agent.gate.is_set():
@@ -118,26 +114,19 @@ async def serve() -> None:
             asyncio.create_task(hands.status("idle", "常听中" if listener else ""))
 
     def heard(text: str, how: str) -> None:
-        bare = re.sub(r"[\s。，,.!！?？、~～]+", "", text)
         log(f"heard ({how}, {(time.perf_counter() - t_speech) * 1000:.0f} ms after speech start): {text!r}")
-        if not bare or FILLER.match(bare):
+        if not bare_alnum(text):
             return ignore()
-        if STOP_ONLY.match(text):
-            return stop_task()
-        if how == "push to talk":
-            return start_task(text)
-        asyncio.create_task(judge(text))
+        asyncio.create_task(judge(text, direct=(how == "push to talk")))
 
-    async def judge(text: str) -> None:
-        # Always listening also hears conversations with other people: only
-        # what is meant for Glide may interrupt or start anything.
+    async def judge(text: str, *, direct: bool = False) -> None:
         t = time.perf_counter()
         kind = await agent.intent(text, agent.history[-1]["task"] if busy() and agent.history else None)
         log(f"intent: {kind} ({(time.perf_counter() - t) * 1000:.0f} ms)")
-        if kind == "chat":
-            ignore()
-        elif kind == "stop":
+        if kind == "stop":
             stop_task()
+        elif kind == "chat" and not direct:
+            ignore()
         else:
             start_task(text)
 
@@ -145,11 +134,9 @@ async def serve() -> None:
         asyncio.create_task(hands.status("listening", text or "…"))
 
     async def until_said(u: Utterance) -> None:
-        """Begun with the button, not a key to let go of: it is over when no more
-        words come. Words, not loudness: a noisy room would never be quiet."""
         said, since = "", time.perf_counter()
         while u is utt:
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.08)
             if u.text != said:
                 said, since = u.text, time.perf_counter()
             if u.error or time.perf_counter() - since > (END_S if said else NOTHING_S):
@@ -171,16 +158,17 @@ async def serve() -> None:
         else:
             resume()
         if not text:
-            await hands.status("error", REFUSED if refused(u.error) else UNREACHABLE if unreachable(u.error or "") else u.error or "没听清，再说一次")
+            await hands.status(
+                "error",
+                REFUSED if refused(u.error) else UNREACHABLE if unreachable(u.error or "") else u.error or "没听清，再说一次",
+            )
 
     def caption_final(text: str) -> None:
-        # Realtime mode: speech recognition only shows what was heard; the
-        # realtime model hears the audio itself and decides.
         nonlocal caption
         caption = text
         lexicon.remember(text)
         log(f"heard (caption): {text!r}")
-        if front and (len(re.sub(r"[\s。，,.!！?？、~～]+", "", text)) > 1 or isinstance(front, CaptionFront)):
+        if front and (len(bare_alnum(text)) > 1 or isinstance(front, CaptionFront)):
             front.heard(text)
 
     def caption_partial(text: str) -> None:
@@ -191,10 +179,9 @@ async def serve() -> None:
             front.partial(text)
 
     async def voice_refused() -> None:
-        # The app turns the microphone off and tells us so, as when the user does it.
         try:
             await hands.call("/listen", {"on": False})
-        except Exception:  # noqa: BLE001 - Glide.app restarting
+        except Exception:  # noqa: BLE001
             pass
         await hands.status("error", REFUSED, [])
 
@@ -204,38 +191,40 @@ async def serve() -> None:
             return
         try:
             lexicon.see(await hands.observe())
-        except Exception:  # noqa: BLE001 - context is a bonus
+        except Exception:  # noqa: BLE001
             pass
-        await lexicon.refresh_feishu(log)
+        await lexicon.refresh_contacts(log)
         if front:
             front.listening = True
-            listener = Listener(cfg, lexicon.corpus, on_speech=lambda: None, on_partial=caption_partial,
-                                on_final=caption_final, log=log, on_refused=lambda: asyncio.create_task(voice_refused()))
+            listener = Listener(
+                cfg, lexicon.corpus, on_speech=lambda: None, on_partial=caption_partial,
+                on_final=caption_final, log=log, on_refused=lambda: asyncio.create_task(voice_refused()),
+            )
         else:
-            listener = Listener(cfg, lexicon.corpus, on_speech=pause, on_partial=partial,
-                                on_final=lambda t: heard(t, "listening"), log=log,
-                                on_refused=lambda: asyncio.create_task(voice_refused()))
+            listener = Listener(
+                cfg, lexicon.corpus, on_speech=pause, on_partial=partial,
+                on_final=lambda t: heard(t, "listening"), log=log,
+                on_refused=lambda: asyncio.create_task(voice_refused()),
+            )
         listener.start()
         t_listen = time.perf_counter()
-        log(f"always listening: on ({'realtime ' + (cfg['realtime']['model'] or 'captions') if front else 'asr + planner'})")
+        log(f"always listening: on ({'realtime ' + (cfg['realtime']['model'] or 'SemanticGate') if front else 'asr + planner'})")
 
     async def rest_when_unused() -> None:
-        """Always listening hears everybody in the room, and is billed by the
-        minute: it ends by itself when nobody has asked Glide for anything for a while."""
         wait = float(cfg["realtime"].get("listen_idle_s", 120))
         while wait and front:
             await asyncio.sleep(min(5, wait / 4))
-            busy = front.task_open or front.set_aside or front.speaking or front.exec_task and not front.exec_task.done()
-            if listener and not busy and time.perf_counter() - max(t_listen, front.t_served) > wait:
-                log(f"always listening: nothing asked for {wait:.0f} s, pausing")
+            is_busy = front.task_open or front.set_aside or front.speaking or (front.exec_task and not front.exec_task.done())
+            if listener and not is_busy and time.perf_counter() - max(t_listen, front.t_served) > wait:
+                log(f"always listening: idle {wait:.0f} s, pausing")
                 try:
                     await hands.call("/listen", {"on": False})
                     await hands.status("idle", "")
                     await hands.note("")
-                except Exception:  # noqa: BLE001 - Glide.app restarting
+                except Exception:  # noqa: BLE001
                     pass
 
-    resting = asyncio.create_task(rest_when_unused())  # noqa: F841 - kept, or it may be collected
+    resting = asyncio.create_task(rest_when_unused())  # noqa: F841
     while line := await reader.readline():
         try:
             msg = json.loads(line)
@@ -256,7 +245,7 @@ async def serve() -> None:
         elif kind == "ptt_down":
             if front:
                 front.hush()
-                pressed = loop.call_later(0 if msg.get("click") else 0.3, front.key_down)  # (sooner it may be half of a double tap)
+                pressed = loop.call_later(0 if msg.get("click") else 0.3, front.key_down)
             pause()
             utt = Utterance(cfg, lexicon.corpus(), partial)
             utt.start()
@@ -264,14 +253,14 @@ async def serve() -> None:
                 ending = asyncio.create_task(until_said(utt))
         elif kind == "ptt_up" and utt:
             u, utt = utt, None
-            if front and pressed.when() > loop.time() and not pressed.cancelled():
+            if front and pressed and pressed.when() > loop.time() and not pressed.cancelled():
                 pressed.cancel()
                 front.key_down()
             asyncio.create_task(push_to_talk_done(u))
-        elif kind == "ptt_cancel" and utt:  # a tap, not a hold (first half of a double tap)
+        elif kind == "ptt_cancel" and utt:
             utt.cancel()
             utt = None
-            if front:
+            if front and pressed:
                 if pressed.when() > loop.time():
                     pressed.cancel()
                 else:
@@ -325,10 +314,11 @@ async def observe() -> None:
 
 
 async def hotwords() -> None:
-    lex = Lexicon()
-    await lex.refresh_feishu(log)
+    cfg = config.load()
+    lex = Lexicon(contact_cmd=str((cfg.get("lexicon") or {}).get("contact_cmd") or ""))
+    await lex.refresh_contacts(log)
     words = lex.hotwords()
-    print(f"{len(words)} hotwords ({len(lex.feishu)} from Feishu, {len(lex.screen)} seen on screen):")
+    print(f"{len(words)} dynamic hotwords ({len(lex.contacts)} contacts, {len(lex.screen)} seen on screen):")
     print("、".join(words[:200]))
 
 
@@ -344,7 +334,7 @@ async def check() -> None:
     used = [p for p in config.conf_files() if p.is_file()]
     line(bool(used), "配置文件", "、".join(map(str, used)) or f"没有 {config.CONF_PATH}")
     line(True, "模型组合", cfg["models"])
-    for f in cfg["setup"]["features"]:  # a missing key is no fault, but nothing works without the first one
+    for f in cfg["setup"]["features"]:
         if f["state"] != "on":
             print(f"○ {f['name']}：{'关，' if f['state'] == 'off' else ''}{f['note']}")
     line("tasks" not in off, "做任务", config.why_off(cfg, "tasks"))
@@ -354,20 +344,28 @@ async def check() -> None:
             continue
         try:
             llm = LLM(spec)
-            await llm.json([{"role": "user", "content": '只回复 JSON：{"ok": true}'}], max_tokens=50)
+            await llm.json([{"role": "user", "content": 'Reply ONLY JSON: {"ok": true}'}], max_tokens=50)
             line(True, f"{role} {spec['model']}", f"{llm.last_ms:.0f} ms")
         except Exception as exc:  # noqa: BLE001
             line(False, f"{role} {spec['model']}", str(exc)[:160])
     rt = cfg["realtime"]
     if rt.get("enabled") and rt.get("model"):
         import websockets
+
         t0 = time.perf_counter()
         try:
-            async with websockets.connect(f"{rt['url']}?model={rt['model']}", proxy=None, open_timeout=10,
-                                          additional_headers={"Authorization": "Bearer " + (config.secret(rt["key"]) or "")}) as ws:
+            async with websockets.connect(
+                f"{rt['url']}?model={rt['model']}",
+                proxy=None,
+                open_timeout=10,
+                additional_headers={"Authorization": "Bearer " + (config.secret(rt["key"]) or "")},
+            ) as ws:
                 ev = json.loads(await asyncio.wait_for(ws.recv(), 10))
-            line(ev.get("type") == "session.created", f"realtime {rt['model']}",
-                 f"{(time.perf_counter() - t0) * 1000:.0f} ms" if ev.get("type") == "session.created" else str(ev)[:120])
+            line(
+                ev.get("type") == "session.created",
+                f"realtime {rt['model']}",
+                f"{(time.perf_counter() - t0) * 1000:.0f} ms" if ev.get("type") == "session.created" else str(ev)[:120],
+            )
         except Exception as exc:  # noqa: BLE001
             line(False, f"realtime {rt['model']}", f"{type(exc).__name__}: {exc}"[:160])
     if "voice" not in off:
@@ -375,15 +373,24 @@ async def check() -> None:
         u.start()
         u.feed(b"\x00\x00" * 16000)
         await u.finish()
-        line(u.error is None, "豆包语音识别", u.error or "连接正常")
+        line(u.error is None, "语音识别", u.error or "连接正常")
     try:
         h = await Hands().call("/health")
-        miss = [n for k, n in (("ax", "辅助功能"), ("screen", "屏幕录制"), ("mic", "麦克风"))
-                if not h.get(k) and not (k == "mic" and "voice" in off)]
+        miss = [
+            n
+            for k, n in (("ax", "辅助功能"), ("screen", "屏幕录制"), ("mic", "麦克风"))
+            if not h.get(k) and not (k == "mic" and "voice" in off)
+        ]
         line(not miss, "Glide.app 权限", "缺少 " + "、".join(miss) if miss else "需要的都已开启")
     except Exception:  # noqa: BLE001
         line(False, "Glide.app", "没有在运行（先 make app）")
-    print("有问题，见上面的 ✗" if not ok else "正常，标 ○ 的功能补上 key 才会完整" if any(f["state"] != "on" for f in cfg["setup"]["features"]) else "全部正常")
+    print(
+        "有问题，见上面的 ✗"
+        if not ok
+        else "正常，标 ○ 的功能补上 key 才会完整"
+        if any(f["state"] != "on" for f in cfg["setup"]["features"])
+        else "全部正常"
+    )
 
 
 async def run_headless(argv: list[str]) -> None:
@@ -396,17 +403,17 @@ async def run_headless(argv: list[str]) -> None:
     p.add_argument("--out", default="", help="Directory for result.json, telemetry.jsonl, and history")
     p.add_argument("--minutes", type=float, default=10.0, help="Max task duration in minutes")
     p.add_argument("--max-looks", type=int, default=400, help="Max strong-model looks")
-    p.add_argument("--audio-feed", default="", help="Path to JSONL audio event feed (e.g. /run/audio/events.jsonl)")
-    p.add_argument("--allow-shell", action="store_true", help="Enable System-2 desktop shell action (OSWorld/local)")
+    p.add_argument("--audio-feed", default="", help="Path to JSONL audio event feed")
+    p.add_argument("--allow-shell", action="store_true", help="Enable System-2 desktop shell action")
     p.add_argument("--no-reflex", action="store_true", help="Disable fast reflex vision model")
     p.add_argument("--no-controller", action="store_true", help="Disable 60Hz sandboxed VisionController")
     p.add_argument("--no-verify", action="store_true", help="Skip post-done visual verification")
-    p.add_argument("--continuous", action="store_true", help="Multi-round continuous session (spoken stop halts current action without exiting)")
+    p.add_argument("--continuous", action="store_true", help="Multi-round continuous session")
     args = p.parse_args(argv)
 
     cfg = config.load_file(args.config, args.models or None) if args.config else config.load(args.models or None)
     cfg["continuous"] = bool(args.continuous)
-    cfg["realtime"]["model"] = ""  # Headless text-driven mode uses CaptionFront + Precise/Reflex/Controller directly
+    cfg["realtime"]["model"] = ""
     cfg["realtime"]["speak"] = False
     cfg["realtime"]["stream"] = False
     cfg["realtime"]["verify"] = not args.no_verify
@@ -432,13 +439,7 @@ async def run_headless(argv: list[str]) -> None:
 
     hands = make_hands(args.backend, **hands_kwargs)
     t0 = time.perf_counter()
-    front = make_front(
-        cfg,
-        hands,
-        log=log,
-        audio_feed_path=args.audio_feed or None,
-        out_dir=out_dir,
-    )
+    front = make_front(cfg, hands, log=log, audio_feed_path=args.audio_feed or None, out_dir=out_dir)
     front.request = args.task
     front.t_stop = t0
     front.t_task = t0
@@ -457,6 +458,13 @@ async def run_headless(argv: list[str]) -> None:
             front._drive(args.task, 0),
             timeout=max(5.0, float(args.minutes) * 60.0),
         )
+        if seen_done and cfg["realtime"].get("verify") and not front.continuous:
+            rem_s = max(5.0, float(args.minutes) * 60.0 - (time.perf_counter() - t0))
+            ok_ver, why_ver = await asyncio.wait_for(front._verify(args.task, finished), timeout=min(45.0, rem_s))
+            if not ok_ver and why_ver:
+                front.notes.append(f"（核查发现未完成：{why_ver}）")
+                rem_s = max(5.0, float(args.minutes) * 60.0 - (time.perf_counter() - t0))
+                finished, seen_done = await asyncio.wait_for(front._drive(args.task, 0), timeout=rem_s)
     except (TimeoutError, asyncio.TimeoutError):
         finished, error = "timeout", f"timeout after {args.minutes:.1f} min"
         log(f"headless run: {error}")

@@ -117,7 +117,7 @@ final class AXReader {
     func prime(_ pid: pid_t) {
         guard !primed.contains(pid) else { return }
         primeAhead(pid)
-        usleep(250_000)
+        usleep(120_000)
     }
 
     func observe(maxElems: Int = 350, budget: Double = 2.5) -> [String: Any] {
@@ -257,7 +257,7 @@ final class AXReader {
         if e.off || !reachable(e, at: CGPoint(x: e.frame.midX, y: e.frame.midY)) {
             // Out of sight: have the app scroll it into view.
             if AXUIElementPerformAction(e.ref, "AXScrollToVisible" as CFString) == .success {
-                usleep(180_000)
+                usleep(90_000)
                 if let f = frame(e.ref) {
                     e = Elem(ref: e.ref, role: e.role, name: e.name, value: e.value, frame: f, canPress: e.canPress, web: e.web, off: false, state: e.state)
                     last[id - 1] = e

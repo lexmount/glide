@@ -1,99 +1,83 @@
-"""Settings, later ones winning: these defaults, the conf file inside a packaged
-Glide.app if there is one, the conf file ~/.config/glide/glide.conf (TOML,
-installed by `make app` from ./glide.conf; holds the API keys under [keys]), a personal
-~/.config/glide/config.json, then the chosen set of models (`models`, see SETS). Keys are looked up in the environment, then in
-the conf files, then in the login Keychain (service dev.glide.app). fit() then makes do with the keys there are.
-
-An app packaged with keys inside is set up already: it goes by its own conf file alone (see managed())."""
+"""Settings, later ones winning: defaults, bundled conf inside a packaged Glide.app,
+~/.config/glide/glide.conf (TOML), ~/.config/glide/config.json, and the chosen model
+set (`models`, see SETS). Keys resolve from env -> conf -> macOS login Keychain."""
 
 from __future__ import annotations
 
 import functools
 import json
 import os
-import re
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+_DS_FAST = {
+    "provider": "openai",
+    "model": "deepseek-v4.1-flash-1214",
+    "api": "chat",
+    "extra": {"reasoning_effort": "none"},
+}
+_DS_PRECISE = {
+    "provider": "openai",
+    "model": "deepseek-v4.1-flash-1214",
+    "api": "chat",
+    "extra": {"reasoning_effort": "low"},
+    "think_extra": {"reasoning_effort": "medium"},
+}
 
 DEFAULTS = {
-    # Text-only planner: reads the accessibility element list. Fast.
-    "planner": {
-        "provider": "qwen",
-        "model": "qwen3.8-flash",
-        "extra": {"enable_thinking": False},
-    },
-    # Used only when the element list is not enough and a screenshot is needed.
-    "vision": {
-        "provider": "openai",
-        "model": "gpt-6-luna",
-        "extra": {"reasoning_effort": "low"},
-    },
-    # Takes over precise, step-by-step work (drawing, aligning) and tasks the
-    # realtime model keeps failing. On 72 web tasks it did as well as or a little
-    # better than GPT-6.1 Terra and GPT-6.2 Sol, in fewer looks.
-    "precise": {
-        "provider": "openai",
-        "model": "gpt-6.3-astra",
-        "extra": {"reasoning_effort": "low"},
-    },
-    # The fast hands (reflex.py): a small vision model that does not think, for
-    # what is gone within a second. It must answer in coordinates 0-1000.
+    # Sub-second semantic gate, fast router, and text planner.
+    "planner": dict(_DS_FAST),
+    # Fast multimodal verification & visual check.
+    "vision": dict(_DS_FAST),
+    # Primary visual-action computer-use planner (~1s/step on local gateway).
+    "precise": dict(_DS_PRECISE),
+    # Fast hands (reflex.py): sub-second non-reasoning vision loop.
     "reflex": {
-        "provider": "qwen",
-        "model": "qwen3.7-flash",
-        "extra": {"enable_thinking": False},
-        "every_s": 0.25,  # a look this often
-        "at_once": 4,  # looks under way at the same time
+        **_DS_FAST,
+        "every_s": 0.25,
+        "at_once": 4,
         "shot_px": 960,
-        "check_s": 4,  # the strong model looks in this long after its last answer
+        "check_s": 4,
     },
-    # System-2 Code Brain: synthesizes 30-60 Hz sandboxed vision/audio controllers,
+    # System-2 Code Brain: synthesizes 30-60 Hz sandboxed visual/audio controllers,
     # pure-math solvers, and (only when explicitly enabled) desktop shell commands.
     "system2": {
-        "provider": "openai",
-        "model": "gpt-6.3-astra",
-        "extra": {"reasoning_effort": "low"},
+        **_DS_PRECISE,
         "allow_controller": True,
         "allow_solve": True,
         "allow_shell": False,
     },
-    # Doubao streaming ASR (SeedASR 2.0) with a second, non-streaming pass per
-    # sentence: partial text while you talk, the more accurate text when a
-    # sentence ends. end_window_ms is the pause that ends a sentence.
+    # Streaming ASR (Doubao SeedASR 2.0) with snappy 550ms sentence endpointing.
     "asr": {
         "url": "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
         "resource": "volc.seedasr.sauc.duration",
-        "end_window_ms": 700,
+        "end_window_ms": 550,
         "app_id_key": "DOUBAO_ASR_APP_ID",
         "token_key": "DOUBAO_ASR_ACCESS_TOKEN",
     },
-    # Always-listening mode on a realtime model: it hears the audio itself,
-    # sees the newest screenshot and acts through tool calls. enabled=false
-    # goes back to speech recognition + planner loop.
+    # Unified full-duplex frontend. Default uses fast single-hop CaptionFront +
+    # SemanticGate + DeepSeek V4.1 Flash (model=""); set model="gpt-realtime-2.1"
+    # or "gemini-4-live" to enable native audio-to-audio realtime WebSocket.
     "realtime": {
         "enabled": True,
         "provider": "openai",
-        "model": "gpt-realtime-2.1",
-        "silence_ms": 500,
-        "max_rounds": 24,  # a drawing takes a dozen parts, each looked at
-        "speak": True,  # read replies aloud (macOS say)
-        # true keeps the mic open while Glide speaks (only with headphones:
-        # through speakers it hears itself). false pauses the mic meanwhile, so
-        # only the first short sentence is spoken and the rest stays in the bar.
+        "model": "",
+        "silence_ms": 450,
+        "max_rounds": 24,
+        "speak": True,
         "barge_in": False,
-        "listen_idle_s": 120,  # always listening ends when nothing was asked for so long; 0: never
+        "listen_idle_s": 120,
+        "confirm_s": 1.2,
         "voice": "Tingting",
-        "rate": 230,
+        "rate": 240,
     },
     "max_steps": 15,
-    "speak": False,  # read final answers aloud with macOS `say`
+    "speak": False,
 }
 
-# Where a model is served: a role that names a `provider` gets its address and
-# key from here. Both can be changed under [providers.<name>] in glide.conf, to
-# reach the same models through a gateway.
 PROVIDERS = {
     "openai": {"base_url": "https://api.openai.com/v1", "key": "OPENAI_API_KEY"},
     "qwen": {"base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "key": "DASHSCOPE_API_KEY"},
@@ -101,25 +85,42 @@ PROVIDERS = {
     "google": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "key": "GEMINI_API_KEY"},
 }
 
-_SEED_FAST = {"provider": "volcano", "model": "doubao-seed-2-0-lite-260428", "extra": {"thinking": {"type": "disabled"}}}
-_SEED = {"provider": "volcano", "model": "doubao-seed-2-1-pro-260628", "extra": {"thinking": {"type": "disabled"}},
-         "api": "chat", "coords": "point", "think_extra": {"thinking": {"type": "enabled"}}}
+_SEED_FAST = {"provider": "volcano", "model": "doubao-seed-2-0-lite-260428", "api": "chat", "extra": {"thinking": {"type": "disabled"}}}
+_SEED = {
+    "provider": "volcano",
+    "model": "doubao-seed-2-1-pro-260628",
+    "extra": {"thinking": {"type": "disabled"}},
+    "api": "chat",
+    "coords": "point",
+    "think_extra": {"thinking": {"type": "enabled"}},
+}
 
 ROLES = ("planner", "vision", "precise", "reflex")
 
-# Sets of models that work together, chosen with `models = "..."`. A set only
-# changes what it names. Add or adjust one under [sets.<name>.<role>] in glide.conf.
 SETS = {
-    "openai": {},  # the defaults above
-    # Volcano Engine alone: Doubao speech recognition listens, Doubao Seed does the rest.
+    # Default fast, low-cost, single-key multimodal stack on DeepSeek V4.1 Flash.
+    "deepseek": {},
+    # Native audio-to-audio Realtime WebSocket frontend + DeepSeek V4.1 Flash execution.
+    "openai": {
+        "realtime": {"model": "gpt-realtime-2.1"},
+    },
+    # Volcano Engine alone: Doubao ASR listens, Doubao Seed operates.
     "volcano": {"planner": _SEED_FAST, "vision": _SEED, "precise": _SEED, "reflex": _SEED_FAST, "realtime": {"model": ""}},
-    # GPT realtime listens and takes the first step, Doubao Seed does the rest.
-    "mixed": {"planner": _SEED_FAST, "vision": _SEED, "precise": _SEED},
+    # Realtime frontend listens, Doubao Seed operates.
+    "mixed": {"planner": _SEED_FAST, "vision": _SEED, "precise": _SEED, "realtime": {"model": "gpt-realtime-2.1"}},
 }
 
 CONFIG_PATH = Path.home() / ".config" / "glide" / "config.json"
 CONF_PATH = Path.home() / ".config" / "glide" / "glide.conf"
 SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Glide"
+
+
+def _http_to_ws(base_url: str) -> str:
+    """Convert an HTTP(S) base URL to its corresponding WS(S) realtime endpoint URL."""
+    clean = base_url.rstrip("/")
+    parts = urlsplit(clean)
+    scheme = "wss" if parts.scheme == "https" else ("ws" if parts.scheme == "http" else parts.scheme)
+    return urlunsplit((scheme, parts.netloc, parts.path + "/realtime", parts.query, parts.fragment))
 
 
 def _merge(into: dict, layer: dict, deep: bool = False) -> None:
@@ -135,14 +136,12 @@ def _merge(into: dict, layer: dict, deep: bool = False) -> None:
 
 def _read(path: Path) -> dict:
     try:
-        return (tomllib.loads if path.suffix == ".conf" else json.loads)(path.read_text())
+        return (tomllib.loads if path.suffix == ".conf" else json.loads)(path.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise ValueError(f"{path.name}: {exc}") from exc
 
 
 def managed() -> bool:
-    """Whether this app was packaged with its keys inside. Then nothing about them
-    is shown, and no file of the user's changes where the models are or their keys."""
     packaged = Path(os.environ.get("GLIDE_BUNDLED_CONF") or "/nowhere")
     return packaged.is_file() and any(str(v).strip() for v in _read(packaged).get("keys", {}).values())
 
@@ -153,7 +152,6 @@ def conf_files() -> list[Path]:
 
 
 def conf() -> dict:
-    """The conf file packaged inside the app, if any, then the user's own over it."""
     out: dict = {}
     for path in conf_files():
         if path.is_file():
@@ -162,7 +160,7 @@ def conf() -> dict:
 
 
 def at_providers(cfg: dict) -> dict:
-    """Give each model that only names its provider the address and key."""
+    """Resolve provider references into base_url and key names for every role."""
     cfg.setdefault("providers", PROVIDERS)
     for role in ROLES:
         if where := cfg[role].get("provider"):
@@ -173,13 +171,13 @@ def at_providers(cfg: dict) -> dict:
     rt = cfg["realtime"]
     if where := rt.get("provider"):
         spec = cfg["providers"][where]
-        cfg["realtime"] = {"url": re.sub("^http", "ws", spec["base_url"].rstrip("/")) + "/realtime", "key": spec["key"], **rt}
+        cfg["realtime"] = {"url": _http_to_ws(spec["base_url"]), "key": spec["key"], **rt}
     return cfg
 
 
 def load_file(path: str | Path, models: str | None = None) -> dict:
     """Load settings from a specific TOML/JSON file (for headless & benchmark runs)."""
-    cfg = json.loads(json.dumps({**DEFAULTS, "providers": PROVIDERS, "sets": SETS, "models": "openai"}))
+    cfg = json.loads(json.dumps({**DEFAULTS, "providers": PROVIDERS, "sets": SETS, "models": "deepseek"}))
     raw = _read(Path(path))
     keys = raw.get("keys") or {}
     for k, v in keys.items():
@@ -198,32 +196,36 @@ def load_file(path: str | Path, models: str | None = None) -> dict:
 
 
 def load(models: str | None = None) -> dict:
-    """The settings, with the chosen set of models or the one named."""
-    cfg = json.loads(json.dumps({**DEFAULTS, "providers": PROVIDERS, "sets": SETS, "models": "openai"}))
+    """Load active settings with the selected model set."""
+    cfg = json.loads(json.dumps({**DEFAULTS, "providers": PROVIDERS, "sets": SETS, "models": "deepseek"}))
     team = {k: v for k, v in conf().items() if k != "keys"}
     user = _read(CONFIG_PATH) if CONFIG_PATH.is_file() else {}
     _merge(cfg, team)
-    if managed():  # only the choice among its own sets is the user's
+    if managed():
         user = {"models": user["models"]} if user.get("models") in cfg["sets"] else {}
     _merge(cfg, user)
     cfg["models"] = models or cfg["models"]
     if cfg["models"] not in cfg["sets"]:
         raise ValueError(f"models = {cfg['models']!r}: choose one of {', '.join(cfg['sets'])}")
     for role, spec in cfg["sets"][cfg["models"]].items():
-        if "model" in spec and role in ROLES:  # another model: nothing that was said about the old one holds
+        if "model" in spec and role in ROLES:
             for k in ("provider", "base_url", "key", "extra", "api", "coords", "think_extra"):
                 cfg[role].pop(k, None)
         cfg[role].update(json.loads(json.dumps(spec)))
     return at_providers(cfg)
 
 
-# What each part does, for the app's settings.
-PARTS = {"precise": "看屏幕做任务", "realtime": "听你说话", "asr": "语音识别", "reflex": "快手",
-         "planner": "判断话是不是对 Glide 说的", "vision": "核对结果"}
+PARTS = {
+    "precise": "看屏幕做任务",
+    "realtime": "听你说话",
+    "asr": "语音识别",
+    "reflex": "快手",
+    "planner": "语义路由与意图判断",
+    "vision": "核对结果",
+}
 
 
 def needs(cfg: dict) -> dict[str, list[str]]:
-    """The names of the keys each part needs."""
     out = {role: [cfg[role]["key"]] for role in ROLES}
     out["asr"] = [cfg["asr"]["app_id_key"], cfg["asr"]["token_key"]]
     if cfg["realtime"].get("enabled") and cfg["realtime"].get("model"):
@@ -232,9 +234,7 @@ def needs(cfg: dict) -> dict[str, list[str]]:
 
 
 def fit(cfg: dict) -> dict:
-    """Make do with the keys there are. A small job whose model has no key goes to
-    another model that can do it; a feature that cannot do without is switched off
-    (`off`: its missing keys), and the rest works as usual. `setup` tells the app."""
+    """Gracefully degrade features whose keys are unset, reporting availability to the app."""
     has = functools.cache(lambda name: bool(secret(name)))
     need = needs(cfg)
     lack = {part: [k for k in keys if not has(k)] for part, keys in need.items()}
@@ -243,15 +243,15 @@ def fit(cfg: dict) -> dict:
         if lack[role] and (other := next((o for o in others if not lack[o]), None)):
             cfg[role], instead[role] = dict(models[other]), models[other]["model"]
     if "planner" in instead:
-        cfg["judge_s"] = 4  # GPT-6 Luna judges what was said as well, but takes 2 s instead of 0.7
-    worker = "precise" if cfg["realtime"].get("enabled") else "planner"  # (without the front, the planner does the tasks)
+        cfg["judge_s"] = 3
+    worker = "precise" if cfg["realtime"].get("enabled") else "planner"
     off = {"tasks": [] if worker in instead else lack[worker]}
     off["voice"] = [*lack["asr"], *(k for k in off["tasks"] if k not in lack["asr"])]
     off["fast"] = lack["reflex"]
     cfg["off"] = {k: v for k, v in off.items() if v}
     deaf = lack.get("realtime")
     if deaf or off["voice"]:
-        cfg["realtime"]["model"] = ""  # no session: typed tasks need none, and speech recognition can do the listening
+        cfg["realtime"]["model"] = ""
     if off["fast"]:
         cfg["reflex"]["model"] = ""
     s2 = cfg.get("system2")
@@ -268,9 +268,11 @@ def fit(cfg: dict) -> dict:
     def by(role: str) -> str:
         return f"{missing(lack[role])}，由 {instead[role]} 代做" if role in instead else ""
 
-    rows = [row("打字做任务", off["tasks"]),
-            row("语音", off["voice"], f"{missing(deaf)}，改由语音识别来听" if deaf else "")]
-    if not off["tasks"]:  # what helps with a task
+    rows = [
+        row("打字做任务", off["tasks"]),
+        row("语音", off["voice"], f"{missing(deaf)}，改由语音识别来听" if deaf else ""),
+    ]
+    if not off["tasks"]:
         rows += [row("快手（跟上自己在动的画面）", off["fast"]), row("做完后核对结果", [], by("vision"))]
         if not off["voice"]:
             rows.append(row("分辨是不是在对 Glide 说话", [], by("planner")))
@@ -279,22 +281,28 @@ def fit(cfg: dict) -> dict:
         try:
             keys = dict.fromkeys(k for ks in needs(load(name)).values() for k in ks)
             sets.append({"name": name, "missing": [k for k in keys if not has(k)]})
-        except (KeyError, TypeError, ValueError):  # a set of the user's own, not written right
+        except (KeyError, TypeError, ValueError):
             sets.append({"name": name, "missing": ["?"]})
     parts: dict[str, list[str]] = {}
     for part, keys in need.items():
         for k in keys:
             parts.setdefault(k, []).append(PARTS[part])
-    cfg["setup"] = {"managed": managed(), "models": cfg["models"], "sets": sets, "features": rows, "conf": str(CONF_PATH),
-                    "keys": [{"name": k, "set": has(k), "for": "、".join(v)} for k, v in parts.items()],
-                    "tasks_off": why_off(cfg, "tasks"), "voice_off": why_off(cfg, "voice")}
+    cfg["setup"] = {
+        "managed": managed(),
+        "models": cfg["models"],
+        "sets": sets,
+        "features": rows,
+        "conf": str(CONF_PATH),
+        "keys": [{"name": k, "set": has(k), "for": "、".join(v)} for k, v in parts.items()],
+        "tasks_off": why_off(cfg, "tasks"),
+        "voice_off": why_off(cfg, "voice"),
+    }
     if managed():
         cfg["setup"].update(sets=[s for s in sets if not s["missing"] or s["name"] == cfg["models"]], features=[], keys=[], conf="")
     return cfg
 
 
 def why_off(cfg: dict, what: str) -> str:
-    """For the user: why tasks or voice cannot be used; empty if they can."""
     gone = cfg.get("off", {}).get(what)
     if not gone:
         return ""
@@ -313,14 +321,17 @@ def secret(name: str) -> str | None:
         return v
     if sys.platform != "darwin":
         return None
-    r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "dev.glide.app", "-a", name, "-w"],
-                       capture_output=True, text=True, check=False)
+    r = subprocess.run(
+        ["/usr/bin/security", "find-generic-password", "-s", "dev.glide.app", "-a", name, "-w"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     return (r.stdout.strip() or None) if r.returncode == 0 else None
 
 
 def session() -> tuple[int, str]:
-    """Port and token of the running Glide.app."""
     if os.environ.get("GLIDE_TOKEN"):
         return int(os.environ.get("GLIDE_PORT", "8777")), os.environ["GLIDE_TOKEN"]
-    d = json.loads((SUPPORT_DIR / "session.json").read_text())
+    d = json.loads((SUPPORT_DIR / "session.json").read_text(encoding="utf-8"))
     return int(d["port"]), d["token"]

@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover
 
 # Pure read-only macOS Accessibility & screen geometry inspector executed in guest Python.
 _GUEST_OBSERVE_PY = r"""
-import json, os, re, time
+import json, os, time
 import AppKit, ApplicationServices, Quartz
 
 t0 = time.monotonic()
@@ -87,14 +87,25 @@ def _frame(el):
     val = _attr(el, "AXFrame")
     if val is None:
         return None
+    try:
+        ok, rect = ApplicationServices.AXValueGetValue(val, ApplicationServices.kAXValueCGRectType, None)
+        if ok and rect is not None:
+            return float(rect.origin.x), float(rect.origin.y), float(rect.size.width), float(rect.size.height)
+    except Exception:
+        pass
     rep = repr(val)
-    mx = re.search(r"x:(-?[\d.]+)", rep)
-    my = re.search(r"y:(-?[\d.]+)", rep)
-    mw = re.search(r"w:(-?[\d.]+)", rep)
-    mh = re.search(r"h:(-?[\d.]+)", rep)
-    if not (mx and my and mw and mh):
-        return None
-    return float(mx.group(1)), float(my.group(1)), float(mw.group(1)), float(mh.group(1))
+    found = {}
+    for tok in rep.replace("{", " ").replace("}", " ").replace(",", " ").split():
+        if ":" in tok:
+            k, v = tok.split(":", 1)
+            if k in ("x", "y", "w", "h"):
+                try:
+                    found[k] = float(v)
+                except ValueError:
+                    pass
+    if len(found) == 4:
+        return found["x"], found["y"], found["w"], found["h"]
+    return None
 
 if pid > 0:
     app_el = ApplicationServices.AXUIElementCreateApplication(pid)

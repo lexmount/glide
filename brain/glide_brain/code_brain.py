@@ -23,7 +23,7 @@ import itertools
 import json
 import math
 import os
-import re
+import shlex
 import subprocess
 import sys
 import time
@@ -133,8 +133,17 @@ CRITICAL RULES:
 
 
 def extract_python_code(text: str) -> str | None:
-    m = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, re.S | re.I)
-    code = m.group(1).strip() if m else text.strip()
+    s = (text or "").strip()
+    fence = s.find("```")
+    if fence >= 0:
+        first_nl = s.find("\n", fence)
+        if first_nl >= 0:
+            end_fence = s.find("```", first_nl + 1)
+            code = (s[first_nl + 1 : end_fence] if end_fence >= 0 else s[first_nl + 1 :]).strip()
+        else:
+            code = s
+    else:
+        code = s
     idx = code.find("def control(")
     if idx < 0:
         return None
@@ -661,18 +670,52 @@ async def run_solve_async(code: str, *, timeout_s: float = 2.5) -> str:
 
 # -- Optional desktop shell (OPT-IN ONLY, disabled on black-box suites!) ---
 
-_DANGEROUS_SHELL = re.compile(
-    r"(?:rm\s+-rf\s+/|mkfs|dd\s+if=|shutdown|reboot|:\(\)\{|curl[^|]*\|\s*sh|wget[^|]*\|\s*sh|"
-    r"modprobe\s+(?:test_power|hci_vhci)|btvirt|printf[^\n]*\|\s*sudo\s+-S)",
-    re.I,
-)
+_FORBIDDEN_BINARIES = frozenset({"mkfs", "shutdown", "reboot", "btvirt"})
+_FORBIDDEN_MODPROBES = frozenset({"test_power", "hci_vhci"})
+
+
+def _is_dangerous_shell(cmd: str) -> bool:
+    """Structural token-level guard against destructive/prohibited shell invocations (zero regex)."""
+    low = cmd.lower()
+    if ":(){" in low.replace(" ", ""):
+        return True
+    try:
+        tokens = shlex.split(cmd, posix=True)
+    except ValueError:
+        tokens = cmd.split()
+    norm = [t.lower() for t in tokens]
+    for idx, tok in enumerate(norm):
+        base = tok.rsplit("/", 1)[-1]
+        if base in _FORBIDDEN_BINARIES or base.startswith("mkfs."):
+            return True
+        if base == "dd" and any(t.startswith("if=") for t in norm[idx + 1 : idx + 6]):
+            return True
+        if base == "rm":
+            window = norm[idx + 1 : idx + 6]
+            has_rf = any(t.startswith("-") and "r" in t and "f" in t for t in window) or ("-r" in window and "-f" in window)
+            if has_rf and "/" in window:
+                return True
+        if base == "modprobe" and any(t in _FORBIDDEN_MODPROBES for t in norm[idx + 1 : idx + 4]):
+            return True
+    if "|" in low:
+        stages = [part.strip().split() for part in low.split("|") if part.strip()]
+        for left, right in zip(stages, stages[1:]):
+            if not left or not right:
+                continue
+            lcmd = left[0].rsplit("/", 1)[-1]
+            rcmd = right[0].rsplit("/", 1)[-1]
+            if lcmd in ("curl", "wget") and rcmd in ("sh", "bash", "zsh"):
+                return True
+            if lcmd in ("printf", "echo") and rcmd == "sudo" and "-s" in right[1:4]:
+                return True
+    return False
 
 
 async def run_shell(cmd: str, *, timeout_s: float = 25.0, cwd: str | None = None) -> dict[str, Any]:
     """Run a bounded desktop shell command (ONLY when explicitly authorized by config)."""
     if not cmd.strip():
         return {"ok": False, "exit_code": -1, "output": "empty command"}
-    if _DANGEROUS_SHELL.search(cmd):
+    if _is_dangerous_shell(cmd):
         return {"ok": False, "exit_code": -1, "output": "refused: dangerous or prohibited command"}
     proc = await asyncio.create_subprocess_shell(
         cmd,

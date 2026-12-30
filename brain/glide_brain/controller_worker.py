@@ -50,11 +50,9 @@ except ImportError:  # pragma: no cover - optional on minimal macOS bundles
 
 if __package__:
     from .audio_dsp import AudioFeedReader, NoteDetector  # noqa: E402
-    from .interruption import classify_utterance  # noqa: E402
     from .ring import SharedFrameReader  # noqa: E402
 else:
     from audio_dsp import AudioFeedReader, NoteDetector  # noqa: E402
-    from interruption import classify_utterance  # noqa: E402
     from ring import SharedFrameReader  # noqa: E402
 
 # Block dangerous imports/calls even before seccomp so macOS/non-root stays safe too.
@@ -210,6 +208,9 @@ class IO:
         self._vlm_last_ask: dict[str, float] = {}
         self._vlm_seq = 0
         self._vlm_reader_started = False
+        self._speech_cond = threading.Condition()
+        self._speech_results: dict[int, str] = {}
+        self._speech_cache: dict[tuple[str, tuple[str, ...]], str] = {}
         self._last_move: tuple[float, float, float] = (-1e9, -1e9, -1e9)
 
     def melody_matcher(
@@ -261,10 +262,39 @@ class IO:
         cutoff = last_t - float(seconds)
         return [e for e in items if not isinstance(e.get("t"), (int, float)) or e["t"] >= cutoff]
 
-    def classify_speech(self, text: str, agent_names: tuple[str, ...] | list[str] | None = None) -> str:
-        """Fast selective interruption verdict: 'stop' | 'redirect' | 'ignore' | 'command'."""
-        names = tuple(agent_names) if agent_names else self._agent_names
-        return classify_utterance(text, agent_names=names) if names else classify_utterance(text)
+    def classify_speech(self, text: str, agent_names: tuple[str, ...] | list[str] | None = None, *, timeout: float = 2.2) -> str:
+        """Semantic interruption verdict via parent SemanticGate IPC ('stop' | 'redirect' | 'ignore' | 'command')."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return "ignore"
+        names = tuple(str(n).strip().lower() for n in (agent_names or self._agent_names) if str(n).strip())
+        cache_key = (cleaned, names)
+        cached = self._speech_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        self._ensure_vlm_reader()
+        with self._vlm_lock:
+            self._vlm_seq += 1
+            req_id = self._vlm_seq
+        self._send("speech_classify", id=req_id, text=cleaned, agent_names=list(names))
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        with self._speech_cond:
+            while req_id not in self._speech_results:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    # Prune any abandoned stale results; never cache a timeout fallback.
+                    if len(self._speech_results) > 64:
+                        for old_id in list(self._speech_results)[:32]:
+                            self._speech_results.pop(old_id, None)
+                    return "stop"
+                self._speech_cond.wait(timeout=rem)
+            entry = self._speech_results.pop(req_id, ("stop", False))
+        verdict, cacheable = entry if isinstance(entry, tuple) else (str(entry), True)
+        if cacheable:
+            if len(self._speech_cache) > 128:
+                self._speech_cache.clear()
+            self._speech_cache[cache_key] = verdict
+        return verdict
 
     @staticmethod
     def speech(events: list[dict]) -> list[dict]:
@@ -736,7 +766,17 @@ class IO:
                         msg = json.loads(line)
                     except ValueError:
                         continue
-                    if isinstance(msg, dict) and "tag" in msg:
+                    if isinstance(msg, dict) and msg.get("kind") == "speech_classify":
+                        rid = int(msg.get("id") or 0)
+                        verdict = str(msg.get("verdict") or "stop")
+                        cacheable = bool(msg.get("cacheable", True))
+                        with self._speech_cond:
+                            self._speech_results[rid] = (verdict, cacheable)
+                            if len(self._speech_results) > 128:
+                                for old_id in list(self._speech_results)[:64]:
+                                    self._speech_results.pop(old_id, None)
+                            self._speech_cond.notify_all()
+                    elif isinstance(msg, dict) and "tag" in msg:
                         with self._vlm_lock:
                             self._vlm_results[str(msg["tag"])] = {
                                 "id": msg.get("id", 0),
@@ -1505,6 +1545,8 @@ def main() -> int:
     validate_controller_ast(source)
 
     io = IO(SharedFrameReader(frames_path), live_audio=live_audio, audio_path=audio_path, agent_names=agent_names)
+    # Start stdin IPC reader thread BEFORE seccomp restricts thread creation on Linux.
+    io._ensure_vlm_reader()
     if restrict:
         _apply_seccomp()
 

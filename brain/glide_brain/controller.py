@@ -39,6 +39,7 @@ class VisionController:
         shared_frames_path: str | None = None,
         audio_feed_path: str | None = None,
         agent_names: tuple[str, ...] = (),
+        task_context: str = "",
         user_uid: int | None = None,
         log=print,
     ) -> None:
@@ -50,7 +51,8 @@ class VisionController:
         self.log = log
         self.user_uid = user_uid
         self.audio_feed_path = audio_feed_path
-        self.agent_names = tuple(agent_names)
+        self.agent_names = tuple(str(n).strip().lower() for n in agent_names if str(n).strip())
+        self.task_context = task_context or goal[:500]
         self._owns_frames = shared_frames_path is None
         self._tmpdir = tempfile.TemporaryDirectory(prefix="glide-ctrl-")
         self.code_path = Path(self._tmpdir.name) / "ctrl.py"
@@ -80,6 +82,7 @@ class VisionController:
         self._stop = asyncio.Event()
         self._vlm_sem = asyncio.Semaphore(6)
         self._vlm_tasks: set[asyncio.Task] = set()
+        self._audio_prewarm_task: asyncio.Task | None = None
         self._stdin_lock = asyncio.Lock()
 
     def set_off_limits(self, off_limits: dict[tuple, list[float]]) -> None:
@@ -169,6 +172,8 @@ class VisionController:
         )
         t_out = asyncio.create_task(self._read_stdout())
         t_err = asyncio.create_task(self._read_stderr())
+        if self.audio_feed_path and getattr(self.front, "semantic_gate", None) is not None:
+            self._audio_prewarm_task = asyncio.create_task(self._prewarm_audio_feed())
         try:
             self.exit_code = await self.process.wait()
             await asyncio.gather(t_out, t_err, return_exceptions=True)
@@ -180,7 +185,42 @@ class VisionController:
         finally:
             t_out.cancel()
             t_err.cancel()
+            if self._audio_prewarm_task:
+                self._audio_prewarm_task.cancel()
             await asyncio.shield(self._cleanup())
+
+    async def _prewarm_audio_feed(self) -> None:
+        """Tail `audio_feed_path` and pre-classify new speech into SemanticGate's cache."""
+        from .audio_dsp import AudioFeedReader
+
+        gate = getattr(self.front, "semantic_gate", None)
+        if not self.audio_feed_path or gate is None:
+            return
+        reader = AudioFeedReader(self.audio_feed_path)
+        reader.sync()
+        reader.read()  # advance to live tail
+        while not self._stop.is_set():
+            try:
+                reader.sync()
+                events = reader.read()
+                for ev in events:
+                    if ev.get("kind") != "speech":
+                        continue
+                    text = str(ev.get("text") or "").strip()
+                    if not text:
+                        continue
+                    kwargs: dict[str, Any] = {
+                        "active_task": self.task_context,
+                        "last_spoken": getattr(self.front, "last_said", ""),
+                    }
+                    if self.agent_names:
+                        kwargs["agent_names"] = self.agent_names
+                    t = asyncio.create_task(gate.classify_turn(text, **kwargs))
+                    self._vlm_tasks.add(t)
+                    t.add_done_callback(self._vlm_tasks.discard)
+            except Exception as exc:
+                self.logs.append(f"audio prewarm err: {str(exc)[:80]}")
+            await asyncio.sleep(0.05)
 
     async def _read_stderr(self) -> None:
         assert self.process and self.process.stderr
@@ -253,7 +293,7 @@ class VisionController:
                                 self.kept_off[hit] += 1
                                 continue
                             if btn == 3:
-                                await self.hands.act({"op": "right_click", "x": cx, "y": cy, "quick": True})
+                                await self.hands.act({"op": "right", "x": cx, "y": cy, "quick": True})
                             else:
                                 self.mouse_down = True
                                 self._mac_drag_pts = [[cx, cy]]
@@ -318,6 +358,10 @@ class VisionController:
                         t = asyncio.create_task(self._handle_vlm_ask(cmd))
                         self._vlm_tasks.add(t)
                         t.add_done_callback(self._vlm_tasks.discard)
+                    elif op == "speech_classify":
+                        t = asyncio.create_task(self._handle_speech_classify(cmd))
+                        self._vlm_tasks.add(t)
+                        t.add_done_callback(self._vlm_tasks.discard)
                     elif op == "scroll":
                         dy = int(cmd.get("dy") or -3)
                         if x11_in is not None:
@@ -362,6 +406,47 @@ class VisionController:
                 except Exception:
                     pass
 
+    async def _handle_speech_classify(self, cmd: dict) -> None:
+        req_id = int(cmd.get("id") or 0)
+        text = str(cmd.get("text") or "").strip()
+        raw_names = cmd.get("agent_names") or self.agent_names
+        names = tuple(str(n).strip().lower() for n in raw_names if str(n).strip())
+        verdict = "ignore"
+        cacheable = True
+        if text:
+            gate = getattr(self.front, "semantic_gate", None)
+            if gate is not None:
+                try:
+                    kwargs: dict[str, Any] = {
+                        "active_task": self.task_context,
+                        "last_spoken": getattr(self.front, "last_said", ""),
+                    }
+                    if names:
+                        kwargs["agent_names"] = names
+                    turn_v = await asyncio.wait_for(gate.classify_turn(text, **kwargs), timeout=1.7)
+                    verdict = turn_v.interruption_kind
+                    cacheable = not turn_v.uncertain
+                except Exception as exc:
+                    self.logs.append(f"speech_classify err: {str(exc)[:80]}")
+                    verdict = "stop"
+                    cacheable = False
+            else:
+                verdict = "command"
+        if not self._stop.is_set() and self.process and self.process.stdin and not self.process.stdin.is_closing():
+            try:
+                payload = (
+                    json.dumps(
+                        {"kind": "speech_classify", "id": req_id, "verdict": verdict, "cacheable": cacheable},
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                async with self._stdin_lock:
+                    self.process.stdin.write(payload)
+                    await self.process.stdin.drain()
+            except Exception:
+                pass
+
     async def _shutdown(self) -> None:
         for t in list(self._vlm_tasks):
             t.cancel()
@@ -378,10 +463,19 @@ class VisionController:
 
     async def _cleanup(self) -> None:
         self._stop.set()
+        for t in list(self._vlm_tasks):
+            t.cancel()
+        if self._vlm_tasks:
+            await asyncio.gather(*self._vlm_tasks, return_exceptions=True)
+            self._vlm_tasks.clear()
         if self._pump_task:
             self._pump_task.cancel()
             await asyncio.gather(self._pump_task, return_exceptions=True)
             self._pump_task = None
+        if self._audio_prewarm_task:
+            self._audio_prewarm_task.cancel()
+            await asyncio.gather(self._audio_prewarm_task, return_exceptions=True)
+            self._audio_prewarm_task = None
         x11_in = getattr(self.hands, "input", None)
         if x11_in is not None:
             try:

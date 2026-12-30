@@ -1,0 +1,460 @@
+"""Unified neural-semantic turn detection, interruption gate, and fast-path router.
+
+Replaces all brittle regex-based language matching (`STOP_ONLY`, `FILLER`, `PURE_OPEN`,
+`PURE_URL`, `OPEN_VERB`, `instant.py`, and regex-based `interruption.py` rules) with
+a single fast, language-agnostic, structured-JSON semantic intelligence layer backed
+by a sub-second non-reasoning LLM (`deepseek-v4.1-flash-1214` by default).
+
+Design follows modern full-duplex voice agent architectures (LiveKit TurnDetector /
+Pipecat interruption frames / decoupled fast-router + vision-planner):
+1. `classify_turn(...)` -> 11-way full-duplex intent + addressee + semantic EOU (`complete`)
+2. `check_eou(...)` -> semantic end-of-utterance pause detector (ignoring ASR punctuation)
+3. `route_fast(...)` -> single-call semantic router for safe atomic OS actions and
+   speculative app prefetching (generalizes across all languages, phrasings, and negations)
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import logging
+import sys
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
+
+from .text_utils import bare_alnum, is_echo
+
+log = logging.getLogger("glide_brain.semantic_gate")
+
+DEFAULT_AGENT_NAMES = ("glide", "assistant", "agent", "skydive", "computer", "bot", "buddy")
+
+VALID_INTENTS = frozenset({
+    "STOP",
+    "CORRECTION",
+    "APPEND",
+    "UNDO",
+    "SWITCH",
+    "INSERT",
+    "QUESTION",
+    "BACKCHANNEL",
+    "SIDE_TALK",
+    "BACKGROUND",
+    "COMMAND",
+})
+
+# Structural OS-level safety allowlist for zero-vision atomic key chords (strictly non-destructive).
+SAFE_ATOMIC_KEYS = frozenset({
+    "escape", "esc", "tab", "shift+tab",
+    "up", "down", "left", "right", "pageup", "pagedown", "home", "end", "f5",
+    "ctrl+tab", "ctrl+shift+tab", "cmd+shift+[", "cmd+shift+]",
+    "cmd+r", "ctrl+r",
+    "cmd+=", "ctrl+=", "cmd+-", "ctrl+-",
+    "cmd+t", "ctrl+t",
+    "cmd+[", "cmd+]", "alt+left", "alt+right",
+})
+
+
+def _strict_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "yes", "1"):
+            return True
+        if low in ("false", "no", "0"):
+            return False
+    return default
+
+
+@dataclass(frozen=True)
+class TurnVerdict:
+    """Structured semantic judgement of a heard user utterance."""
+
+    intent: str
+    addressed: bool
+    complete: bool = True
+    summary: str = ""
+    replaces_old: str = ""
+    uncertain: bool = False
+
+    @property
+    def legacy_kind(self) -> str:
+        """3-way mapping ('stop' | 'chat' | 'command') for simple callers."""
+        if self.uncertain:
+            return "command"
+        if self.intent == "STOP" and self.addressed:
+            return "stop"
+        if not self.addressed or self.intent in ("BACKCHANNEL", "SIDE_TALK", "BACKGROUND"):
+            return "chat"
+        return "command"
+
+    @property
+    def interruption_kind(self) -> str:
+        """4-way selective interruption verdict ('stop' | 'redirect' | 'ignore' | 'command')."""
+        if self.uncertain:
+            return "stop"
+        if not self.addressed or self.intent in ("BACKCHANNEL", "SIDE_TALK", "BACKGROUND"):
+            return "ignore"
+        if self.intent == "STOP":
+            return "stop"
+        if self.intent in ("CORRECTION", "APPEND", "UNDO", "SWITCH", "INSERT"):
+            return "redirect"
+        return "command"
+
+
+@dataclass(frozen=True)
+class FastRoute:
+    """Result of `SemanticGate.route_fast`: either an atomic OS op or speculative app prefetch."""
+
+    mode: str  # "instant" | "plan"
+    op: dict[str, Any] | None = None
+    label: str = ""
+    prefetch_app: str = ""
+
+
+_TURN_GATE_SYSTEM = """You are the real-time full-duplex semantic turn & interruption gate for a computer-use agent.
+Classify ONE newly transcribed speech utterance in any language and return ONLY a compact JSON object:
+{
+  "intent": "STOP" | "CORRECTION" | "APPEND" | "UNDO" | "SWITCH" | "INSERT" | "QUESTION" | "BACKCHANNEL" | "SIDE_TALK" | "BACKGROUND" | "COMMAND",
+  "addressed": true | false,
+  "complete": true | false,
+  "summary": "short 1-line summary",
+  "replaces_old": "for CORRECTION or SWITCH, what old part is superseded, else empty string"
+}
+
+Intent definitions:
+- STOP: User directly tells the assistant to halt, pause, abort, or cancel the ongoing task or next remaining step.
+  CRITICAL EXCEPTIONS (NEVER classify as STOP):
+  1. Negated stops ("don't stop", "do not stop", "keep going", "carry on", "no need to halt") -> BACKCHANNEL (addressed: true).
+  2. Reported or quoted speech ("he said stop", "the sign says stop", "he said the word stop") -> IGNORE as SIDE_TALK/BACKGROUND (addressed: false).
+  3. Noun or place uses ("next stop Central Park", "bus stop", "Stop Central") -> SIDE_TALK/BACKGROUND (addressed: false), or QUESTION if asking the assistant about it.
+  4. Addressed to a DIFFERENT person whose name does NOT match the assistant's persona/name(s) in the task context ("Sam, stop blocking the camera", "Alex, wait", "Nina, can you...") -> SIDE_TALK (addressed: false).
+  5. Actionable commands targeting an external domain object ("cancel my meeting", "cancel that store order", "stop the music") -> COMMAND (addressed: true), NOT STOP. Note: interpret polysemous words in ANY language using the active task context — if an unrelated task (e.g. drafting an email) is actively running and the user asks to cancel "this command/action" (such as French "Annule cette commande" while drafting email), that means STOP; in a shopping/commerce context it means COMMAND.
+- CORRECTION: User revises or replaces part of the ongoing task.
+- APPEND: User adds an extra requirement to the ongoing task without cancelling earlier parts.
+- UNDO: User asks to revert a specific action while keeping the rest.
+- SWITCH: User abandons the ongoing task to perform a different task.
+- INSERT: User asks to do an urgent subtask first and then return to the original task.
+- QUESTION: User asks a factual, screen-content, or progress question.
+- BACKCHANNEL: Brief acknowledgement, nod, filler, encouragement to continue, or gratitude not starting a new action.
+  Note: If the assistant just asked the user a direct question (awaiting_answer=true), a brief confirmation/answer IS addressed COMMAND, not BACKCHANNEL.
+- SIDE_TALK: Speech directed at another human or off-topic human logistics (lunch, coffee, projector, phone call) not meant for the assistant.
+- BACKGROUND: Overheard ambient voice, radio/TV, or distant speaker (especially when acoustic rel_db <= -7.5 dB and not an unmistakable direct command).
+- COMMAND: Direct actionable instruction or request addressed to the assistant.
+
+ASR & completeness guidance:
+- If both a live partial transcript and final transcript are given, account for minor ASR homophone slips in the final pass when the partial and context make the intent clear.
+- complete: judge semantic/grammatical completeness of the utterance, IGNORING any trailing period/punctuation that ASR inserts at pauses. Return false if the utterance clearly breaks off mid-clause expecting a required object, recipient, value, or continuation; return true if it is a complete thought or command.
+- If acoustic rel_db <= -7.8 dB and the utterance is not an unmistakable direct stop addressed to the assistant, strongly prefer BACKGROUND (addressed: false).
+- If the utterance is clearly about the active app/task at normal foreground loudness (rel_db > -5 dB), never dismiss a real revision, question, or stop as SIDE_TALK."""
+
+
+_EOU_SYSTEM = """You are a semantic end-of-utterance (EOU) detector for a real-time voice computer-use agent.
+Given an in-progress ASR transcript right after a brief pause in speech, decide whether the user has finished their instruction or paused mid-sentence expecting to say more.
+Return ONLY a compact JSON object: {"complete": true | false}
+
+Rules:
+- ASR systems frequently append a period ('.' or '。') at mid-sentence pauses — IGNORE trailing punctuation and judge pure grammatical and semantic completeness.
+- Return {"complete": false} when the utterance ends on a conjunction, preposition, filler/hesitation, dangling transitive verb missing its direct/indirect object or value (e.g., "...and cc", "...give it.", "...set it to", "...forward the attachment to", "...open", trailing comma/colon/ellipsis), or is an incomplete opening fragment.
+- Return {"complete": true} when the utterance expresses a complete, self-contained request, question, or direct stop."""
+
+
+_FAST_ROUTE_SYSTEM = """You are the ultra-fast semantic command router for a desktop computer-use agent.
+Decide whether the user's request is a SINGLE, UNAMBIGUOUS, SAFE atomic OS shortcut that can execute immediately without looking at the screen, OR whether it needs the full vision-action planner.
+Return ONLY a compact JSON object in one of two shapes:
+1) Atomic instant execution (ONLY when the entire request is completely fulfilled by ONE safe OS action):
+   {"mode": "instant", "op": <op_object>, "label": "<short human description>"}
+   Allowed <op_object> shapes:
+   - Open/switch to an installed app (must match one of installed_apps verbatim): {"op": "open", "app": "<exact name from installed_apps>"}
+   - Open a specific website URL/domain directly: {"op": "url", "url": "<https://... or domain>"}
+   - Scroll up or down: {"op": "scroll", "dy": <positive int up, negative int down, default +/-5>}
+   - Safe non-destructive keyboard shortcut using these exact chords:
+     next tab -> "ctrl+tab", previous tab -> "ctrl+shift+tab",
+     new tab -> "<mod>+t",
+     reload/refresh -> "<mod>+r",
+     zoom in -> "<mod>+=", zoom out -> "<mod>+-",
+     browser back/forward -> "cmd+[" / "cmd+]" (darwin) or "alt+left" / "alt+right" (linux/win),
+     navigation/cancel -> "escape", "up", "down", "left", "right", "pageup", "pagedown", "home", "end":
+     {"op": "key", "combo": "<exact chord>"}
+2) Full vision-action planner (ANY multi-step task, negated command like "don't open X", question, dictation/writing, clicking UI elements, searching, closing windows/tabs, undo, quitting an app, sending/deleting, or ambiguous request):
+   {"mode": "plan", "prefetch_app": "<exact name from installed_apps ONLY if the user positively asks to open/switch to that app as step 1, else empty string>"}
+
+Strict rules:
+- NEVER return mode="instant" for negated instructions, multi-clause tasks ("open X and do Y"), questions, or destructive commands (quitting an app, deleting files, sending messages).
+- For app names, always pick the EXACT matching name from installed_apps (resolving localized/English aliases if unambiguous); if not in installed_apps, return mode="plan"."""
+
+
+# Type alias for pluggable async JSON completion backends:
+# (system_prompt, user_prompt, max_tokens) -> dict
+JsonCompleter = Callable[[str, str, int], Awaitable[dict[str, Any]]]
+
+
+class SemanticGate:
+    """Zero-regex semantic turn classifier, EOU detector, and fast OS command router."""
+
+    def __init__(
+        self,
+        completer: JsonCompleter,
+        *,
+        cache_size: int = 128,
+    ) -> None:
+        self._complete = completer
+        self._cache_size = cache_size
+        self._cache: collections.OrderedDict[tuple[Any, ...], Any] = collections.OrderedDict()
+
+    @classmethod
+    def from_llm(cls, llm_client: Any) -> "SemanticGate":
+        """Wrap Glide's `LLM` instance as a `SemanticGate` backend."""
+
+        async def _call(system: str, user: str, max_tokens: int) -> dict[str, Any]:
+            return await llm_client.json(
+                [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                max_tokens=max_tokens,
+            )
+
+        return cls(_call)
+
+    @classmethod
+    def from_chat_client(cls, chat_client: Any) -> "SemanticGate":
+        """Wrap `duplex_server.OpenAIChatClient` as a `SemanticGate` backend."""
+        from .llm import parse_json
+
+        async def _call(system: str, user: str, max_tokens: int) -> dict[str, Any]:
+            ans = await chat_client.complete(
+                [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                max_completion_tokens=max_tokens,
+                temperature=0.0,
+            )
+            parsed = parse_json(ans.get("content") or "")
+            if parsed is None:
+                raise RuntimeError(f"SemanticGate unparseable reply: {(ans.get('content') or '')[:120]!r}")
+            return parsed
+
+        return cls(_call)
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
+    def _cache_get(self, key: tuple[Any, ...]) -> Any | None:
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+        return None
+
+    def _cache_put(self, key: tuple[Any, ...], value: Any) -> None:
+        self._cache[key] = value
+        while len(self._cache) > self._cache_size:
+            self._cache.popitem(last=False)
+
+    async def classify_turn(
+        self,
+        text: str,
+        *,
+        active_task: str = "",
+        recent_tasks: str = "",
+        last_spoken: str = "",
+        agent_names: tuple[str, ...] = DEFAULT_AGENT_NAMES,
+        acoustic_rel_db: float | None = None,
+        partial_hint: str = "",
+        page_title: str = "",
+        awaiting_answer: bool = False,
+        ledger_context: str = "",
+    ) -> TurnVerdict:
+        """Semantically classify a heard utterance across all 11 full-duplex turn categories."""
+        raw = (text or "").strip()
+        if not raw or not bare_alnum(raw):
+            return TurnVerdict(intent="BACKGROUND", addressed=False, complete=True, summary="")
+        if last_spoken and is_echo(raw, last_spoken):
+            return TurnVerdict(intent="BACKGROUND", addressed=False, complete=True, summary="self-echo")
+
+        norm_names = tuple(str(n).strip().lower() for n in agent_names if str(n).strip()) or DEFAULT_AGENT_NAMES
+        db_key = None if acoustic_rel_db is None else round(acoustic_rel_db, 1)
+        cache_key = (
+            "turn",
+            raw,
+            partial_hint.strip(),
+            active_task[:400],
+            recent_tasks[:400],
+            page_title[:100],
+            norm_names,
+            db_key,
+            bool(awaiting_answer),
+            ledger_context[:600],
+        )
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            if acoustic_rel_db is not None and acoustic_rel_db <= -8.5 and cached.intent != "STOP":
+                return TurnVerdict(intent="BACKGROUND", addressed=False, complete=cached.complete, summary=raw)
+            return cached
+
+        parts: list[str] = [f"Agent names: {', '.join(norm_names)}"]
+        if page_title:
+            parts.append(f"Current page/app: {page_title[:100]}")
+        if active_task:
+            parts.append(f"Active task / instruction context: {active_task[:400]}")
+        else:
+            parts.append("Active task: (idle)")
+        if ledger_context:
+            parts.append(ledger_context[:600])
+        elif recent_tasks:
+            parts.append(f"Recent tasks:\n{recent_tasks[:400]}")
+        if awaiting_answer:
+            parts.append("State: awaiting_answer=true (the assistant just asked the user a question).")
+        if acoustic_rel_db is not None:
+            if acoustic_rel_db <= -8.0:
+                level = f"rel_db={acoustic_rel_db:.1f} dB (VERY QUIET background/overheard level)"
+            elif acoustic_rel_db <= -4.5:
+                level = f"rel_db={acoustic_rel_db:.1f} dB (noticeably quieter / off-axis than foreground user)"
+            else:
+                level = f"rel_db={acoustic_rel_db:.1f} dB (normal foreground speaker loudness)"
+            parts.append(f"Acoustic level: {level}")
+        if partial_hint and partial_hint.strip() and partial_hint.strip() != raw:
+            parts.append(f"Live partial ASR before final pass: {json.dumps(partial_hint.strip(), ensure_ascii=False)}")
+        parts.append(f"New utterance: {json.dumps(raw, ensure_ascii=False)}")
+        user_prompt = "\n".join(parts)
+
+        try:
+            obj = await self._complete(_TURN_GATE_SYSTEM, user_prompt, 110)
+            if not isinstance(obj, dict) or not obj.get("intent"):
+                raise ValueError(f"missing intent in semantic reply: {obj!r}")
+            intent = str(obj.get("intent") or "").upper().strip()
+            if intent not in VALID_INTENTS:
+                raise ValueError(f"unknown intent {intent!r}")
+            default_addr = intent not in ("SIDE_TALK", "BACKGROUND")
+            raw_addr = obj.get("addressed", obj.get("is_addressed_to_assistant", default_addr))
+            addressed = _strict_bool(raw_addr, default_addr)
+            complete = _strict_bool(obj.get("complete", True), True)
+            # Acoustic hard safeguard: deeply quiet background speech cannot trigger actions.
+            if acoustic_rel_db is not None and acoustic_rel_db <= -8.5 and intent != "STOP":
+                verdict = TurnVerdict(intent="BACKGROUND", addressed=False, complete=complete, summary=raw)
+            else:
+                verdict = TurnVerdict(
+                    intent=intent,
+                    addressed=addressed,
+                    complete=complete,
+                    summary=str(obj.get("summary") or raw)[:160],
+                    replaces_old=str(obj.get("replaces_old") or "")[:160],
+                )
+            self._cache_put(cache_key, verdict)
+            return verdict
+        except Exception as exc:
+            log.warning("SemanticGate.classify_turn failed (%s): %s", type(exc).__name__, exc)
+            if acoustic_rel_db is not None and acoustic_rel_db <= -8.0:
+                return TurnVerdict(intent="BACKGROUND", addressed=False, complete=True, summary=raw)
+            # Fail safe: during an active task never fail open into continuing unverified actions;
+            # mark uncertain=True so callers suspend/verify rather than executing through a potential STOP.
+            if active_task:
+                return TurnVerdict(intent="STOP", addressed=True, complete=True, summary=raw, uncertain=True)
+            return TurnVerdict(intent="COMMAND", addressed=True, complete=True, summary=raw, uncertain=True)
+
+    async def check_eou(self, partial_text: str, *, is_opening: bool = True) -> bool:
+        """Return True if `partial_text` is semantically complete; False if mid-sentence pause."""
+        raw = (partial_text or "").strip()
+        if not raw or not bare_alnum(raw):
+            return False
+        cache_key = ("eou", raw, is_opening)
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
+        user_prompt = (
+            f"Turn phase: {'opening instruction' if is_opening else 'mid-task interjection'}\n"
+            f"Transcript so far: {json.dumps(raw, ensure_ascii=False)}"
+        )
+        try:
+            obj = await self._complete(_EOU_SYSTEM, user_prompt, 32)
+            if not isinstance(obj, dict) or "complete" not in obj:
+                raise ValueError(f"missing complete field: {obj!r}")
+            complete = _strict_bool(obj.get("complete"), True)
+            self._cache_put(cache_key, complete)
+            return complete
+        except Exception as exc:
+            log.debug("SemanticGate.check_eou failed (%s): %s", type(exc).__name__, exc)
+            return True
+
+    async def route_fast(
+        self,
+        text: str,
+        *,
+        installed_apps: list[str] | tuple[str, ...] = (),
+        front_app: str = "",
+        platform: str | None = None,
+    ) -> FastRoute:
+        """Semantic zero-regex router for safe atomic OS commands and speculative app prefetch."""
+        raw = (text or "").strip()
+        if not raw or not bare_alnum(raw):
+            return FastRoute(mode="plan")
+        plat = platform or sys.platform
+        mod = "cmd" if plat == "darwin" else "ctrl"
+        apps_sample = tuple(dict.fromkeys(installed_apps))[:80]
+        installed_set = set(apps_sample)
+        cache_key = ("route", raw, front_app, plat, apps_sample)
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            if cached.mode == "instant" and cached.op is not None:
+                op = self._validate_atomic_op(cached.op, installed_set)
+                if op is not None:
+                    return FastRoute(mode="instant", op=op, label=cached.label)
+                return FastRoute(mode="plan")
+            prefetch = cached.prefetch_app if (cached.prefetch_app and cached.prefetch_app in installed_set) else ""
+            return FastRoute(mode="plan", prefetch_app=prefetch)
+
+        user_prompt = (
+            f"Platform: {plat} (primary modifier: {mod})\n"
+            f"Front app: {front_app or '(none)'}\n"
+            f"Installed apps: {json.dumps(list(apps_sample), ensure_ascii=False)}\n"
+            f"User request: {json.dumps(raw, ensure_ascii=False)}"
+        )
+        try:
+            obj = await self._complete(_FAST_ROUTE_SYSTEM, user_prompt, 96)
+        except Exception as exc:
+            log.debug("SemanticGate.route_fast failed (%s): %s", type(exc).__name__, exc)
+            return FastRoute(mode="plan")
+
+        mode = str(obj.get("mode") or "plan").lower().strip()
+        if mode == "instant" and isinstance(obj.get("op"), dict):
+            op = self._validate_atomic_op(obj["op"], installed_set)
+            if op is not None:
+                route = FastRoute(mode="instant", op=op, label=str(obj.get("label") or op["op"])[:60])
+                self._cache_put(cache_key, route)
+                return route
+
+        prefetch = str(obj.get("prefetch_app") or "").strip()
+        if not prefetch or not installed_set or prefetch not in installed_set:
+            prefetch = ""
+        route = FastRoute(mode="plan", prefetch_app=prefetch)
+        self._cache_put(cache_key, route)
+        return route
+
+    @staticmethod
+    def _validate_atomic_op(op: dict[str, Any], installed_apps: set[str]) -> dict[str, Any] | None:
+        """Structural safety guard ensuring fast-routed ops are strictly safe & well-formed."""
+        kind = str(op.get("op") or "").strip().lower()
+        if kind == "open":
+            app = str(op.get("app") or "").strip()
+            if app and installed_apps and app in installed_apps:
+                return {"op": "open", "app": app}
+            return None
+        if kind == "url":
+            raw_url = str(op.get("url") or "").strip()
+            if not raw_url or " " in raw_url or len(raw_url) > 2048:
+                return None
+            candidate = raw_url if "://" in raw_url else f"https://{raw_url}"
+            parsed = urlsplit(candidate)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc or "." not in parsed.netloc:
+                return None
+            return {"op": "url", "url": candidate}
+        if kind == "scroll":
+            try:
+                dy = int(op.get("dy", -5))
+            except (TypeError, ValueError):
+                return None
+            if dy == 0:
+                return None
+            return {"op": "scroll", "dy": max(-200, min(200, dy))}
+        if kind == "key":
+            combo = str(op.get("combo") or "").strip().lower()
+            if combo in SAFE_ATOMIC_KEYS:
+                return {"op": "key", "combo": combo}
+            return None
+        return None

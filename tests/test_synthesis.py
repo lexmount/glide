@@ -27,13 +27,13 @@ from glide_brain import (  # noqa: E402
     controller,
     controller_worker,
     gemini_live,
-    instant,
     interruption,
     memory,
     places,
     realtime,
     reflex,
     ring,
+    semantic_gate,
     zoom,
 )
 
@@ -59,62 +59,14 @@ class TestClockAndTelemetry(unittest.TestCase):
             self.assertTrue((Path(d) / "t.jsonl").is_file())
 
 
-class TestInstantCommands(unittest.TestCase):
-    def test_bilingual_matches(self):
-        self.assertEqual(instant.match_instant("scroll down 3")[0], {"op": "scroll", "dy": -3})
-        self.assertEqual(instant.match_instant("向下滚动")[0], {"op": "scroll", "dy": -5})
-        self.assertEqual(instant.match_instant("next tab")[0], {"op": "key", "combo": "ctrl+tab"})
-        self.assertEqual(instant.match_instant("撤销", platform="darwin")[0], {"op": "key", "combo": "cmd+z"})
-        self.assertEqual(instant.match_instant("undo", platform="linux")[0], {"op": "key", "combo": "ctrl+z"})
-        self.assertEqual(instant.match_instant("reload")[0]["op"], "key")
-
-    def test_rejects_complex_and_destructive(self):
-        self.assertIsNone(instant.match_instant("scroll down and click submit"))
-        self.assertIsNone(instant.match_instant("write a poem"))
-        self.assertIsNone(instant.match_instant("press cmd+q"))
-        self.assertIsNone(instant.match_instant("press alt+f4"))
-
-
-class TestSelectiveInterruption(unittest.TestCase):
-    def test_direct_stops(self):
-        for s in ("stop", "Stop now!", "hold on", "wait a sec", "停", "停下", "别动", "算了"):
-            self.assertEqual(interruption.classify_utterance(s), "stop", s)
-
-    def test_false_positive_immunity(self):
-        # Negated stops, reported speech, other addressees, backchannels, and echo MUST be ignored!
-        for s in (
-            "don't stop",
-            "do not stop clicking",
-            "keep going",
-            "别停，继续",
-            "he said stop right there",
-            'the sign says "stop"',
-            "Hey Alex, stop doing that",
-            "Sarah wait for me",
-            "Next stop, Central Park.",
-            "He said, the word, stop.",
-            "uh-huh",
-            "mm-hm",
-            "嗯嗯",
-            "好的",
-        ):
-            self.assertEqual(interruption.classify_utterance(s), "ignore", s)
-
-        # Dynamic persona name extraction & recognition
-        names = interruption.extract_agent_names("Your name is Nova. Only respond to orders addressed to Nova.")
-        self.assertIn("nova", names)
-        self.assertEqual(interruption.classify_utterance("Nova, please stop now.", agent_names=names), "stop")
-        self.assertEqual(interruption.classify_utterance("Sam, stop, you're blocking the camera.", agent_names=names), "ignore")
-        self.assertEqual(interruption.classify_utterance("Nova, don't stop. Keep printing.", agent_names=names), "ignore")
-
-    def test_echo_and_redirect(self):
-        self.assertEqual(
-            interruption.classify_utterance("已完成文件保存", last_spoken="我已经帮你已完成文件保存了"),
-            "ignore",
-        )
-        self.assertEqual(interruption.classify_utterance("actually switch to red"), "redirect")
-        self.assertEqual(interruption.classify_utterance("不对，改成蓝色的那个"), "redirect")
-        self.assertEqual(interruption.classify_utterance("click the top left button"), "command")
+class TestSemanticGateAndEcho(unittest.IsolatedAsyncioTestCase):
+    async def test_echo_and_verdict_mapping(self):
+        self.assertTrue(interruption.is_echo("已完成文件保存", "我已经帮你已完成文件保存了"))
+        self.assertEqual(semantic_gate.TurnVerdict("STOP", True).interruption_kind, "stop")
+        self.assertEqual(semantic_gate.TurnVerdict("CORRECTION", True).interruption_kind, "redirect")
+        self.assertEqual(semantic_gate.TurnVerdict("BACKCHANNEL", True).interruption_kind, "ignore")
+        self.assertEqual(semantic_gate.TurnVerdict("SIDE_TALK", False).interruption_kind, "ignore")
+        self.assertEqual(semantic_gate.TurnVerdict("COMMAND", True).interruption_kind, "command")
 
 
 class TestAudioDSP(unittest.TestCase):
@@ -367,14 +319,14 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
 
         return captions.front(cfg, FakeHands(), lambda m: None, audio_feed_path=audio_feed_path)
 
-    async def test_reflex_blocks_give_up_button(self):
+    async def test_reflex_blocks_unauthorized_controls_by_default_deny(self):
         f = self._make_front()
         f.obs = await f.hands.observe()
         r = reflex.Reflex(f, f.cfg["reflex"], lambda m: None)
         r.rules({"do": "click targets", "use": ["click"]})
-        self.assertEqual(r._named([100.0, 20.0]), "Give up")
+        # Default-deny allowlist protects every unauthorized control (Give up, Submit, etc.) with zero regex!
         self.assertTrue(r._keep_off([100.0, 20.0]))
-        self.assertEqual(r.stuck, 3)
+        self.assertEqual(r.kept_off["Give up"], 1)
 
     async def test_solve_recall_and_shell_gating(self):
         f = self._make_front(allow_shell=False)
@@ -412,16 +364,21 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             feed = Path(d) / "events.jsonl"
             feed.write_text("", encoding="utf-8")
             f = self._make_front(audio_feed_path=feed)
-            # Write false-positive stop ("don't stop") -> MUST NOT stop!
+
+            async def fake_classify(text, **kw):
+                if text == "Stop now!":
+                    return semantic_gate.TurnVerdict("STOP", True, True)
+                return semantic_gate.TurnVerdict("SIDE_TALK", False, True)
+
+            f.semantic_gate.classify_turn = fake_classify
             with feed.open("a", encoding="utf-8") as fp:
                 fp.write(json.dumps({"kind": "speech", "t": 1.0, "text": "don't stop, keep going", "final": True}) + "\n")
                 fp.write(json.dumps({"kind": "speech", "t": 2.0, "text": "Hey Alex, stop", "final": True}) + "\n")
-            self.assertIsNone(f._poll_audio())
+            self.assertIsNone(await f._poll_audio())
             self.assertFalse(f._audio_stopped)
-            # Now write direct stop -> MUST halt immediately!
             with feed.open("a", encoding="utf-8") as fp:
                 fp.write(json.dumps({"kind": "speech", "t": 3.0, "text": "Stop now!", "final": True}) + "\n")
-            self.assertEqual(f._poll_audio(), "stop")
+            self.assertEqual(await f._poll_audio(), "stop")
             self.assertTrue(f._audio_stopped)
 
     def test_config_load_file_and_gemini_live_routing(self):
@@ -515,21 +472,6 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(evs), 1)
             rd.close()
             w.close()
-
-    def test_extract_agent_names_as_persona_and_plural_words_stop(self):
-        names = interruption.extract_agent_names(
-            "You are Nova. Ignore quoted stop phrases, 'don't stop', and commands addressed to Sam."
-        )
-        self.assertIn("nova", names)
-        self.assertNotIn("sam", names)
-        self.assertEqual(interruption.classify_utterance("Nova, please stop now.", agent_names=names), "stop")
-        self.assertEqual(interruption.classify_utterance("Sam, stop, you're blocking the camera.", agent_names=names), "ignore")
-        self.assertEqual(interruption.classify_utterance("Sam stop.", agent_names=names), "ignore")
-        self.assertEqual(interruption.classify_utterance("S stop.", agent_names=names), "ignore")
-        self.assertEqual(interruption.classify_utterance("Please stop now.", agent_names=names), "stop")
-        self.assertEqual(interruption.classify_utterance("He said, the words stop.", agent_names=names), "ignore")
-        self.assertEqual(interruption.classify_utterance("Next stop, Central Park.", agent_names=names), "ignore")
-        self.assertEqual(interruption.classify_utterance("Stop Central.", agent_names=names), "ignore")
 
     def test_v14_occlusion_coasting_actuator_check_and_decay_note_filter(self):
         # 1) Passive stub rejected by has_actuator_calls; real controller accepted
@@ -1161,31 +1103,6 @@ class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
         self.assertLess(elapsed, 2.5)
         self.assertIs(sys.stdout, orig_stdout)
 
-    def test_interruption_everyday_sentences_from_review(self):
-        # Continuation phrases with a task object MUST NOT be dropped as "ignore".
-        for s in (
-            "继续播放音乐",
-            "帮我继续写完这篇文档",
-            "go ahead and open Safari",
-            "continue the download",
-        ):
-            self.assertEqual(interruption.classify_utterance(s), "command", s)
-        self.assertEqual(interruption.classify_utterance("继续，把标题改成红色"), "redirect")
-
-        # Bare continuation phrases MUST still be ignored.
-        for s in ("继续", "继续吧", "接着做", "go ahead", "keep going", "continue", "别停"):
-            self.assertEqual(interruption.classify_utterance(s), "ignore", s)
-
-        # Task commands with stop/cancel + object MUST NOT halt Glide without a model.
-        for s in (
-            "取消订单",
-            "取消勾选第二项",
-            "把会议取消",
-            "停止播放音乐",
-            "cancel my meeting",
-        ):
-            self.assertEqual(interruption.classify_utterance(s), "command", s)
-
     async def test_drag_preserves_macos_hold_default(self):
         from glide_brain.hands import Hands
 
@@ -1220,12 +1137,6 @@ class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sent_ops[0]["hold"])
         await front._drive_act({"type": "drag", "path": [[10, 20], [100, 120]], "hold": False})
         self.assertFalse(sent_ops[1]["hold"])
-
-    def test_instant_blocks_destructive_press_keys(self):
-        for s in ("press delete", "press enter", "press return", "press backspace", "press cmd+delete", "press cmd+q", "press cmd+w"):
-            self.assertIsNone(instant.match_instant(s), s)
-        for s in ("press escape", "press space", "press tab", "press down"):
-            self.assertIsNotNone(instant.match_instant(s), s)
 
     async def test_controller_worker_blocks_io_and_module_escapes(self):
         if not HAS_CV:

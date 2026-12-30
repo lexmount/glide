@@ -10,6 +10,31 @@ let supportDir = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/Glide")
 let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Glide")
 
+/// Serializes mutating desktop actions across concurrent HTTP connections without blocking `/stop` or `/health`.
+actor ActGate {
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !busy {
+            busy = true
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            busy = false
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var status: NSStatusItem!
     let overlay = Overlay()
@@ -17,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let trail = Trail()
     let ax = AXReader()
     let axQueue = DispatchQueue(label: "glide.ax")
+    let actGate = ActGate()
     let mic = Mic()
     var server: Server?
     var brain: Process?
@@ -362,6 +388,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func keyDown(_ e: NSEvent) {
         guard e.keyCode == 53 else { return }  // esc
         if Date().timeIntervalSince(lastEsc) < 1.0 {
+            Input.abort = true
+            Input.release()
+            _ = Input.hold([])
             endTalk(cancelled: true)
             toBrain(["type": "stop"])
             overlay.show(state: "stopped", text: "已停止", steps: nil)
@@ -443,6 +472,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             do { return try await Shot.display() } catch { return ["error": "\(error)"] }
         case "/act":
+            await actGate.acquire()
+            defer { Task { await self.actGate.release() } }
             return await act(b)
         case "/status":
             let steps = b["steps"] as? [String]
@@ -465,6 +496,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             toBrain(["type": "task", "text": b["text"] as? String ?? ""])
             return ["ok": true]
         case "/stop":  // like Esc twice
+            Input.abort = true
             Input.release()
             _ = Input.hold([])
             toBrain(["type": "stop"])
@@ -525,29 +557,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             err = await onAX { Input.open(b["app"] as? String ?? "") }
             if err == nil { return ["ok": true, "pid": Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)] }
         case "url":
-            // A web address in the default browser, like typing it in Spotlight.
+            // A web address in the default browser, restricted strictly to http/https.
             var u = (b["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)
             if !u.contains("://") { u = "https://" + u }
-            if let url = URL(string: u), let host = url.host, host.contains(".") {
+            if let url = URL(string: u), let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+               let host = url.host, host.contains(".") {
                 let ok = await MainActor.run { NSWorkspace.shared.open(url) }
                 if !ok { err = "could not open \(u)" }
             } else { err = "not a web address: \(u)" }
         case "press":
             if let id {
-                // Bring the pointer over first, so the user sees what Glide presses.
-                if let c = await onAX({ self.ax.center(id) }) { Input.glide(to: c); Input.onRipple?(c, false) }
                 err = await onAX { self.ax.press(id) }
             } else if let p = pt() { Input.click(p) } else { err = "press needs id or x,y" }
         case "click", "double", "right":
             var p = pt()
             if p == nil, let id { p = await onAX { self.ax.center(id) } }
             if let p {
-                // The Glide bar must not swallow a click meant for the app beneath it.
                 let covered = await MainActor.run { overlay.covers(p) }
                 if covered { await MainActor.run { overlay.setVisible(false) } }
                 Input.click(p, right: op == "right", count: op == "double" ? 2 : 1, quick: b["quick"] as? Bool == true)
                 if covered {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    try? await Task.sleep(nanoseconds: 80_000_000)
                     await MainActor.run { overlay.setVisible(true) }
                 }
             } else { err = "no target" }
@@ -614,15 +644,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     Input.click(p)
                     if covered { await MainActor.run { overlay.setVisible(true) } }
                 }
-                usleep(120_000)
+                usleep(40_000)
             }
             if b["replace"] as? Bool == true { _ = Input.key("cmd+a") }
             if b["keys"] as? Bool == true { Input.typeKeys(b["text"] as? String ?? "") } else { Input.paste(b["text"] as? String ?? "") }
-            usleep(150_000)
-            // What the field holds now: some fields ignore typing (read-only date
-            // boxes) or change it, and the model should know rather than guess.
+            usleep(50_000)
             let now = await onAX { self.ax.text(id) }
-            if b["enter"] as? Bool == true { usleep(100_000); err = Input.key("return") }
+            if b["enter"] as? Bool == true { usleep(30_000); err = Input.key("return") }
             if err == nil { return ["ok": true, "value": now.map { String($0.prefix(400)) } as Any? ?? NSNull()] }
         case "key":
             for i in 0..<max(1, min(100, b["times"] as? Int ?? 1)) where err == nil && !Input.abort {

@@ -1,15 +1,9 @@
-"""Gemini Live (`BidiGenerateContent`) full-duplex WebSocket front for Glide.
-
-Ported from Opensky (`app/gemini.js`) and MiniSkydive (`llm/realtime_bridge.py`)
-and adapted to subclass Glide's `RealtimeFront`, so Glide supports BOTH:
-- OpenAI Realtime (`gpt-realtime-2.1`) via `RealtimeFront`
-- Google Gemini Live (`gemini-4-live`, `gemini-3.8-live`, `gemini-2.0-flash-live-001`)
-  via `GeminiLiveFront`
+"""Gemini Live (`BidiGenerateContent`) full-duplex WebSocket frontend for Glide.
 
 Streams 16 kHz PCM16 audio + change-gated JPEG screen frames over one persistent
-bidirectional WebSocket, handles server-side barge-in (`interrupted`), supports
-`contextWindowCompression` + `sessionResumption`, and delegates multi-step or
-high-precision work to Glide's `Precise` / `Reflex` / `VisionController` stack.
+bidirectional WebSocket, handles server-side barge-in (`interrupted`) and
+neural-semantic interruption gating via `SemanticGate`, and delegates complex
+visual/reactive work to Glide's `Precise` / `Reflex` / `VisionController` stack.
 """
 
 from __future__ import annotations
@@ -23,7 +17,6 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import websockets
 
 from . import config
-from .interruption import classify_utterance
 from .realtime import INSTRUCTIONS, TOOLS, RealtimeFront
 
 DEFAULT_GEMINI_WS = (
@@ -42,13 +35,10 @@ def is_gemini_live(rt_cfg: dict) -> bool:
 
 
 def _gemini_tool_declarations() -> list[dict]:
-    decls = []
-    for t in TOOLS:
-        decls.append({
-            "name": t["name"],
-            "description": t["description"],
-            "parameters": t["parameters"],
-        })
+    decls = [
+        {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}
+        for t in TOOLS
+    ]
     return [{"functionDeclarations": decls}]
 
 
@@ -79,14 +69,18 @@ class GeminiLiveFront(RealtimeFront):
         if self.ws is None:
             self.early = (self.early + [pcm16k])[-100:]
             return
-        self.outbox.put_nowait(json.dumps({
-            "realtimeInput": {
-                "audio": {
-                    "mimeType": "audio/pcm;rate=16000",
-                    "data": base64.b64encode(pcm16k).decode("ascii"),
+        self.outbox.put_nowait(
+            json.dumps(
+                {
+                    "realtimeInput": {
+                        "audio": {
+                            "mimeType": "audio/pcm;rate=16000",
+                            "data": base64.b64encode(pcm16k).decode("ascii"),
+                        }
+                    }
                 }
-            }
-        }))
+            )
+        )
 
     def _put_obs(self, obs: dict, image: bool = True) -> None:
         self.obs_sig = self._sig(obs)
@@ -100,27 +94,29 @@ class GeminiLiveFront(RealtimeFront):
             now = time.perf_counter()
             if now - self._last_frame_sent >= 0.4:
                 self._last_frame_sent = now
-                self.outbox.put_nowait(json.dumps({
-                    "realtimeInput": {
-                        "video": {
-                            "mimeType": "image/jpeg",
-                            "data": shot["image"],
+                self.outbox.put_nowait(
+                    json.dumps(
+                        {
+                            "realtimeInput": {
+                                "video": {"mimeType": "image/jpeg", "data": shot["image"]}
+                            }
                         }
-                    }
-                }))
+                    )
+                )
 
     def _output(self, call_id: str, result: str) -> None:
         if not call_id:
             return
-        self.outbox.put_nowait(json.dumps({
-            "toolResponse": {
-                "functionResponses": [{
-                    "id": call_id,
-                    "name": "tool",
-                    "response": {"result": result},
-                }]
-            }
-        }, ensure_ascii=False))
+        self.outbox.put_nowait(
+            json.dumps(
+                {
+                    "toolResponse": {
+                        "functionResponses": [{"id": call_id, "name": "tool", "response": {"result": result}}]
+                    }
+                },
+                ensure_ascii=False,
+            )
+        )
 
     async def _run(self) -> None:
         key = config.secret(self.rt["key"]) or ""
@@ -141,7 +137,7 @@ class GeminiLiveFront(RealtimeFront):
                     if self._resume_handle:
                         setup["sessionResumption"] = {"handle": self._resume_handle}
                     await ws.send(json.dumps({"setup": setup}, ensure_ascii=False))
-                    await ws.recv()  # setupComplete
+                    await ws.recv()
                     self.ws = ws
                     self.t_connected = time.perf_counter()
                     for chunk in self.early:
@@ -173,12 +169,15 @@ class GeminiLiveFront(RealtimeFront):
             self._speech_started()
             return
         if it := (sc.get("inputTranscription") or {}).get("text"):
-            verdict = classify_utterance(it, last_spoken=self.last_said)
-            if verdict == "stop":
+            turn_v = await self.semantic_gate.classify_turn(
+                it, active_task=self.request, last_spoken=self.last_said
+            )
+            cls = turn_v.interruption_kind
+            if cls == "stop":
                 self.halt()
                 await self.hands.status("stopped", "已停止", self.steps)
                 return
-            if verdict != "ignore":
+            if cls != "ignore":
                 self.said = it
                 self.news += 1
         mt = sc.get("modelTurn") or {}
@@ -186,13 +185,14 @@ class GeminiLiveFront(RealtimeFront):
             if "text" in part:
                 self._gemini_text += str(part["text"])
         if tc := ev.get("toolCall"):
-            calls = []
-            for fc in tc.get("functionCalls") or []:
-                calls.append({
+            calls = [
+                {
                     "call_id": fc.get("id") or f"fc-{int(time.time()*1000)}",
                     "name": fc.get("name") or "",
                     "arguments": json.dumps(fc.get("args") or {}, ensure_ascii=False),
-                })
+                }
+                for fc in tc.get("functionCalls") or []
+            ]
             if calls:
                 if self.exec_task and not self.exec_task.done():
                     self.exec_task.cancel()

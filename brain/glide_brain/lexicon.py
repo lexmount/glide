@@ -1,112 +1,132 @@
-"""Words the speech recognizer should expect, gathered without any setup:
-command words and app names built in, Feishu chat and contact names from
-lark-cli (when it is installed and signed in), and names seen on screen while
-tasks run. They go to Doubao as hotwords, and recent requests plus what is on
-screen go as dialog context, so a name comes back
-as it is written, not as another that sounds the same."""
+"""Dynamic speech-recognition context gathered purely from runtime environment.
+
+Collects installed application names, live on-screen UI labels (in any language),
+and recent dialog turns so ASR transcribes proper nouns and visible labels accurately
+without any hardcoded command phrase lists or regex filters.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import re
-import shutil
+import shlex
 import time
 from pathlib import Path
 
 from . import config
+from .text_utils import is_meaningful_label
 
 CACHE = config.SUPPORT_DIR / "lexicon.json"
-FEISHU_TTL = 30 * 60
+CONTACTS_TTL = 30 * 60
 SCREEN_KEEP = 300
-
-BUILTIN = [
-    # what people ask for (app names come from the apps installed on this Mac)
-    "撤回", "润色", "扩写", "加长", "缩短", "精简", "截图", "截屏", "发给", "转发", "置顶", "群聊", "私聊",
-    "新建", "备忘", "搜索", "打开", "关掉", "撤销", "重做", "复制", "粘贴", "回复", "@所有人", "表情",
-    "停", "停下", "停止", "别做了", "算了", "取消",
-    "文档", "日程", "会议", "网址", "标签页", "画一个", "手写",
-]
-
-_CJK = re.compile(r"[\u4e00-\u9fff]")
-_JUNK = re.compile(r"^[\d\s:：/.\-年月日周时分秒]+$")
-_SCREEN_ROLES = {"StaticText", "Button", "Cell", "Row", "Link", "MenuItem", "Tab", "RadioButton", "Heading"}
+_SCREEN_ROLES = frozenset({
+    "StaticText", "Button", "Cell", "Row", "Link", "MenuItem", "Tab", "RadioButton", "Heading",
+})
 
 
-def _lark() -> str | None:
-    return shutil.which("lark-cli") or next(
-        (p for p in ("/opt/homebrew/bin/lark-cli", "/usr/local/bin/lark-cli") if Path(p).exists()), None)
+def _split_contact_names(raw: str) -> list[str]:
+    """Split a comma-separated participant title without regexes."""
+    s = (raw or "").replace("，", ",").replace("、", ",")
+    return [part.strip() for part in s.split(",") if 1 < len(part.strip()) <= 24]
 
 
 class Lexicon:
-    def __init__(self):
-        self.feishu: list[str] = []
-        self.feishu_at = 0.0
-        self.screen: dict[str, float] = {}  # word -> last seen
-        self.heard: list[str] = []  # recent requests, newest last
+    """Zero-hardcoding dynamic hotword and dialog-context store for streaming ASR."""
+
+    def __init__(self, *, contact_cmd: str = "") -> None:
+        self.contacts: list[str] = []
+        self.contacts_at: float = 0.0
+        self.contact_cmd = contact_cmd.strip()
+        self.apps: list[str] = []
+        self.screen: dict[str, float] = {}  # label -> last seen unix time
+        self.heard: list[str] = []  # recent user utterances, newest last
         self.now_app = ""
         self.now_names: list[str] = []
+        self._refresh_lock = asyncio.Lock()
         self._load()
 
     def _load(self) -> None:
         try:
-            d = json.loads(CACHE.read_text())
+            d = json.loads(CACHE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
-        self.feishu = d.get("feishu", [])
-        self.feishu_at = d.get("feishu_at", 0.0)
-        self.screen = d.get("screen", {})
+        self.contacts = list(d.get("contacts") or d.get("feishu") or [])
+        self.contacts_at = float(d.get("contacts_at") or d.get("feishu_at") or 0.0)
+        self.screen = dict(d.get("screen") or {})
 
     def _save(self) -> None:
-        CACHE.parent.mkdir(parents=True, exist_ok=True)
-        CACHE.touch(mode=0o600)
-        CACHE.write_text(json.dumps({"feishu": self.feishu, "feishu_at": self.feishu_at, "screen": self.screen},
-                                    ensure_ascii=False))
-        CACHE.chmod(0o600)  # names of people
+        try:
+            CACHE.parent.mkdir(parents=True, exist_ok=True)
+            CACHE.touch(mode=0o600)
+            CACHE.write_text(
+                json.dumps(
+                    {"contacts": self.contacts, "contacts_at": self.contacts_at, "screen": self.screen},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            CACHE.chmod(0o600)
+        except OSError:
+            pass
 
-    async def refresh_feishu(self, log=print) -> None:
-        """Recent chats (people and groups), most active first."""
-        if time.time() - self.feishu_at < FEISHU_TTL and self.feishu:
+    async def refresh_contacts(self, log=print) -> None:
+        """Optionally load dynamic contact names when a user-configured CLI provider is set."""
+        if not self.contact_cmd:
             return
-        exe = _lark()
-        if not exe:
-            return
-        names: list[str] = []
-        token = ""
-        for _ in range(3):
-            args = [exe, "im", "+chat-list", "--as", "user", "--types=p2p,group", "--sort", "active_time",
-                    "--page-size", "100"] + (["--page-token", token] if token else [])
+        async with self._refresh_lock:
+            if time.time() - self.contacts_at < CONTACTS_TTL and self.contacts:
+                return
+            proc = None
             try:
-                p = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
-                                                         stderr=asyncio.subprocess.DEVNULL)
-                out, _ = await asyncio.wait_for(p.communicate(), 15)
-                data = json.loads(out)["data"]
-            except (OSError, ValueError, KeyError, TimeoutError) as exc:
-                log(f"lexicon: feishu chats unavailable ({type(exc).__name__})")
-                break
-            for c in data.get("chats", []):
-                # p2p chats with several people come back as one name, with commas
-                for n in re.split(r"[,，、]\s*", c.get("name") or ""):
-                    n = n.strip()
-                    if 1 < len(n) <= 20 and n not in names:
-                        names.append(n)
-            token = data.get("page_token") or ""
-            if not data.get("has_more") or not token:
-                break
-        if names:
-            self.feishu, self.feishu_at = names, time.time()
-            self._save()
-            log(f"lexicon: {len(names)} feishu names")
+                args = shlex.split(self.contact_cmd)
+                if not args:
+                    return
+                proc = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                out, _ = await asyncio.wait_for(proc.communicate(), 15)
+                data = json.loads(out)
+            except (OSError, ValueError, TimeoutError, asyncio.TimeoutError) as exc:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:
+                        pass
+                log(f"lexicon: contact provider unavailable ({type(exc).__name__})")
+                return
+            raw_items = data if isinstance(data, list) else (data.get("names") if isinstance(data, dict) else [])
+            if not isinstance(raw_items, list):
+                return
+            names: list[str] = []
+            seen: set[str] = set()
+            for entry in raw_items:
+                if isinstance(entry, str):
+                    text = entry
+                elif isinstance(entry, dict):
+                    text = str(entry.get("name") or "")
+                else:
+                    continue
+                for name in _split_contact_names(text):
+                    if name not in seen:
+                        seen.add(name)
+                        names.append(name)
+            if names:
+                self.contacts, self.contacts_at = names, time.time()
+                self._save()
+                log(f"lexicon: loaded {len(names)} contact names")
 
     def see(self, obs: dict) -> None:
-        """Remember short names on screen (contacts, groups, buttons)."""
+        """Record meaningful short labels currently visible on screen (all languages)."""
         now = time.time()
-        names = []
-        for e in obs.get("elements", []):
-            n = (e.get("name") or "").strip()
-            if e.get("role") in _SCREEN_ROLES and 2 <= len(n) <= 16 and _CJK.search(n) and not _JUNK.match(n):
-                names.append(n)
-                self.screen[n] = now
+        names: list[str] = []
+        for el in obs.get("elements") or []:
+            label = (el.get("name") or "").strip()
+            if el.get("role") in _SCREEN_ROLES and is_meaningful_label(label):
+                names.append(label)
+                self.screen[label] = now
         self.now_app = obs.get("app") or ""
         self.now_names = names[:60]
         if len(self.screen) > SCREEN_KEEP:
@@ -115,26 +135,28 @@ class Lexicon:
         self._save()
 
     def set_apps(self, names: list[str]) -> None:
-        self.apps = [n for n in names if 1 < len(n) <= 20]
+        self.apps = [n.strip() for n in names if 1 < len(n.strip()) <= 28]
 
     def remember(self, text: str) -> None:
-        self.heard = (self.heard + [text])[-5:]
+        cleaned = (text or "").strip()
+        if cleaned:
+            self.heard = (self.heard + [cleaned])[-5:]
 
     def hotwords(self) -> list[str]:
         out: list[str] = []
-        seen = set()
+        seen: set[str] = set()
         recent = sorted(self.screen, key=self.screen.get, reverse=True)
-        for w in BUILTIN + getattr(self, "apps", []) + self.feishu + recent:  # never cut by a long contact list
-            if w not in seen:
-                seen.add(w)
-                out.append(w)
+        for word in self.apps + self.contacts + recent:
+            if word not in seen:
+                seen.add(word)
+                out.append(word)
         return out[:2000]
 
     def corpus(self) -> dict:
         ctx: dict = {"hotwords": [{"word": w} for w in self.hotwords()]}
         data = [{"text": t} for t in self.heard[-3:]]
-        if self.now_app:
-            data.append({"text": f"屏幕上是{self.now_app}：" + "、".join(self.now_names[:40])})
+        if self.now_app and self.now_names:
+            data.append({"text": f"Active app {self.now_app}: " + ", ".join(self.now_names[:40])})
         if data:
             ctx["context_type"] = "dialog_ctx"
             ctx["context_data"] = data
