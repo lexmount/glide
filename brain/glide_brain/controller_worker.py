@@ -399,7 +399,7 @@ class IO:
         )
         med_area = active_areas[len(active_areas) // 2] if len(active_areas) >= 2 else 0
         med_w = active_ws[len(active_ws) // 2] if len(active_ws) >= 2 else 0
-        ambig_r = max(med_w * 1.25, 65.0) if med_w > 0 else 65.0
+        ambig_r = max(med_w * 1.25, 28.0) if med_w > 0 else 65.0
         match_blobs = blobs
         if len(blobs) < len(tracks) and (med_area > 0 or len(tracks) >= 2):
             filtered = []
@@ -832,12 +832,10 @@ class IO:
             u = max(0, min(rw - 1, sx - x0))
             lo_u, hi_u = max(0, u - 5), min(rw, u + 6)
             # Scan bottom-up on the icy/colored body (immune to white characters/igloos standing on top!),
-            # falling back to full ground only if the bank is pure white snow.
+            # anchoring flush with the solid ice top (zero raised lip above the walker's feet!).
             row_solid = np.mean(ice[:, lo_u:hi_u], axis=1) > 0.40
-            crust_off = 5
             if not np.any(row_solid):
                 row_solid = np.mean(ground[:, lo_u:hi_u], axis=1) > 0.45
-                crust_off = 0
             solid_rows = np.flatnonzero(row_solid)
             if not len(solid_rows):
                 return int(y0 + rh * 0.60)
@@ -853,7 +851,7 @@ class IO:
                     if air >= 8:
                         break
                 r -= 1
-            return max(y0, int(y0 + last_solid - crust_off))
+            return max(y0, int(y0 + last_solid))
 
         def _bank_surface(b_left: int, b_right: int, near_right: bool) -> int:
             span = max(1, b_right - b_left)
@@ -896,20 +894,42 @@ class IO:
 
     def row_sweep(
         self,
-        prev_gray: np.ndarray,
+        prev_gray: np.ndarray | None,
         cur_gray: np.ndarray,
         box,
         *,
         diff_thresh: int = 10,
         col_frac: float = 0.22,
     ) -> tuple[bool, float, int]:
-        """General wide horizontal line/sweep detector inside `box`: returns `(triggered, max_col_frac, peak_y)`."""
-        if np is None or prev_gray is None or cur_gray is None:
+        """General wide horizontal line/sweep detector inside `box`: returns `(triggered, max_col_frac, peak_y)`.
+
+        Combines direct wide-row brightness excess (immune to 60Hz duplicate frames and local text/sparkles!)
+        with frame-diff coverage when `prev_gray` differs from `cur_gray`.
+        """
+        if np is None or cur_gray is None:
             return (False, 0.0, 0)
         x1, y1, x2, y2 = map(operator.index, box)
-        a = prev_gray[y1:y2, x1:x2]
         b = cur_gray[y1:y2, x1:x2]
-        if a.size == 0 or a.shape != b.shape:
+        if b.size == 0:
+            return (False, 0.0, y1)
+        b_gray = b.max(axis=2) if b.ndim == 3 else b
+        # 1) Direct static bright-line check across >60% of row width (p40 vs surrounding background p25).
+        ctx_y1, ctx_y2 = max(0, y1 - 32), min(cur_gray.shape[0], y2 + 32)
+        ctx = cur_gray[ctx_y1:ctx_y2, x1:x2]
+        ctx_gray = ctx.max(axis=2) if ctx.ndim == 3 else ctx
+        bg = float(np.percentile(ctx_gray, 25))
+        p40 = np.percentile(b_gray, 40, axis=1)
+        exc = p40 - bg
+        exc_i = int(np.argmax(exc))
+        if float(exc[exc_i]) >= 22.0:
+            line_frac = float(np.mean(b_gray[exc_i] >= bg + 16.0))
+            if line_frac >= max(0.55, float(col_frac)):
+                return (True, round(line_frac, 3), int(y1 + exc_i))
+        # 2) Frame-difference fallback for dark/low-contrast horizontal sweeps.
+        if prev_gray is None:
+            return (False, 0.0, y1)
+        a = prev_gray[y1:y2, x1:x2]
+        if a.shape != b.shape:
             return (False, 0.0, y1)
         if a.ndim == 3:
             diff = np.abs(b.astype(np.int16) - a.astype(np.int16)).max(axis=2)

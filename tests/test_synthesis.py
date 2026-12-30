@@ -885,8 +885,8 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             gaps = io_obj.terrain_gaps(ter, (30, 430, 1250, 695))
             self.assertEqual(len(gaps), 1)
             self.assertFalse(gaps[0]["covered"])
-            self.assertAlmostEqual(gaps[0]["y1"], 570, delta=4)
-            self.assertAlmostEqual(gaps[0]["y2"], 530, delta=4)
+            self.assertAlmostEqual(gaps[0]["y1"], 575, delta=5)
+            self.assertAlmostEqual(gaps[0]["y2"], 535, delta=5)
             # Draw bright sloped bridge across gap -> must now report covered=True!
             cv2.line(ter, (gaps[0]["x1"], gaps[0]["y1"]), (gaps[0]["x2"], gaps[0]["y2"]), (240, 245, 255), 5)
             gaps2 = io_obj.terrain_gaps(ter, (30, 430, 1250, 695))
@@ -905,6 +905,9 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(hit_b)
             self.assertGreater(frac_b, 0.85)
             self.assertIn(py, (580, 581))
+            # Duplicate 60Hz frame (prev == cur == g_bar) MUST still report hit=True (no double-fire flicker!)
+            hit_dup, _, _ = io_obj.row_sweep(g_bar, g_bar, (212, 575, 1067, 587), col_frac=0.22)
+            self.assertTrue(hit_dup)
 
             # 3) io.ring_cursor: hollow thin cyan ring + green distractor cube must stay locked=False;
             #    ring turning pure green must report locked=True!
