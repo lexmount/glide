@@ -63,6 +63,7 @@ async def serve() -> None:
         # so every request sees the same conversation ("撤回刚才那条").
         front = make_front(cfg, hands, log, lexicon, caption=lambda: caption)
         front.start()
+    duplex = getattr(front, "hold", None) and front  # hears by itself, without our speech recognition
     log(f"brain ready: models {cfg['models']}, planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, "
         f"precise {cfg['precise']['model']}, asr {cfg['asr']['resource']}")
 
@@ -202,7 +203,9 @@ async def serve() -> None:
         kind = msg.get("type")
         if kind == "audio":
             pcm = base64.b64decode(msg["pcm"])
-            if utt:
+            if duplex:
+                duplex.feed(pcm)
+            elif utt:
                 utt.feed(pcm)
             elif listener:
                 if not (front and front.speaking and not cfg["realtime"].get("barge_in", False)):
@@ -211,6 +214,8 @@ async def serve() -> None:
                     front.feed(pcm)
         elif kind == "ptt_down" and no_voice:
             await hands.status("error", no_voice, [])
+        elif duplex and kind in ("ptt_down", "ptt_up", "ptt_cancel"):
+            duplex.hold(kind == "ptt_down", kind == "ptt_cancel")
         elif kind == "ptt_down":
             if front:
                 front.hush()
@@ -227,6 +232,9 @@ async def serve() -> None:
         elif kind == "listen":
             if msg.get("on") and no_voice:
                 await hands.status("error", no_voice, [])
+            elif duplex:
+                duplex.listen(bool(msg.get("on")))
+                log(f"always listening: {'on (full duplex)' if msg.get('on') else 'off'}")
             elif msg.get("on"):
                 await listen_on()
             elif listener:
@@ -308,7 +316,16 @@ async def check() -> None:
         except Exception as exc:  # noqa: BLE001
             line(False, f"{role} {spec['model']}", str(exc)[:160])
     rt = cfg["realtime"]
-    if rt.get("enabled") and rt.get("model"):
+    if rt.get("model") and rt.get("kind") == "seed":
+        t0 = time.perf_counter()
+        try:
+            f = make_front(cfg, Hands(), lambda m: None)
+            await f._bye(await f._open())
+            line(True, "豆包实时语音", f"{(time.perf_counter() - t0) * 1000:.0f} ms")
+        except Exception as exc:  # noqa: BLE001
+            body = getattr(getattr(exc, "response", None), "body", b"") or b""
+            line(False, "豆包实时语音", ("没有开通 " if b"not granted" in body else "") + (body.decode(errors="replace") or f"{type(exc).__name__}: {exc}")[:160])
+    elif rt.get("enabled") and rt.get("model"):
         import websockets
         t0 = time.perf_counter()
         try:
@@ -319,7 +336,7 @@ async def check() -> None:
                  f"{(time.perf_counter() - t0) * 1000:.0f} ms" if ev.get("type") == "session.created" else str(ev)[:120])
         except Exception as exc:  # noqa: BLE001
             line(False, f"realtime {rt['model']}", f"{type(exc).__name__}: {exc}"[:160])
-    if "voice" not in off:
+    if "voice" not in off and rt.get("kind") != "seed":
         u = Utterance(cfg, None, lambda t: None)
         u.start()
         u.feed(b"\x00\x00" * 16000)

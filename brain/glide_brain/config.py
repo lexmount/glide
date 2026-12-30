@@ -93,6 +93,11 @@ _SEED_FAST = {"provider": "volcano", "model": "doubao-seed-2-0-lite-260428", "ex
 _SEED = {"provider": "volcano", "model": "doubao-seed-2-1-pro-260628", "extra": {"thinking": {"type": "disabled"}},
          "api": "chat", "coords": "point", "think_extra": {"thinking": {"type": "enabled"}}}
 
+# Doubao Seeduplex (duplex.py): hears and talks at the same time. It is another service of the
+# same app as speech recognition. `app_key` is the same for everyone, from the documentation.
+_SEED_LIVE = {"kind": "seed", "url": "wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue", "key": "",
+              "resource": "volc.speech.dialog", "app_key": "PlgvMymc7f3tQnJ6", "model": "1.2.6.1", "voice": "zh_female_vv_jupiter_bigtts"}
+
 ROLES = ("planner", "vision", "precise", "reflex")
 
 # Sets of models that work together, chosen with `models = "..."`. A set only
@@ -103,6 +108,9 @@ SETS = {
     "volcano": {"planner": _SEED_FAST, "vision": _SEED, "precise": _SEED, "reflex": _SEED_FAST, "realtime": {"model": ""}},
     # GPT realtime listens and takes the first step, Doubao Seed does the rest.
     "mixed": {"planner": _SEED_FAST, "vision": _SEED, "precise": _SEED},
+    # Full duplex: Doubao listens and talks. The work is done by Doubao Seed, or by the default models.
+    "doubao": {"planner": _SEED_FAST, "vision": _SEED, "precise": _SEED, "reflex": _SEED_FAST, "realtime": _SEED_LIVE},
+    "doubao-gpt": {"realtime": _SEED_LIVE},
 }
 
 CONFIG_PATH = Path.home() / ".config" / "glide" / "config.json"
@@ -192,7 +200,8 @@ def needs(cfg: dict) -> dict[str, list[str]]:
     out = {role: [cfg[role]["key"]] for role in ROLES}
     out["asr"] = [cfg["asr"]["app_id_key"], cfg["asr"]["token_key"]]
     if cfg["realtime"].get("enabled") and cfg["realtime"].get("model"):
-        out["realtime"] = [cfg["realtime"]["key"]]
+        if cfg["realtime"].get("kind") != "seed":  # (that one has the keys of speech recognition)
+            out["realtime"] = [cfg["realtime"]["key"]]
     return out
 
 
@@ -233,7 +242,7 @@ def fit(cfg: dict) -> dict:
             row("语音", off["voice"], f"{missing(deaf)}，改由语音识别来听" if deaf else "")]
     if not off["tasks"]:  # what helps with a task
         rows += [row("快手（跟上自己在动的画面）", off["fast"]), row("做完后核对结果", [], by("vision"))]
-        if not off["voice"]:
+        if not off["voice"] and cfg["realtime"].get("kind") != "seed":
             rows.append(row("分辨是不是在对 Glide 说话", [], by("planner")))
     sets = []
     for name in cfg["sets"]:
@@ -247,6 +256,7 @@ def fit(cfg: dict) -> dict:
         for k in keys:
             parts.setdefault(k, []).append(PARTS[part])
     cfg["setup"] = {"managed": managed(), "models": cfg["models"], "sets": sets, "features": rows, "conf": str(CONF_PATH),
+                    "duplex": bool(cfg["realtime"].get("model")) and cfg["realtime"].get("kind") == "seed",
                     "keys": [{"name": k, "set": has(k), "for": "、".join(v)} for k, v in parts.items()],
                     "tasks_off": why_off(cfg, "tasks"), "voice_off": why_off(cfg, "voice")}
     if managed():

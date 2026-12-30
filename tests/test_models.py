@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "brain"))
-from glide_brain import asr, captions, config, line, llm, places, realtime  # noqa: E402
+from glide_brain import asr, captions, config, duplex, line, llm, places, realtime  # noqa: E402
 from glide_brain.agent import fmt_obs  # noqa: E402
 from glide_brain.llm import LLM, parse_json  # noqa: E402
 from glide_brain.realtime import UNREACHABLE, RealtimeFront  # noqa: E402
@@ -150,10 +150,16 @@ class Fit(unittest.IsolatedAsyncioTestCase):
         cfg = self.fit("mixed", ARK, *ASR)
         self.assertEqual((cfg["realtime"]["model"], self.states(cfg)), ("", "+~-++"))
 
+    def test_full_duplex(self):
+        for models, keys in (("doubao", (ARK, *ASR)), ("doubao-gpt", (GPT, QWEN, *ASR))):
+            cfg = self.fit(models, *keys)
+            self.assertEqual((cfg["off"], self.states(cfg), cfg["realtime"]["model"]), ({}, "++++", "1.2.6.1"), models)
+        self.assertEqual(self.fit("doubao", ARK)["off"], {"voice": [*ASR]})
+
     def test_a_package_shows_nothing_of_its_keys(self):
         about = self.fit("openai", GPT, QWEN, *ASR, packaged=True)["setup"]
         self.assertEqual((about["managed"], about["keys"], about["features"], about["conf"]), (True, [], [], ""))
-        self.assertEqual([s["name"] for s in about["sets"]], ["openai"])  # the others have no keys in it
+        self.assertEqual([s["name"] for s in about["sets"]], ["openai", "doubao-gpt"])  # the others have no keys in it
         self.assertNotIn("API_KEY", json.dumps(about))
 
     async def test_what_the_user_sees_and_the_model_is_told(self):
@@ -556,6 +562,334 @@ class Hands:
 
     async def note(self, text):
         self.notes = [*getattr(self, "notes", []), text]
+
+
+class Seed:
+    """Behaves as Seeduplex was seen to; `hears` is a sentence of the user and what comes of it."""
+
+    def __init__(self):
+        self.got, self.conns, self.said, self.yes, self.live = [], 0, [], [], None
+
+    async def start(self):
+        import websockets
+        self.server = await websockets.serve(self.serve, "127.0.0.1", 0, process_request=self.gate)
+        return f"ws://127.0.0.1:{self.server.sockets[0].getsockname()[1]}"
+
+    refuse = None
+    drop = False  # ends each session at once
+
+    def gate(self, conn, req):
+        if self.refuse:
+            return conn.respond(self.refuse, '{"error": {"message": "requested resource not granted"}}')
+
+    async def serve(self, ws):
+        self.conns += 1
+        first = json.loads(await ws.recv())
+        self.got.append(first)
+        await ws.send(json.dumps({"type": "session.created", "session": {"id": "s"}}))
+        if first["session"]["tools"]:
+            self.live = ws
+        if self.drop:
+            await ws.send(json.dumps({"type": "session.closed"}))
+            return
+        async for raw in ws:
+            e = json.loads(raw)
+            self.got.append(e)
+            if e["type"] == "speech_text_buffer.commit":
+                (self.yes if e["text"] in duplex.YES else self.said).append(e["text"])
+                await ws.send(json.dumps({"type": "response.output_audio.delta", "delta": "AAAA"}))
+                await ws.send(json.dumps({"type": "response.output_audio.done"}))
+            if e["type"] == "session.close":
+                await ws.send(json.dumps({"type": "session.closed"}))
+
+    async def hears(self, text, call=None, reply="", wait=0.05):
+        a = "conversation.item.input_audio_transcription."
+        await self.live.send(json.dumps({"type": a + "started"}))
+        for c in dict.fromkeys((text[:2], text)):  # the whole sentence so far each time
+            if c:
+                await self.live.send(json.dumps({"type": a + "delta", "delta": c}))
+                await asyncio.sleep(0.01)
+        await self.live.send(json.dumps({"type": a + "completed", "transcript": text}))
+        await asyncio.sleep(wait)
+        if call or reply:
+            await self.live.send(json.dumps({"type": "response.created"}))
+        if call:
+            await self.live.send(json.dumps({"type": "response.function_call_arguments.done", "items": [
+                {"type": "function_call", "call_id": "c1", "name": call[0], "arguments": json.dumps(call[1])}]}))
+        if reply:
+            await self.live.send(json.dumps({"type": "response.output_audio.delta", "delta": "AAAA"}))
+            await self.live.send(json.dumps({"type": "response.output_text.done", "text": reply}))
+
+    def types(self):
+        return [e["type"] for e in self.got]
+
+
+class Duplex(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.s, self.h, self.drives, self.log = Seed(), Hands(), [], []
+        url = await self.s.start()
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+        cfg["realtime"].update(config._SEED_LIVE, url=url)
+        self.calls = []
+
+        async def call(path, body=None):
+            self.calls.append((path, body))
+            return {"pid": 7, "apps": ["TextEdit"], "own_pid": 1, "echo_gone": True}
+        self.h.call = call
+        self.f = captions.front(cfg, self.h, self.log.append)
+        self.assertEqual(type(self.f).__name__, "DuplexFront")
+        self.kind = "command"
+
+        async def judge(*a):
+            return self.kind
+        p = mock.patch.object(duplex, "intent", judge)
+        p.start()
+        self.addCleanup(p.stop)
+
+        async def drive(goal, turn0, first=None):
+            self.drives.append((goal, self.f.request))
+            await asyncio.sleep(0.4)
+            return "好了", True
+
+        async def reach():
+            pass
+        self.f._drive, self.f._reach = drive, reach
+        self.f.start()
+        await asyncio.sleep(0.05)
+
+    async def asyncTearDown(self):
+        self.f.stop()
+        self.s.server.close()
+
+    async def on(self):
+        self.f.listen(True)
+        for _ in range(100):
+            if self.s.live:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+
+    async def test_nothing_is_opened_before_it_is_needed(self):
+        self.f.submit("写一首诗")
+        await asyncio.sleep(0.2)
+        self.assertEqual((self.s.conns, len(self.drives)), (0, 1))
+
+    async def test_a_task_is_answered_at_once_and_reports_by_itself(self):
+        await self.on()
+        await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.s.yes, ["好，我来。"])
+        out = [e for e in self.s.got if e["type"] == "conversation.item.create"]
+        self.assertEqual((out[0]["items"][0]["call_id"], out[0]["items"][0]["role"]), ("c1", "tool"))
+        self.assertEqual(self.s.said, [])  # not done yet
+        await asyncio.sleep(0.6)
+        self.assertEqual((self.drives, self.s.said), ([("写一首诗", "写一首诗")], ["好了"]))
+        self.assertIn(("/play", {"pcm": "AAAA"}), self.calls)
+        self.assertEqual(self.s.conns, 1)
+        self.assertIn("写一首诗 → 好了", [e for e in self.s.got if e["type"] == "session.update"][-1]["session"]["instructions"])
+
+    async def test_a_start_without_words_stops_nothing(self):
+        await self.on()
+        await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
+        await asyncio.sleep(0.1)
+        await self.s.live.send(json.dumps({"type": "conversation.item.input_audio_transcription.started"}))
+        await asyncio.sleep(0.6)
+        self.assertEqual((len(self.drives), self.s.said), (1, ["好了"]))
+
+    async def test_the_caption_is_the_sentence(self):
+        await self.on()
+        with mock.patch.object(self.h, "status") as st:
+            await self.s.hears("帮我写一首诗")
+        heard = [c.args[1] for c in st.call_args_list if c.args[0] == "listening"]
+        self.assertEqual(heard[-1], "帮我写一首诗")
+
+    async def test_what_is_said_to_somebody_else_is_not_done(self):
+        await self.on()
+        await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
+        await asyncio.sleep(0.1)
+        self.kind = "chat"
+        await self.s.hears("老张，合同发我一下", ("do", {"task": "把合同发给老张"}))
+        await asyncio.sleep(0.8)
+        self.assertEqual([d[1] for d in self.drives], ["写一首诗", "写一首诗"])  # it carries on with the first
+        self.assertEqual(len(self.s.yes), 1)
+
+    async def test_the_same_call_once_more_is_not_a_new_task(self):
+        await self.on()
+        await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
+        await self.s.live.send(json.dumps({"type": "response.function_call_arguments.done", "items": [
+            {"call_id": "c2", "name": "do", "arguments": '{"task": "在备忘录里写一首诗"}'}]}))
+        await asyncio.sleep(0.7)
+        self.assertEqual((len(self.drives), len(self.s.yes), self.s.said), (1, 1, ["好了"]))
+        self.assertEqual({e["items"][0].get("call_id") for e in self.s.got if e["type"] == "conversation.item.create"}, {"c1", "c2"})
+
+    async def test_a_task_typed_with_no_session_is_told_in_one_of_its_own(self):
+        self.f.submit("写一首诗")
+        await asyncio.sleep(0.9)
+        self.assertEqual((self.s.conns, self.s.said, self.f.line_ws), (1, ["好了"], None))
+
+    async def test_a_question_in_the_middle_is_answered_and_the_task_goes_on(self):
+        await self.on()
+        await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
+        await asyncio.sleep(0.1)
+        await self.s.hears("现在几点", reply="八点半")
+        await asyncio.sleep(1.4)
+        self.assertEqual([d[1] for d in self.drives], ["写一首诗", "写一首诗"])
+        self.assertEqual(self.s.said, ["好了"])
+
+    async def test_a_correction_changes_the_task(self):
+        await self.on()
+        await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
+        await asyncio.sleep(0.1)
+        await self.s.hears("不对，改成写一封信", ("do", {"task": "改成写一封信"}))
+        await asyncio.sleep(0.8)
+        self.assertEqual(len(self.drives), 2)
+        self.assertIn("写一首诗", self.drives[1][1])
+        self.assertIn("改成写一封信", self.drives[1][1])
+        self.assertEqual(self.s.said, ["好了"])
+
+    async def test_stop_and_nods(self):
+        for words, call, left in (("停", None, 1), ("先这样吧", ("stop", {}), 1), ("嗯", None, 2)):
+            self.drives.clear()
+            await self.on()
+            await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
+            await asyncio.sleep(0.1)
+            await self.s.hears(words, call)
+            await asyncio.sleep(0.7)
+            self.assertEqual(len(self.drives), left, words)
+            self.assertFalse(self.f.task_open, words)
+
+    async def test_talking_over_it_makes_it_silent(self):
+        await self.on()
+        for _ in range(5):
+            self.f.sounds.put_nowait("AAAA")
+        self.calls.clear()
+        await self.s.hears("等一下，我想问")
+        self.assertEqual(self.calls[-1][0], "/quiet")
+        self.assertEqual(self.f.sounds.qsize(), 0)
+
+    async def test_sound_keeps_the_pace_and_is_blank_while_it_would_hear_itself(self):
+        await self.on()
+        self.f.feed(b"\1" * 3200)  # 100 ms at once
+        t = time.perf_counter()
+        for _ in range(200):
+            if self.s.types().count("input_audio_buffer.append") == 5:
+                break
+            await asyncio.sleep(0.005)
+        self.assertGreater(time.perf_counter() - t, 0.06)
+        self.f.echo_gone, self.f.sound_until = False, time.perf_counter() + 5
+        self.f.feed(b"\1" * 640)
+        await asyncio.sleep(0.1)
+        self.assertEqual([e["audio"][:4] for e in self.s.got if e["type"] == "input_audio_buffer.append"][-2:], ["AQEB", "AAAA"])
+
+    async def test_refused_is_said_once(self):
+        self.s.refuse = 403
+        self.f.listen(True)
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.h.states.count("error"), 1)
+        self.assertIn(("/listen", {"on": False}), self.calls)
+
+    async def test_the_session_ends_when_it_is_not_needed(self):
+        self.f.KEEP_S = 0.1
+        await self.on()
+        self.f.listen(False)
+        await asyncio.sleep(1.4)
+        self.assertIn("session.close", self.s.types())
+        self.assertIsNone(self.f.line_ws)
+
+    async def test_push_to_talk(self):
+        loud = b"\1\x10" * 320
+        for wait in (0.2, 0):  # connected already, and released before it is
+            self.f.hold(True)
+            await asyncio.sleep(wait)
+            self.f.feed(loud * 5)
+            self.f.hold(False)
+            await asyncio.sleep(0.4)
+            sound = [t for t in self.s.types() if t.startswith("input_audio")]
+            self.assertEqual(sound[-7:], ["input_audio_buffer.append"] * 5 + ["input_audio_buffer.commit", "input_audio_mute.commit"])
+            self.s.got.clear()
+            if wait:
+                await self.f.line_ws.close()
+                await asyncio.sleep(0.1)
+                self.assertIsNone(self.f.line_ws)
+                self.assertEqual(self.s.conns, 1)  # nobody talks: no new one
+
+    async def test_a_tap_leaves_no_session_open(self):
+        self.f.hold(True)
+        self.f.feed(b"\1\x10" * 640)
+        self.f.hold(False, cancelled=True)
+        await asyncio.sleep(1.4)
+        self.assertIsNone(self.f.line_ws)
+        self.assertNotIn("input_audio_buffer.append", self.s.types())
+
+    async def test_catching_up_leaves_out_the_pauses(self):
+        await self.on()
+        self.f.feed(bytes(640 * 40) + b"\1\x10" * 320 * 5)
+        await asyncio.sleep(0.5)
+        self.assertLess(self.s.types().count("input_audio_buffer.append"), 20)
+        self.assertEqual(sum(e["type"] == "input_audio_buffer.append" and e["audio"].startswith("ARAB") for e in self.s.got), 5)
+
+    async def test_sessions_that_end_at_once_are_not_opened_one_after_the_other(self):
+        self.s.drop = True
+        self.f.listen(True)
+        await asyncio.sleep(1)
+        self.assertEqual(self.s.conns, 1)
+
+    async def test_a_call_before_the_sentence_is_final(self):
+        await self.on()
+        a = "conversation.item.input_audio_transcription."
+
+        async def send(**e):
+            await self.s.live.send(json.dumps(e))
+        for final in ("写一首诗", "写一首诗，要短"):
+            self.drives.clear()
+            await send(type=a + "started")
+            await send(type=a + "delta", delta="写一首")
+            await send(type="response.function_call_arguments.done", items=[
+                {"call_id": "c", "name": "do", "arguments": '{"task": "写一首诗"}'}])
+            await asyncio.sleep(0.05)
+            await send(type=a + "delta", delta="写一首诗")
+            await send(type=a + "completed", transcript=final)
+            await asyncio.sleep(1.2)
+            self.assertEqual([d[1] for d in self.drives], ["写一首诗"])
+            self.assertFalse(self.f.task_open)
+
+    async def test_an_old_answer_is_not_given_again(self):
+        self.f.ANSWER_S = 0.2
+        await self.on()
+        await self.s.hears("现在几点", reply="八点半")
+        await asyncio.sleep(0.8)
+        await self.s.hears("你晚上吃什么")  # to somebody else
+        await asyncio.sleep(0.5)
+        self.assertEqual([p["result"] for p in self.f.past], ["八点半"])
+        self.assertEqual(self.h.states.count("done"), 1)
+
+    async def test_typing_after_talking(self):
+        self.f.ANSWER_S = 0.3
+        await self.on()
+        await self.s.hears("你晚上吃什么")
+        self.f.submit("写一首诗")
+        await asyncio.sleep(1)
+        self.assertEqual((len(self.drives), self.s.said), (1, ["好了"]))
+        self.assertEqual(self.h.states[-1], "done")
+
+    async def test_stop_pressed_before_the_call_arrives(self):
+        await self.on()
+        await self.s.hears("写一首诗")
+        self.f.halt()
+        await self.s.live.send(json.dumps({"type": "response.function_call_arguments.done", "items": [
+            {"call_id": "c", "name": "do", "arguments": '{"task": "写一首诗"}'}]}))
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.drives, [])
+
+    async def test_its_own_voice_is_no_request(self):
+        self.f.ANSWER_S = 0.2
+        await self.on()
+        await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
+        await asyncio.sleep(0.1)
+        self.f.spoken, self.f.sound_until = "好的，我这就写，马上停下来看看", time.perf_counter() + 1
+        await self.s.hears("停下")
+        await asyncio.sleep(1)
+        self.assertEqual(len(self.drives), 2)  # carried on
 
 
 class Turns(unittest.IsolatedAsyncioTestCase):
