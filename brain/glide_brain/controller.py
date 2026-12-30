@@ -74,7 +74,7 @@ class VisionController:
         self.kept_off: collections.Counter = collections.Counter()
         self.act: dict[str, Any] = {"type": "controller", "do": self.do}
         self._stop = asyncio.Event()
-        self._vlm_sem = asyncio.Semaphore(4)
+        self._vlm_sem = asyncio.Semaphore(6)
         self._vlm_tasks: set[asyncio.Task] = set()
         self._stdin_lock = asyncio.Lock()
 
