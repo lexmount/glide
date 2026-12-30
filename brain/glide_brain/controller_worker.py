@@ -894,11 +894,13 @@ class IO:
         snow = (hsv[:, :, 1] <= 55) & (hsv[:, :, 2] >= int(bright_v))
         ground = ice | snow
         bot_start = int(rh * 0.65)
-        # Prefer mid-depth solid ice band (55..90px above box bottom) which sits cleanly
-        # above waterline floating ice rafts AND above bottom-corner HUD buttons (e.g. Undo/Erase),
-        # preventing solid ice banks from splitting into fake gaps when scrolling behind UI buttons!
-        if rh >= 95:
-            cols = np.mean(ice[-90:-55, :], axis=0) > 0.78
+        # Union of lower-mid band (40..68px above box bottom: catches even low L1 banks below snow crust)
+        # and upper-mid band (62..95px above box bottom: sits strictly above bottom-corner HUD buttons
+        # like Undo/Erase starting at y~640). Both bands sit strictly above waterline floating rafts!
+        if rh >= 100:
+            cols = (np.mean(ice[-68:-40, :], axis=0) > 0.72) | (np.mean(ice[-95:-62, :], axis=0) > 0.78)
+        elif rh >= 75:
+            cols = np.mean(ice[-68:-40, :], axis=0) > 0.72
         else:
             cols = np.zeros(rw, dtype=bool)
         if not np.any(cols):
