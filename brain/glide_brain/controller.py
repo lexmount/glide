@@ -70,6 +70,9 @@ class VisionController:
         self.exit_code: int | None = None
         self.held_keys: set[str] = set()
         self.mouse_down = False
+        self._pt_per_px: float = 1.0
+        self._cursor_xy: tuple[float, float] = (0.0, 0.0)
+        self._mac_drag_pts: list[list[float]] = []
         self.off_limits: dict[tuple, list[float]] = {}
         self.kept_off: collections.Counter = collections.Counter()
         self.act: dict[str, Any] = {"type": "controller", "do": self.do}
@@ -103,6 +106,7 @@ class VisionController:
         import numpy as np
 
         shot = await self.hands.call("/screenshot", {"max_width": 1280, "quality": 0.7})
+        self._pt_per_px = float(shot.get("pt_per_px") or 1.0)
         raw = base64.b64decode(shot["image"])
         bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -211,7 +215,12 @@ class VisionController:
                         if x11_in is not None:
                             x11_in.move(x, y)
                         else:
-                            await self.hands.act({"op": "hover", "x": x, "y": y, "quick": True})
+                            px, py = x * self._pt_per_px, y * self._pt_per_px
+                            self._cursor_xy = (px, py)
+                            if self.mouse_down:
+                                self._mac_drag_pts.append([px, py])
+                            else:
+                                await self.hands.act({"op": "hover", "x": px, "y": py, "quick": True})
                         self.acts += 1
                         now_m = time.perf_counter()
                         self.last_act_t = now_m
@@ -229,7 +238,17 @@ class VisionController:
                             if btn == 1:
                                 self.mouse_down = True
                         else:
-                            await self.hands.act({"op": "click", "x": cmd.get("x", 0), "y": cmd.get("y", 0), "quick": True})
+                            if cmd.get("x") is not None and cmd.get("y") is not None:
+                                self._cursor_xy = (float(cmd["x"]) * self._pt_per_px, float(cmd["y"]) * self._pt_per_px)
+                            cx, cy = self._cursor_xy
+                            if hit := self._is_off_limits(cx, cy):
+                                self.kept_off[hit] += 1
+                                continue
+                            if btn == 3:
+                                await self.hands.act({"op": "right_click", "x": cx, "y": cy, "quick": True})
+                            else:
+                                self.mouse_down = True
+                                self._mac_drag_pts = [[cx, cy]]
                         self.acts += 1
                         self.last_act_t = time.perf_counter()
                         self._recent_acts.append((self.last_act_t, "click"))
@@ -242,6 +261,20 @@ class VisionController:
                             x11_in.button(False, btn)
                             if btn == 1:
                                 self.mouse_down = False
+                        else:
+                            if btn == 1 and self.mouse_down:
+                                self.mouse_down = False
+                                if cmd.get("x") is not None and cmd.get("y") is not None:
+                                    px, py = float(cmd["x"]) * self._pt_per_px, float(cmd["y"]) * self._pt_per_px
+                                    self._cursor_xy = (px, py)
+                                    self._mac_drag_pts.append([px, py])
+                                pts = self._mac_drag_pts
+                                self._mac_drag_pts = []
+                                if len(pts) >= 2 and (abs(pts[-1][0] - pts[0][0]) + abs(pts[-1][1] - pts[0][1])) >= 4.0:
+                                    await self.hands.act({"op": "drag", "path": pts})
+                                else:
+                                    cx, cy = self._cursor_xy
+                                    await self.hands.act({"op": "click", "x": cx, "y": cy, "quick": True})
                     elif op == "key_down":
                         k = str(cmd["key"])
                         if x11_in is not None:
@@ -282,7 +315,9 @@ class VisionController:
                         if x11_in is not None:
                             x11_in.scroll(dy, float(cmd["x"]), float(cmd["y"]))
                         else:
-                            await self.hands.act({"op": "scroll", "x": float(cmd["x"]), "y": float(cmd["y"]), "dy": dy})
+                            px = float(cmd["x"]) * self._pt_per_px
+                            py = float(cmd["y"]) * self._pt_per_px
+                            await self.hands.act({"op": "scroll", "x": px, "y": py, "dy": dy})
                         self.acts += 1
                 except Exception as exc:
                     self.logs.append(f"dispatch err: {exc}"[:120])

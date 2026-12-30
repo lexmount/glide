@@ -1086,6 +1086,49 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             rd.close()
             w.close()
 
+    async def test_macos_controller_pt_scaling_click_and_drag(self):
+        import base64
+
+        acts = []
+        img = np.full((600, 1000, 3), 40, dtype=np.uint8)
+        _, enc = cv2.imencode(".jpg", img)
+        img_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+
+        class FakeMacHands:
+            async def call(self, path, payload=None):
+                if path == "/screenshot":
+                    return {"image": img_b64, "width": 1000, "height": 600, "pt_per_px": 1.5}
+                return {"ok": True}
+
+            async def act(self, body):
+                acts.append(body)
+                return {"ok": True}
+
+        class FakeFront:
+            def __init__(self):
+                self.hands = FakeMacHands()
+                self.t_last_act = 0.0
+
+        front = FakeFront()
+        code = (
+            "def control(io):\n"
+            "    io.frame(timeout=1.0)\n"
+            "    io.click(100, 200)\n"
+            "    io.drag([(100, 100), (200, 150)], seconds=0.04)\n"
+            "    io.done('mac ok')\n"
+        )
+        ctrl = controller.VisionController(front, code, "mac scaling test", log=lambda m: None)
+        await asyncio.wait_for(ctrl.run(), timeout=6.0)
+        clicks = [a for a in acts if a.get("op") == "click"]
+        drags = [a for a in acts if a.get("op") == "drag"]
+        self.assertEqual(len(clicks), 1)
+        self.assertAlmostEqual(clicks[0]["x"], 150.0, delta=1.0)
+        self.assertAlmostEqual(clicks[0]["y"], 300.0, delta=1.0)
+        self.assertEqual(len(drags), 1)
+        self.assertAlmostEqual(drags[0]["path"][0][0], 150.0, delta=1.0)
+        self.assertAlmostEqual(drags[0]["path"][-1][0], 300.0, delta=1.0)
+        self.assertAlmostEqual(drags[0]["path"][-1][1], 225.0, delta=1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

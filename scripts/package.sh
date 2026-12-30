@@ -42,7 +42,7 @@ rsync -a --exclude '__pycache__' --exclude '/include' --exclude '/share' --exclu
 # The brain is copied out first: building it in place would leave files in the repository.
 mkdir -p "$STAGE/src"
 rsync -a --exclude '.venv' --exclude '__pycache__' --exclude '*.egg-info' "$ROOT/brain/" "$STAGE/src/"
-uv pip install -q --python "$BUILD/python/$(basename "$FROM")/bin/python3" --target "$LIB/site-packages" "$STAGE/src"
+uv pip install -q --python "$BUILD/python/$(basename "$FROM")/bin/python3" --target "$LIB/site-packages" "$STAGE/src[vision]"
 # Nothing of the Mac it was built on: command line scripts and notes of where things were.
 rm -rf "${LIB:?}/site-packages/bin"
 find "$LIB/site-packages" -name direct_url.json -delete

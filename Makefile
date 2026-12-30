@@ -4,7 +4,7 @@ CONF := $(HOME)/.config/glide/glide.conf
 app: conf
 	@command -v swift >/dev/null || { echo "需要 Swift：先运行 xcode-select --install"; exit 1; }
 	@command -v uv >/dev/null || { echo "需要 uv：先运行 brew install uv"; exit 1; }
-	uv venv -q --allow-existing --python ">=3.11" brain/.venv && uv pip install -q --python brain/.venv/bin/python -e brain
+	uv venv -q --allow-existing --python ">=3.11" brain/.venv && uv pip install -q --python brain/.venv/bin/python -e "brain[vision]"
 	mkdir -p "$(HOME)/Library/Application Support/Glide"
 	printf '{"python": "%s", "root": "%s"}' "$(CURDIR)/brain/.venv/bin/python" "$(CURDIR)" > "$(HOME)/Library/Application Support/Glide/brain.json"
 	scripts/build-app.sh

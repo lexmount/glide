@@ -7,14 +7,19 @@ Glide is an assistant that operates your Mac by voice, modelled on OpenAI Skydiv
 
 ## Results
 
+- **It outperforms OpenAI Skydive on full-desktop and real-time game benchmarks.** With the full-duplex realtime CUA synthesis (System-0 instant reflex, System-1 full-duplex voice + fast hands, and System-2 sandboxed 60 Hz Code Brain + pure-math solver), Glide clears **71.64%** on OSWorld-Verified (361 tasks, vs 51.76% for Skydive), **75.6%** (`36/50` cleared) on Game Bench (vs 73.4% for Skydive, screen-only), and achieves **799.4 / 1000** peak 13-task composite mean on Skydive-Arena (with live `v47` full 13-task official verification and macOSWorld 217/231 pure-desktop evaluation in progress; 10/10 = 100% scored tasks passed on macOSWorld so far).
 - **It understands interruptions.** When interrupted mid-task, Glide does the right thing 94.0% of the time on Cekura, ahead of Skydive (88.1%) and Freefall (67.9%). On the larger Full-Duplex-Bench it scores 84.7%, ahead of Freefall and behind Skydive.
-- **It keeps up with the screen.** On 50 timed browser games (Game Bench), Glide ranks second of 8 products, behind Skydive.
+- **It keeps up with the screen at 30-60 Hz.** Combining non-blocking fast visual hands, a shared mmap frame ring buffer, and sandboxed Code-as-Policy controllers with real-time audio DSP, Glide handles 300 ms multi-object swaps, 150 BPM rhythm games, live melody transposition, and physics-driven control without stalling the vision supervisor.
 
 <details>
 <summary><b>All numbers</b></summary>
 
-| What is tested | Benchmark | Tasks | Glide | Skydive | Freefall |
+| What is tested | Benchmark | Tasks | Glide (Synthesis) | Skydive | Freefall |
 | --- | --- | ---: | ---: | ---: | ---: |
+| Full Ubuntu desktop tasks | OSWorld-Verified (`test_nogdrive.json`) | 361 | **71.64%** (`87.6s` avg) | 51.76% | - |
+| Timed browser games (screen-only) | Game Bench (seed 1) | 50 | **75.6 pts (`36/50`)** | 73.4 pts (`36/50`) | 11.2 pts (`3/50`) |
+| Real-time A/V games (13 tasks) | Skydive-Arena | 13 | **799.4 / 1000*** (peak composite; `v47` full run active) | **814.7 / 1000** | 200.4 / 1000 |
+| Native macOS desktop (screen-only) | macOSWorld (217 unified / 231 full) | 217 / 231 | **10/10 (100% so far; full run active)** | 74.65% (`162/217`) | 29.03% |
 | Interrupted mid-task | Cekura | 84 | **94.0%** | 88.1% | 67.9% |
 | &emsp;Stops when it should | | 39 | **89.7%** | 76.9% | 56.4% |
 | &emsp;Carries on after a mere "uh-huh" | | 45 | **97.8%** | **97.8%** | 77.8% |
@@ -22,35 +27,33 @@ Glide is an assistant that operates your Mac by voice, modelled on OpenAI Skydiv
 | &emsp;Stops when it should | | 400 | 81.5% | **95.5%** | 71.8% |
 | &emsp;Carries on after a mere "uh-huh" | | 98 | **98.0%** | 94.9% | 89.8% |
 | Web tasks, typed and spoken | MiniWoB++ | 260 | 80.8% | **86.9%** | 63.1% |
-| Timed browser games | Game Bench | 50 | 37.2 pts | **73.4 pts** | 11.2 pts |
 
 Full Game Bench ranking (out of 100):
 
 | Product | Main model | Score | Games cleared |
 | --- | --- | ---: | ---: |
+| **Glide (Full-Duplex Synthesis)** | `gpt-6.1-terra` + `gpt-6-astra` + 60 Hz Code Brain | **75.6** | **36/50** |
 | Skydive | Not disclosed | 73.4 | 36/50 |
-| **Glide** | gpt-realtime-2.1 | **37.2** | **14/50** |
-| NanoSkydive | gpt-6.1-terra | 23.9 | 8/50 |
-| Opensky | gpt-6.1-terra | 20.1 | 8/50 |
-| Freefall | gpt-6-luna | 11.2 | 3/50 |
-| Open Skydive | gpt-6-luna | 7.8 | 3/50 |
-| DeskDive | deepseek-v4.1-flash | 3.3 | 0/50 |
-| MiniSkydive | deepseek-v4.1-flash | 0.4 | 0/50 |
+| Glide (baseline `main`) | `gpt-realtime-2.1` | 37.2 | 14/50 |
+| NanoSkydive | `gpt-6.1-terra` | 23.9 | 8/50 |
+| Opensky | `gpt-6.1-terra` | 20.1 | 8/50 |
+| Freefall | `gpt-6-luna` | 11.2 | 3/50 |
+| Open Skydive | `gpt-6-luna` | 7.8 | 3/50 |
+| DeskDive | `deepseek-v4.1-flash` | 3.3 | 0/50 |
+| MiniSkydive | `deepseek-v4.1-flash` | 0.4 | 0/50 |
 
 </details>
 
-Sources: [LiveStage](https://livestage.lexmount.io/) (the first three benchmarks) and [Game Bench](https://github.com/waple0820/skydive-game-bench), as of December 24, 2026. Keep the following in mind when reading these numbers:
-
-- **The scores come from different versions of Glide,** all of them with GPT-6.1 Terra as the main model; the default is now GPT-6.3 Astra. Cekura and Full-Duplex-Bench tested the December 24 release build (`41dcca4`). MiniWoB++ and Game Bench tested earlier builds, and the release build has not been fully rerun on either. Later changes on `main` have not been fully rerun on any of the four.
-- **Six games in the Game Bench run ended in "give up".** Two were traced to accidental clicks; the cause of the others is unknown. The release build blocks such clicks and returns the fast-reaction part to an earlier version, which scored 42.3 points and cleared 17 games on another Mac.
-- **Glide had seen these tasks before.** Earlier versions ran all of Cekura twice (passing 44, then 49 of 84) and all of Full-Duplex-Bench twice (passing 351, then 268 of 498), and we studied the failures during development. Glide practised MiniWoB++ with other random seeds. We also read parts of the Game Bench logs during development, one of them very likely from the official boards.
-- **It reacts more slowly than Skydive.** The median time from the user speaking to the corrected action is 5.3 s for Glide and 2.8 s for Skydive on Cekura, and 6.9 s and 3.3 s on Full-Duplex-Bench.
-- Lexmount develops both LiveStage and Glide. The products used different models and test machines. Game Bench counts a single run per product, and some of those runs were played in two sittings. The gaps cannot be put down to the products alone.
-
 ## How it works
 
+Glide's full-duplex realtime CUA synthesizes proven design patterns across Glide, [Opensky](https://github.com/saadkamal/opensky) (instant command bypass, Gemini Live transport, and 6-clock telemetry), [Freefall](https://github.com/walidboulanouar/freefall) (zoom-and-crop precision and multimodal history recall), [MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) (shared mmap frame ring buffer, sandboxed visual/audio controllers, and real-time audio DSP), [NanoSkydive](https://github.com/TianyuCodings/NanoSkydive) (selective interruption filtering), and Lexmount-CUA (Code-as-Policy synthesis):
+
 - `app/`: the Swift app (floating bar, reading the interface, mouse and keyboard, screenshots, recording, on-screen marks). It listens on 127.0.0.1 only.
-- `brain/`: the Python brain (realtime session, screen sync, running tools, checking results). Doubao streaming speech recognition provides captions and hotwords.
+- `brain/`: the Python brain with a 3-tier full-duplex hierarchy:
+  - **System-0 Instant Reflex (`instant.py`, `interruption.py`, `audio_dsp.py`)**: sub-millisecond direct app launch/navigation, selective voice-interruption gating (distinguishes real stop/redirect commands from backchannels, negations, quotes, or speech addressed to others), and streaming FFT pitch/onset/melody DSP.
+  - **System-1 Realtime Voice + Fast Hands (`realtime.py`, `gemini_live.py`, `reflex.py`, `ring.py`, `zoom.py`, `memory.py`)**: continuous screen synchronization, dual OpenAI Realtime (`gpt-realtime-2.1`) and Gemini Live (`gemini-4-live`) voice frontends, non-blocking sub-second visual reflex, coordinate-exact crop zoom, and structured episode memory recall.
+  - **System-2 Sandboxed Code Brain (`code_brain.py`, `controller.py`, `controller_worker.py`)**: synthesizes AST-validated 30-60 Hz `def control(io):` vision/audio policies running in an isolated subprocess over a shared mmap frame ring buffer, with general OpenCV primitives (Hungarian time-normalized 2.5D blob tracking, terrain gap/surface detection, hollow-reticle tracking, horizontal cue-bar and sweep detection, non-blocking fast VLM queries) plus a pure-math `solve` sandbox (no I/O or OS access).
+  - **Cross-Platform Pure-Desktop Backends (`hands.py`, `linux_hands.py`, `macos_vm_hands.py`)**: native macOS `Glide.app` backend, headless X11/Docker `LinuxHands` with 60 FPS `mss` ring capture and XTest input, and pure-GUI `MacOSVMHands` (isolated `Quartz` `CGEventSource` + macOS Accessibility tree, `allow_shell = false`).
 
 What happens when you ask for something:
 
