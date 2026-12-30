@@ -181,8 +181,13 @@ class LLM:
                     if err.startswith(("thinks aloud", "no JSON")) and self.spec.get("think_extra"):
                         # It has something to work out: let it, where that belongs.
                         body = {**plain, **self.spec["think_extra"], "max_tokens": max(max_tokens, 6000)}
+                    elif err.startswith("cut off: max_output_tokens"):
+                        if "max_output_tokens" in body:
+                            body = {**body, "max_output_tokens": max(int(body["max_output_tokens"]), 4096)}
+                        elif "max_tokens" in body:
+                            body = {**body, "max_tokens": max(int(body["max_tokens"]), 4096)}
                     elif err.startswith(("thinks aloud", "no JSON")):
-                        nudge = "\n\nIMPORTANT: Your previous attempt was not valid JSON. Reply ONLY with a single raw JSON object {\"actions\": [...]}. Do not write prose or markdown."
+                        nudge = "\n\nIMPORTANT: Your previous attempt was not valid JSON. Reply ONLY with a single raw JSON object {\"actions\": [...]}. Do not write prose, XML/DSML tags, or markdown."
                         if "input" in body and body["input"]:
                             inp = [dict(body["input"][0])]
                             c0 = list(inp[0].get("content") or [])

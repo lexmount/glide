@@ -874,27 +874,7 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             rd = ring.SharedFrameReader(p)
             io_obj = controller_worker.IO(rd)
 
-            # 1) io.terrain_gaps: stepped icy banks + floating white cloud at y=440 + stray snowflake in gap
-            ter = np.full((800, 1280, 3), (20, 30, 55), dtype=np.uint8)
-            ter[435:455, 220:320] = (245, 245, 250)      # white cloud ABOVE left bank (must NOT fool surface!)
-            ter[575:695, 50:310] = (170, 225, 245)       # left icy bank, surface y=575
-            ter[570:578, 50:310] = (245, 248, 255)       # left snow top, surface y=570
-            ter[535:695, 480:780] = (170, 225, 245)      # right stepped icy bank, surface y=535
-            ter[530:538, 480:780] = (245, 248, 255)      # right snow top, surface y=530
-            ter[650:690, 360:425] = (235, 240, 250)      # white water reflection inside gap (must NOT create fake bank!)
-            ter[595:622, 345:445] = (170, 225, 245)      # floating mid-gap ice raft (must NOT create fake bank!)
-            ter[550:556, 390:396] = (255, 255, 255)      # stray snowflake in gap (must NOT mark covered!)
-            gaps = io_obj.terrain_gaps(ter, (30, 430, 1250, 695))
-            self.assertEqual(len(gaps), 1)
-            self.assertFalse(gaps[0]["covered"])
-            self.assertAlmostEqual(gaps[0]["y1"], 570, delta=4)
-            self.assertAlmostEqual(gaps[0]["y2"], 530, delta=4)
-            # Draw bright cyan-white sloped bridge across gap -> must now report covered=True!
-            cv2.line(ter, (gaps[0]["x1"], gaps[0]["y1"]), (gaps[0]["x2"], gaps[0]["y2"]), (195, 235, 255), 5)
-            gaps2 = io_obj.terrain_gaps(ter, (30, 430, 1250, 695))
-            self.assertTrue(gaps2[0]["covered"])
-
-            # 2) io.row_sweep: local sparkle ignored, wide horizontal bar detected
+            # 1) io.row_sweep: local sparkle ignored, wide horizontal bar detected
             g0 = np.full((800, 1280), 20, dtype=np.uint8)
             g_spark = g0.copy()
             g_spark[578:585, 400:460] = 200  # small sparkle (<8% width)
@@ -911,44 +891,7 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             hit_dup, _, _ = io_obj.row_sweep(g_bar, g_bar, (212, 575, 1067, 587), col_frac=0.22)
             self.assertTrue(hit_dup)
 
-            # 3) io.ring_cursor: hollow thin cyan ring + green distractor cube must stay locked=False;
-            #    ring turning pure green must report locked=True!
-            rc_img = np.full((800, 1280, 3), 50, dtype=np.uint8)
-            cv2.circle(rc_img, (1040, 465), 11, (60, 220, 240), 2)  # hollow cyan ring
-            rc_img[458:472, 1033:1047] = (40, 200, 60)               # green cube behind cyan ring!
-            # Fixed wrist camera crosshair (still cyan!) on top of a GIANT green cube -> MUST stay locked=False!
-            rc_img[185:225, 1060:1100] = (40, 210, 60)
-            cv2.circle(rc_img, (1080, 205), 16, (60, 225, 245), 3)
-            c1 = io_obj.ring_cursor(rc_img, (925, 435, 1235, 575), lock_box=(1050, 180, 1110, 232))
-            self.assertIsNotNone(c1)
-            self.assertAlmostEqual(c1["x"], 1040, delta=4)
-            self.assertAlmostEqual(c1["y"], 465, delta=4)
-            self.assertFalse(c1["locked"])
-            # Now wrist crosshair turns emerald-green (with teal edge!) on top of a royal-blue cube -> locked=True!
-            rc_img[180:232, 1050:1110] = (30, 80, 220)  # royal-blue cube background!
-            cv2.circle(rc_img, (1080, 205), 16, (40, 235, 130), 3)  # emerald-green H~76 + teal antialiasing!
-            c2 = io_obj.ring_cursor(rc_img, (925, 435, 1235, 575), lock_box=(1050, 180, 1110, 232))
-            self.assertIsNotNone(c2)
-            self.assertTrue(c2["locked"])
-            self.assertFalse(c2["holding"])
-            # Gold/yellow held-item crosshair on top of a GIANT green cube (green_px=4600!) -> MUST track gold crosshair!
-            rc_gold = np.full((800, 1280, 3), 50, dtype=np.uint8)
-            rc_gold[455:477, 1020:1042] = (35, 225, 65)  # green distractor cube on belt!
-            rc_gold[180:232, 1050:1110] = (40, 210, 65)  # giant green cube filling wrist camera!
-            cv2.circle(rc_gold, (1122, 483), 11, (245, 205, 40), 2)
-            cv2.circle(rc_gold, (1080, 205), 16, (245, 205, 40), 3)
-            c3 = io_obj.ring_cursor(rc_gold, (915, 415, 1245, 575), lock_box=(1050, 180, 1110, 232))
-            self.assertIsNotNone(c3)
-            self.assertAlmostEqual(c3["x"], 1122, delta=4)
-            self.assertTrue(c3["holding"])
-            self.assertFalse(c3["locked"])
-            # Explicit holding_hint=True overrides any wrist color ambiguity
-            c4 = io_obj.ring_cursor(rc_gold, (915, 415, 1245, 575), lock_box=(1050, 180, 1110, 232), holding_hint=True)
-            self.assertIsNotNone(c4)
-            self.assertAlmostEqual(c4["x"], 1122, delta=4)
-            self.assertTrue(c4["holding"])
-
-            # 4) io.horizontal_bars: single centered progress bar growing past W//2 MUST stay slot=0!
+            # 2) io.horizontal_bars: single centered progress bar growing past W//2 MUST stay slot=0!
             hb = np.full((800, 1280, 3), 24, dtype=np.uint8)
             hb[202:209, 520:760] = (80, 235, 170)  # centered green bar straddling x=640 (cx=640!)
             bars1 = io_obj.horizontal_bars(hb, (30, 110, 1250, 260))
@@ -1048,43 +991,6 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
         grid = await h.call("/grid", {"cols": 64})
         self.assertEqual(grid["cols"], 64)
         await h.close()
-
-    def test_v47_terrain_hud_immunity_and_merged_gold_cursor(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = str(Path(d) / "frames.bin")
-            w = ring.SharedFrameWriter(p, 1280, 800)
-            w.write(np.full((800, 1280, 3), 24, dtype=np.uint8), 1.0)
-            rd = ring.SharedFrameReader(p)
-            io_obj = controller_worker.IO(rd)
-
-            # 1) Dark circular HUD buttons (Undo/Erase) overlapping bottom of right ice bank
-            #    MUST NOT split the solid bank into a fake gap!
-            ter = np.full((800, 1280, 3), (20, 30, 55), dtype=np.uint8)
-            ter[550:695, 60:360] = (170, 225, 245)       # left solid bank
-            ter[545:553, 60:360] = (245, 248, 255)
-            ter[520:695, 540:1240] = (170, 225, 245)     # wide right solid bank
-            ter[515:523, 540:1240] = (245, 248, 255)
-            cv2.circle(ter, (1085, 678), 38, (45, 50, 75), -1)  # Undo button over y=640..695!
-            cv2.circle(ter, (1185, 678), 38, (45, 50, 75), -1)  # Erase button over y=640..695!
-            gaps = io_obj.terrain_gaps(ter, (30, 340, 1250, 695))
-            self.assertEqual(len(gaps), 1)
-            self.assertAlmostEqual(gaps[0]["w"], 180, delta=6)
-            self.assertFalse(gaps[0]["covered"])
-
-            # 2) Gold crosshair merged with a vertical amber gate (h=50 > max_dim) AND a large
-            #    amber reject chute at the right edge MUST still locate the crosshair cleanly!
-            rc = np.full((800, 1280, 3), 60, dtype=np.uint8)
-            rc[438:488, 947:953] = (210, 165, 55)        # 6x50 vertical yellow gate bar
-            cv2.circle(rc, (956, 452), 9, (245, 205, 40), 2)   # gold crosshair touching gate!
-            rc[434:494, 1205:1245] = (210, 165, 55)      # large right-edge amber chute
-            cur = io_obj.ring_cursor(rc, (915, 415, 1245, 575), lock_box=(1040, 170, 1120, 240), holding_hint=True)
-            self.assertIsNotNone(cur)
-            self.assertTrue(cur["holding"])
-            self.assertAlmostEqual(cur["x"], 954, delta=8)
-            self.assertAlmostEqual(cur["y"], 452, delta=8)
-
-            rd.close()
-            w.close()
 
     async def test_macos_controller_pt_scaling_click_and_drag(self):
         import base64
@@ -1402,8 +1308,46 @@ class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
 
     def test_code_brain_prompt_is_general(self):
         prompt = code_brain.CONTROLLER_SYSTEM
-        for forbidden in ("foley_0", "penguin", "terracotta flowerpot", "kx1=214", 'bins = {"a":', "7-cup"):
+        for forbidden in (
+            "foley_0",
+            "penguin",
+            "terracotta flowerpot",
+            "kx1=214",
+            'bins = {"a":',
+            "7-cup",
+            "terrain_gaps",
+            "ring_cursor",
+        ):
             self.assertNotIn(forbidden, prompt)
+        self.assertFalse(hasattr(controller_worker.IO, "terrain_gaps"))
+        self.assertFalse(hasattr(controller_worker.IO, "ring_cursor"))
+
+    async def test_llm_retry_bumps_max_output_tokens_on_cutoff(self):
+        import os
+        from glide_brain import llm
+
+        os.environ["GLIDE_TEST_DUMMY_KEY"] = "sk-test"
+        client = llm.LLM({
+            "model": "test-model",
+            "base_url": "http://127.0.0.1:1/v1",
+            "api": "responses",
+            "key": "GLIDE_TEST_DUMMY_KEY",
+        })
+        seen_limits = []
+
+        async def fake_stream(body, started):
+            started.set()
+            seen_limits.append(body.get("max_output_tokens"))
+            if len(seen_limits) == 1:
+                return None, {}, "cut off: max_output_tokens", False
+            return {"actions": [{"op": "done"}]}, {}, "", False
+
+        client._stream = fake_stream
+        out = await client.act("sys", "click ok", None, max_tokens=1500)
+        self.assertEqual(out["actions"][0]["op"], "done")
+        self.assertEqual(seen_limits[0], 1500)
+        self.assertGreaterEqual(seen_limits[1], 4096)
+        await client.http.aclose()
 
 
 if __name__ == "__main__":
