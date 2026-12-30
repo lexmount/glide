@@ -10,3 +10,6 @@ __pycache__/
 !glide.conf.example
 .DS_Store
 tests/last_run.log
+win/bin/
+win/obj/
+win/build/

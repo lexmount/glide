@@ -11,6 +11,7 @@ import base64
 import json
 import re
 import sys
+import threading
 import time
 
 from . import config
@@ -50,8 +51,15 @@ async def serve() -> None:
     lexicon = Lexicon()
     agent = Agent(cfg, hands, log, lexicon)
     loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader()
-    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    reader = asyncio.StreamReader(limit=2 ** 20)
+    if config.WINDOWS:  # its event loop cannot wait for the pipe a parent process gives us
+        def pump() -> None:
+            for line in sys.stdin.buffer:
+                loop.call_soon_threadsafe(reader.feed_data, line)
+            loop.call_soon_threadsafe(reader.feed_eof)
+        threading.Thread(target=pump, daemon=True).start()
+    else:
+        await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     running: asyncio.Task | None = None
     utt: Utterance | None = None
     listener: Listener | None = None

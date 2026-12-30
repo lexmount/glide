@@ -83,6 +83,8 @@ OPEN_VERB = re.compile(r"^(?:请|麻烦|帮我|给我)*(?:打开|切到|切换�
 
 
 UNREACHABLE = "网络有问题，连不上模型服务，请检查网络后再试。如果模型服务在内网，还要连上 VPN，并在 系统设置 → 隐私与安全性 → 本地网络 里打开 Glide"
+if config.WINDOWS:  # (it has no such switch)
+    UNREACHABLE = "网络有问题，连不上模型服务，请检查网络后再试。如果模型服务在内网，还要连上 VPN"
 TOO_SLOW = "网络连接太慢，没等到结果，请稍后再试"
 
 
@@ -313,13 +315,13 @@ class RealtimeFront:
                                               max_size=None) as ws:
                     await ws.recv()  # session.created
                     await ws.send(_ev("session.update", session={
-                        "type": "realtime", "instructions": INSTRUCTIONS, "output_modalities": ["text"],
+                        "type": "realtime", "instructions": config.native(INSTRUCTIONS), "output_modalities": ["text"],
                         "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000},
                                             "turn_detection": {"type": "server_vad",
                                                                "silence_duration_ms": int(self.rt.get("silence_ms", 500)),
                                                                "create_response": False,
                                                                "interrupt_response": False}}},
-                        "tools": TOOLS, "tool_choice": "auto", "max_output_tokens": 600,
+                        "tools": json.loads(config.native(json.dumps(TOOLS, ensure_ascii=False))), "tool_choice": "auto", "max_output_tokens": 600,
                         "reasoning": {"effort": self.rt.get("reasoning", "minimal")}}))
                     self._fresh_session()
                     self.ws = ws
@@ -404,7 +406,7 @@ class RealtimeFront:
         text = self.DRIVE_PROMPT
         if not self.cfg["reflex"].get("model"):
             text = "".join(x for x in text.splitlines(True) if not x.startswith('{"type": "reflex"'))
-        return places.reword(text, self.precise.spec)
+        return config.native(places.reword(text, self.precise.spec))
 
     async def _think(self, goal: str, obs: dict | None = None, coming: list[dict] | None = None,
                      into: dict | None = None) -> list[dict]:
@@ -1040,7 +1042,7 @@ class RealtimeFront:
         ok = bool(r.get("ok"))
         if ok and op["op"] == "open" and r.get("pid"):
             self.work_pid = int(r["pid"])
-        elif ok and op["op"] in ("press", "click", "double", "right"):
+        elif ok and (op["op"] in ("press", "click", "double", "right") or config.WINDOWS and "win" in str(op.get("combo", "")).lower().split("+")):
             await self._follow_front()  # a deliberate click may bring another app forward
         self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
         if not ok:
@@ -1589,6 +1591,8 @@ class RealtimeFront:
     def hush(self) -> None:
         if self.voice and self.voice.returncode is None:
             self.voice.terminate()
+        if config.WINDOWS and self.speaking:
+            asyncio.create_task(self.hands.call("/hush"))
 
     async def speak(self, text: str) -> None:
         """Read the reply aloud with macOS say. The microphone is not forwarded
@@ -1600,9 +1604,12 @@ class RealtimeFront:
         self.last_said = text
         self.speaking = True
         try:
-            self.voice = await asyncio.create_subprocess_exec(
-                "/usr/bin/say", "-v", self.rt.get("voice", "Tingting"), "-r", str(self.rt.get("rate", 230)), "--", text[:400])
-            await self.voice.wait()
+            if config.WINDOWS:  # the app has the voices; it answers when the last word is out
+                await self.hands.http.post("/say", json={"text": text[:400]}, timeout=70)
+            else:
+                self.voice = await asyncio.create_subprocess_exec(
+                    "/usr/bin/say", "-v", self.rt.get("voice", "Tingting"), "-r", str(self.rt.get("rate", 230)), "--", text[:400])
+                await self.voice.wait()
             await asyncio.sleep(0.25)  # room echo
         finally:
             self.speaking = False

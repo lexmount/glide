@@ -108,7 +108,17 @@ SETS = {
 
 CONFIG_PATH = Path.home() / ".config" / "glide" / "config.json"
 CONF_PATH = Path.home() / ".config" / "glide" / "glide.conf"
-SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Glide"
+WINDOWS = sys.platform == "win32"
+SUPPORT_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "Glide" if WINDOWS else Path.home() / "Library" / "Application Support" / "Glide"
+
+
+def native(text: str) -> str:
+    """What the models are told, in the words of the system Glide runs on."""
+    if not WINDOWS:
+        return text
+    for a, b in (("这台 Mac", "这台 Windows 电脑"), ("程序坞/启动台", "任务栏/开始菜单"), ("cmd+", "ctrl+")):
+        text = text.replace(a, b)
+    return text
 
 
 def _merge(into: dict, layer: dict, deep: bool = False) -> None:
@@ -124,7 +134,7 @@ def _merge(into: dict, layer: dict, deep: bool = False) -> None:
 
 def _read(path: Path) -> dict:
     try:
-        return (tomllib.loads if path.suffix == ".conf" else json.loads)(path.read_text())
+        return (tomllib.loads if path.suffix == ".conf" else json.loads)(path.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise ValueError(f"{path.name}: {exc}") from exc
 

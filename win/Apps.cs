@@ -1,0 +1,50 @@
+using System.Diagnostics;
+using static Glide.Native;
+
+namespace Glide;
+
+/// Apps as the Start menu lists them, store apps included.
+static class Apps
+{
+    static Dictionary<string, string>? ids;
+    public static Dictionary<string, string> Installed()
+    {
+        if (ids != null) return ids; var d = new Dictionary<string, string>(StringComparer.CurrentCultureIgnoreCase);
+        Input.Sta(() => { dynamic sh = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application")!)!; foreach (dynamic i in sh.NameSpace("shell:AppsFolder").Items()) d.TryAdd((string)i.Name, (string)i.Path); });
+        return ids = d;
+    }
+    static List<nint> Wins() => AllWindows().Where(h => Shown(h) && Pid(h) != Environment.ProcessId && Title(h) != "" && Frame(h) is { Width: > 150, Height: > 80 } && Class(h) is not ("Progman" or "WorkerW" or "Shell_TrayWnd")).ToList();
+    public static List<string> Running() => Wins().Select(Ui.AppName).Distinct().ToList();
+
+    static bool Front(nint h)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            if (IsIconic(h)) ShowWindow(h, 9);
+            SetForegroundWindow(h); Thread.Sleep(150); if (GetForegroundWindow() == h) return true;
+            Input.Press("esc"); // an input event of ours is what lets a background process change the front window
+        }
+        return false;
+    }
+
+    public static string? Open(string name)
+    {
+        bool Same(string n) => n.Equals(name, StringComparison.CurrentCultureIgnoreCase);
+        var min = AllWindows().Where(h => IsWindowVisible(h) && Title(h) != "").ToList();
+        var app = Installed().Keys.FirstOrDefault(Same) ?? Installed().Keys.Where(n => n.Contains(name, StringComparison.CurrentCultureIgnoreCase)).MinBy(n => n.Length);
+        var run = min.FirstOrDefault(h => Class(h) is not ("Progman" or "WorkerW" or "Shell_TrayWnd") && (Same(Ui.AppName(h)) || app != null && Ui.AppName(h).Equals(app, StringComparison.CurrentCultureIgnoreCase)));
+        if (run != 0) return Front(run) ? null : $"{name} did not come to the front";
+        if (app == null) return $"no app named {name}";
+        var before = GetForegroundWindow(); Process.Start(new ProcessStartInfo("explorer.exe", "shell:AppsFolder\\" + Installed()[app]) { UseShellExecute = true });
+        for (int i = 0; i < 80; i++) { Thread.Sleep(100); var h = GetForegroundWindow(); if (h != before && h != 0 && Title(h) != "") { Thread.Sleep(400); return null; } }
+        return null;  // launched; it may come to the front a little later
+    }
+
+    /// The app's front window as an image on the clipboard.
+    public static string? Copy(string name)
+    {
+        var h = Wins().FirstOrDefault(w => Ui.AppName(w).Contains(name, StringComparison.CurrentCultureIgnoreCase) || Title(w).Contains(name, StringComparison.CurrentCultureIgnoreCase)); if (h == 0) return $"no window of {name}";
+        if (GetForegroundWindow() != h) { var back = GetForegroundWindow(); Front(h); Thread.Sleep(250); var f = Frame(h); Input.Sta(() => Clipboard.SetImage(Shot.Grab(f))); if (back != 0) SetForegroundWindow(back); return null; }
+        Input.Sta(() => Clipboard.SetImage(Shot.Grab(Frame(h)))); return null;
+    }
+}
