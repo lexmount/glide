@@ -387,7 +387,7 @@ class IO:
                 })
             return out
 
-        preds = [(tr["x"] + tr.get("vx", 0.0), tr["y"] + tr.get("vy", 0.0)) for tr in tracks]
+        preds = [(tr["x"] + tr.get("vx", 0.0) * 0.85, tr["y"] + tr.get("vy", 0.0) * 0.45) for tr in tracks]
         # When fewer blobs are detected than active tracks, omit merged/occluded blobs (either
         # oversized OR lying within overlap range of >=2 predicted tracks, which catches 1.0x
         # full 2D occlusion!) so crossing tracks coast smoothly by constant velocity without flipping IDs.
@@ -471,10 +471,11 @@ class IO:
                 })
             elif tr.get("missed", 0) + 1 <= max_missed:
                 m_next = tr.get("missed", 0) + 1
-                damp = 0.98 if m_next <= 6 else 0.88
-                nvx, nvy = tr.get("vx", 0.0) * damp, tr.get("vy", 0.0) * damp
+                damp_x = 0.96 if m_next <= 6 else 0.86
+                damp_y = 0.55 if m_next <= 6 else 0.40
+                nvx, nvy = tr.get("vx", 0.0) * damp_x, tr.get("vy", 0.0) * damp_y
                 nx = max(0.0, min(float(self.W - 1), tr["x"] + tr.get("vx", 0.0)))
-                ny = max(0.0, min(float(self.H - 1), tr["y"] + tr.get("vy", 0.0)))
+                ny = max(0.0, min(float(self.H - 1), tr["y"] + nvy))
                 vx_s, vy_s = nvx / dt, nvy / dt
                 next_tracks.append({
                     **tr, "x": nx, "y": ny, "vx": nvx, "vy": nvy,
@@ -827,10 +828,16 @@ class IO:
             if (b - a) >= int(min_bank_w)
         ]
 
-        def _surface(sx: int) -> int:
+        def _surface_at(sx: int) -> int:
             u = max(0, min(rw - 1, sx - x0))
             lo_u, hi_u = max(0, u - 5), min(rw, u + 6)
-            row_solid = np.mean(ground[:, lo_u:hi_u], axis=1) > 0.45
+            # Scan bottom-up on the icy/colored body (immune to white characters/igloos standing on top!),
+            # falling back to full ground only if the bank is pure white snow.
+            row_solid = np.mean(ice[:, lo_u:hi_u], axis=1) > 0.40
+            crust_off = 5
+            if not np.any(row_solid):
+                row_solid = np.mean(ground[:, lo_u:hi_u], axis=1) > 0.45
+                crust_off = 0
             solid_rows = np.flatnonzero(row_solid)
             if not len(solid_rows):
                 return int(y0 + rh * 0.60)
@@ -846,7 +853,16 @@ class IO:
                     if air >= 8:
                         break
                 r -= 1
-            return int(y0 + last_solid)
+            return max(y0, int(y0 + last_solid - crust_off))
+
+        def _bank_surface(b_left: int, b_right: int, near_right: bool) -> int:
+            span = max(1, b_right - b_left)
+            offs = (12, 26, 40) if span >= 55 else (min(12, span // 2),)
+            samples = [
+                _surface_at(max(b_left + 4, b_right - o) if near_right else min(b_right - 4, b_left + o))
+                for o in offs
+            ]
+            return int(round(float(np.median(samples))))
 
         out: list[dict] = []
         for left, right in zip(banks, banks[1:]):
@@ -855,8 +871,8 @@ class IO:
                 continue
             a = max(x0, left[1] - 14)
             b = min(x1 - 1, right[0] + 14)
-            ya = _surface(max(left[0] + 4, left[1] - 18))
-            yb = _surface(min(right[1] - 4, right[0] + 18))
+            ya = _bank_surface(left[0], left[1], near_right=True)
+            yb = _bank_surface(right[0], right[1], near_right=False)
             xs = np.arange(a + 14, b - 13, dtype=int)
             if len(xs) >= 6:
                 ys = np.interp(xs, [a, b], [ya, yb]).astype(int)
