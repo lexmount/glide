@@ -104,7 +104,7 @@ You can speak or type in English or Chinese. The app's own menus, buttons and st
 | Double-tap right Option | Always listening, on or off. Just speak; speaking interrupts whatever Glide is doing. It hears everybody in the room, so it is for quiet places, and it pauses by itself when nothing was asked for two minutes (`realtime.listen_idle_s`) |
 | Double-tap Esc | Stop the current task |
 | Text field in the bar | Type a task and press Return. Focus goes back to the app you were in |
-| Buttons in the bar | Talk or pause listening, expand the steps and result, or open the "⋯" menu for always listening, settings, permissions, hiding the bar or quitting |
+| Buttons in the bar | Talk or pause listening, expand the steps and result, or open the "⋯" menu for always listening, settings, permissions, hiding the bar (open Glide again to bring it back) or quitting |
 | Settings: the item marked ⌘, in the ◉ menu, or the first one in the "⋯" menu | See which features are on, which keys are missing and which permissions are granted; switch the set of models |
 
 While Glide is listening, "stop" or "never mind" ends the task. "No, change that to…" redoes it with the steps so far in mind. After a mere "uh-huh" or "okay", or speech not meant for it, Glide pauses briefly and carries on.

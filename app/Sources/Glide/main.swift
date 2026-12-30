@@ -335,6 +335,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func showBar() { overlay.setVisible(true) }
 
+    /// Opened again while it runs: the way back to a hidden bar when ◉ cannot be
+    /// found (a full menu bar, a notch, turned off in System Settings).
+    func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        showBar()
+        return false
+    }
+
     func stopListening() {
         listening = false
         mic.stop()

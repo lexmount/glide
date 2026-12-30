@@ -501,7 +501,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
             m.addItem(l)
             m.addItem(.separator())
         }
-        for (title, sel) in [("设置…", #selector(menuSettings)), ("权限…", #selector(menuPerms)), ("隐藏浮条（菜单栏 ◉ 可再打开）", #selector(menuHide))] {
+        for (title, sel) in [("设置…", #selector(menuSettings)), ("权限…", #selector(menuPerms)), ("隐藏浮条（再打开一次 Glide 就回来）", #selector(menuHide))] {
             let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
             i.target = self
             m.addItem(i)
