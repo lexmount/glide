@@ -69,11 +69,12 @@ sealed class Bar : Window
         card.Background = dark; card.BorderBrush = edge; card.BorderThickness = new(0.8); card.Child = new ScrollViewer { MaxHeight = 260, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = cardText };
         Content = new StackPanel { Margin = new(10), Children = { pill, card } };
 
-        pill.MouseLeftButtonDown += (_, e) => { if (e.OriginalSource is not TextBox) try { DragMove(); Save(); } catch (InvalidOperationException) { } };
+        pill.MouseLeftButtonDown += (_, e) => { if (e.OriginalSource is not TextBox) try { DragMove(); raised = 0; Save(); } catch (InvalidOperationException) { } };
         input.TextChanged += (_, _) => hint.Visibility = input.Text == "" ? Visibility.Visible : Visibility.Hidden;
         input.PreviewKeyDown += (_, e) => { if (e.Key == Key.Return) { e.Handled = true; Submit(); } else if (e.Key == Key.Escape) { input.Text = ""; GiveBack(); } };
         input.PreviewMouseLeftButtonDown += (_, _) => { Remember(); if (!IsActive) Activate(); input.Focus(); };
         chip.Click += (_, _) => { open = !open; if (open && back.IsEnabled) { back.Stop(); back.Interval = TimeSpan.FromSeconds(20); back.Start(); } Render(); };
+        SizeChanged += (_, _) => Fit();
         mic.Click += (_, _) => OnMic(); more.Click += (_, _) => Menu();
         back.Tick += (_, _) => { back.Stop(); state = "idle"; text = ""; steps = []; open = false; Render(); };
         calm.Tick += (_, _) => { calm.Stop(); if (state is "done" or "error" or "stopped") { state = "idle"; Render(); } };
@@ -90,6 +91,14 @@ sealed class Bar : Window
     [DllImport("user32")] static extern nint GetWindowLongPtrW(nint h, int i);
     [DllImport("user32")] static extern nint SetWindowLongPtrW(nint h, int i, nint v);
     [DllImport("user32")] public static extern bool SetWindowDisplayAffinity(nint h, uint a);
+
+    double raised;
+    /// Near the bottom of a screen the bar moves up while its card is open.
+    void Fit()
+    {
+        var h = new WindowInteropHelper(this).Handle; if (h == 0) return; double top = Top + raised, k = VisualTreeHelper.GetDpi(this).DpiScaleY;
+        double floor = System.Windows.Forms.Screen.FromHandle(h).WorkingArea.Bottom / k; raised = open ? Math.Max(0, top + ActualHeight - 6 - floor) : 0; Top = top - raised;
+    }
 
     static string Place => System.IO.Path.Combine(App.Dir, "bar.txt");
     void Save() { try { System.IO.File.WriteAllText(Place, FormattableString.Invariant($"{Left} {Top}")); } catch (IOException) { } }

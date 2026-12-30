@@ -142,6 +142,7 @@ sealed class App : Application
             var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new(0, 16, 0, 0) }; var a = new Button { Content = "打开配置文件", Padding = new(12, 5, 12, 5) }; a.Click += (_, _) => OpenConf(conf); var r = new Button { Content = "重新载入", Padding = new(12, 5, 12, 5), Margin = new(10, 0, 0, 0) }; r.Click += (_, _) => Restart("配置已重新载入"); row.Children.Add(a); row.Children.Add(r); p.Children.Add(row);
         }
         settings = new() { Title = "Glide 设置", Width = 520, SizeToContent = SizeToContent.Height, MaxHeight = SystemParameters.WorkArea.Height - 20, ResizeMode = ResizeMode.NoResize, WindowStartupLocation = WindowStartupLocation.CenterScreen, FontFamily = new("Segoe UI, Microsoft YaHei UI"), Content = new ScrollViewer { Content = p, VerticalScrollBarVisibility = ScrollBarVisibility.Auto } };
+        settings.PreviewKeyDown += (s, e) => { if (e.Key == System.Windows.Input.Key.Escape) ((Window)s!).Close(); };
         settings.Closed += (_, _) => settings = null; settings.Show(); settings.Activate();
     }
     static void OpenConf(string f)

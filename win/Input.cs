@@ -20,6 +20,9 @@ static class Input
             data = (uint)data, flags = flags | 0x8000 | 0x4000 | 0x0001, extra = Tag } });
     }
 
+    /// An event that does nothing. Windows lets only the process with the latest input change the front window.
+    public static void Nudge() => Send(new INPUT { type = 0, m = new MOUSE { extra = Tag } });
+
     public static Point Where() { GetCursorPos(out var p); return new(p.X, p.Y); }
 
     public static void Glide(Point to)

@@ -21,8 +21,7 @@ static class Apps
         for (int i = 0; i < 4; i++)
         {
             if (IsIconic(h)) ShowWindow(h, 9);
-            SetForegroundWindow(h); Thread.Sleep(150); if (GetForegroundWindow() == h) return true;
-            Input.Press("esc"); // an input event of ours is what lets a background process change the front window
+            Input.Nudge(); SetForegroundWindow(h); Thread.Sleep(150); if (GetForegroundWindow() == h) return true;
         }
         return false;
     }
@@ -44,7 +43,7 @@ static class Apps
     public static string? Copy(string name)
     {
         var h = Wins().FirstOrDefault(w => Ui.AppName(w).Contains(name, StringComparison.CurrentCultureIgnoreCase) || Title(w).Contains(name, StringComparison.CurrentCultureIgnoreCase)); if (h == 0) return $"no window of {name}";
-        if (GetForegroundWindow() != h) { var back = GetForegroundWindow(); Front(h); Thread.Sleep(250); var f = Frame(h); Input.Sta(() => Clipboard.SetImage(Shot.Grab(f))); if (back != 0) SetForegroundWindow(back); return null; }
+        if (GetForegroundWindow() != h) { var back = GetForegroundWindow(); Front(h); Thread.Sleep(250); var f = Frame(h); Input.Sta(() => Clipboard.SetImage(Shot.Grab(f))); if (back != 0) Front(back); return null; }
         Input.Sta(() => Clipboard.SetImage(Shot.Grab(Frame(h)))); return null;
     }
 }

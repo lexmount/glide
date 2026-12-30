@@ -134,7 +134,7 @@ def _merge(into: dict, layer: dict, deep: bool = False) -> None:
 
 def _read(path: Path) -> dict:
     try:
-        return (tomllib.loads if path.suffix == ".conf" else json.loads)(path.read_text(encoding="utf-8"))
+        return (tomllib.loads if path.suffix == ".conf" else json.loads)(path.read_text(encoding="utf-8-sig"))  # Windows editors may put a mark in front
     except ValueError as exc:
         raise ValueError(f"{path.name}: {exc}") from exc
 
@@ -270,7 +270,7 @@ def why_off(cfg: dict, what: str) -> str:
     gone = cfg.get("off", {}).get(what)
     if not gone:
         return ""
-    why = "这个安装包没有配好" if managed() else f"没有配置 {'、'.join(gone)}（菜单栏 ◉ → 设置）"
+    why = "这个安装包没有配好" if managed() else f"没有配置 {'、'.join(gone)}（{'浮条 ⋯' if WINDOWS else '菜单栏 ◉'} → 设置）"
     if what == "tasks":
         return f"还不能做任务：{why}"
     return f"语音用不了：{why}" + ("" if "tasks" in cfg["off"] else "。可以照常打字")
