@@ -236,7 +236,7 @@ With a Developer ID certificate the image is signed and notarized (`scripts/rele
 
 `make test` checks settings, coordinates and turn-taking without a model or a Mac desktop.
 
-`brain/.venv/bin/python tests/scenarios.py [name ...]` runs end-to-end scenarios on the real desktop from typed commands. It really operates the computer, so leave the mouse and keyboard alone while it runs. Results and timings are printed at the end, and the full log is in `tests/last_run.log`. The Lark scenarios send messages only to your own chat (the signed-in account). Do not add scenarios that type into a terminal: on a development machine, the frontmost terminal may be running your coding agent. Each scenario switches to Finder before it starts.
+`brain/.venv/bin/python tests/scenarios.py [name ...]` runs end-to-end scenarios on the real desktop from typed commands. It really operates the computer, so leave the mouse and keyboard alone while it runs. Results and timings are printed at the end, and the full log is in `tests/last_run.log`. The Lark scenarios send messages only to your own chat, whose name you give in `GLIDE_TEST_ME`; without it they are left out. Do not add scenarios that type into a terminal: on a development machine, the frontmost terminal may be running your coding agent. Each scenario switches to Finder before it starts.
 
 ## Safety
 
