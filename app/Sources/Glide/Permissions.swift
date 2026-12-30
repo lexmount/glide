@@ -15,8 +15,26 @@ enum Permissions {
         return text as String
     }
 
+    /// Opened from the disk image, or from Downloads without having been moved: macOS
+    /// then runs a read-only copy, which is gone (and its place with it) after a while.
+    static var misplaced: Bool {
+        var s = statfs()
+        return statfs(Bundle.main.bundlePath, &s) == 0 && s.f_flags & UInt32(MNT_RDONLY) != 0
+    }
+
+    /// Whether macOS is asking for a permission right now, with its button to the switch.
+    static var systemIsAsking: Bool {
+        let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        return Set(all.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t }).contains { pid in
+            var path = [CChar](repeating: 0, count: 4096)
+            return proc_pidpath(pid, &path, UInt32(path.count)) > 0 && String(cString: path).hasSuffix("/universalAccessAuthWarn")
+        }
+    }
+
     /// Forget what was granted to an earlier Glide, for what this one lacks, so
-    /// that macOS asks afresh. Granting is still up to the user.
+    /// that macOS asks afresh. Granting is still up to the user. A process that has
+    /// asked already must not go on after this: when it asks again, macOS stays
+    /// silent and Glide is not on the list in System Settings any more.
     static func forgetStale(ax: Bool, screen: Bool) {
         guard let id = Bundle.main.bundleIdentifier else { return }
         for (service, granted) in [("Accessibility", ax), ("ScreenCapture", screen)] where !granted {

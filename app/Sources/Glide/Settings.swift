@@ -52,10 +52,20 @@ final class SettingsModel: ObservableObject {
     var onAsk: (Permission) -> Void = { _ in }
     var screenTurnedOn = false  // since this process started, which itself is not told
     @Published var reopening = false
+    @Published var asking: Permission?  // its switch is being looked for in System Settings
+    @Published var misplaced = false
+
+    /// The permissions this Glide can use, in the order they are asked for.
+    var steps: [(Permission, Bool)] {
+        [(.ax, ax), (.screen, screen)] + (setup.voiceOff.isEmpty ? [(.mic, mic)] : [])
+    }
+    /// The one to give now.
+    var step: Permission? { steps.first { !$0.1 }?.0 }
 
     func look() {
         let now = (AXIsProcessTrusted(), screenTurnedOn || CGPreflightScreenCaptureAccess(), AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
         if now != (ax, screen, mic) { (ax, screen, mic) = now }
+        if let a = asking, a != step { asking = nil }
     }
 }
 

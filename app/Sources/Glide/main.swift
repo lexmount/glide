@@ -760,13 +760,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openPermissions() { permissions.show() }
 
-    /// At the start: the card if something is missing, or if it was open before
-    /// Glide opened itself again.
+    /// At the start: the card if something is missing, or until the user has been
+    /// through it once (macOS may open Glide again in the middle).
     func startPermissions() {
         let d = UserDefaults.standard, again = Date().timeIntervalSince1970 - d.double(forKey: "glide.reopened") < 20
-        Permissions.forgetOtherSigner(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess())
-        if !mayWork || again { openPermissions() }
-        if !mayWork && !again { awaitPermissions() }  // (opening once more did not help: not in circles)
+        let cleared = d.bool(forKey: "glide.permissions.cleared")  // by "重新授权", just now
+        d.removeObject(forKey: "glide.permissions.cleared")
+        permissions.onClosed = { d.set(true, forKey: "glide.permissions.seen") }
+        if !Permissions.misplaced { Permissions.forgetOtherSigner(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess()) }
+        settings.model.look()
+        if !mayWork || again || settings.model.step != nil && !d.bool(forKey: "glide.permissions.seen") { openPermissions() }
+        if !mayWork && (!again || cleared) { awaitPermissions() }  // (opening once more did not help: not in circles)
+        if cleared, let p = settings.model.step { permissions.ask(p) }
     }
 
     /// Both permissions only work fully in a process started with them: when the
@@ -793,10 +798,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { try? p.run(); self.quit() }
     }
 
+    /// Start over with what is missing. Only a new process can ask macOS again.
     func resetPerms() {
         Permissions.forgetStale(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess())
-        permissions.forget()
-        for p in [Permission.ax, .screen] where p == .ax ? !AXIsProcessTrusted() : !CGPreflightScreenCaptureAccess() { permissions.ask(p) }
+        UserDefaults.standard.set(true, forKey: "glide.permissions.cleared")
+        reopen()
     }
 
     /// Whether the microphone may be used; if not, ask for it or show where to.
