@@ -93,9 +93,10 @@ _SEED_FAST = {"provider": "volcano", "model": "doubao-seed-2-0-lite-260428", "ex
 _SEED = {"provider": "volcano", "model": "doubao-seed-2-1-pro-260628", "extra": {"thinking": {"type": "disabled"}},
          "api": "chat", "coords": "point", "think_extra": {"thinking": {"type": "enabled"}}}
 
-# Doubao Seed-Realtime (duplex.py): hears, sees and talks at the same time.
-_SEED_LIVE = {"kind": "seed", "url": "wss://openspeech.bytedance.com/api/v3/realtime", "key": "DOUBAO_VOICE_API_KEY",
-              "model": "1.3.0.0", "voice": "zh_female_vv_jupiter_bigtts"}
+# Doubao Seeduplex (duplex.py): hears and talks at the same time. It is another service of the
+# same app as speech recognition. `app_key` is the same for everyone, from the documentation.
+_SEED_LIVE = {"kind": "seed", "url": "wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue", "key": "",
+              "resource": "volc.speech.dialog", "app_key": "PlgvMymc7f3tQnJ6", "model": "1.2.6.1", "voice": "zh_female_vv_jupiter_bigtts"}
 
 ROLES = ("planner", "vision", "precise", "reflex")
 
@@ -199,9 +200,8 @@ def needs(cfg: dict) -> dict[str, list[str]]:
     out = {role: [cfg[role]["key"]] for role in ROLES}
     out["asr"] = [cfg["asr"]["app_id_key"], cfg["asr"]["token_key"]]
     if cfg["realtime"].get("enabled") and cfg["realtime"].get("model"):
-        out["realtime"] = [cfg["realtime"]["key"]]
-        if cfg["realtime"].get("kind") == "seed":
-            del out["asr"]  # it writes down itself what it hears
+        if cfg["realtime"].get("kind") != "seed":  # (that one has the keys of speech recognition)
+            out["realtime"] = [cfg["realtime"]["key"]]
     return out
 
 
@@ -220,10 +220,7 @@ def fit(cfg: dict) -> dict:
         cfg["judge_s"] = 4  # GPT-6 Luna judges what was said as well, but takes 2 s instead of 0.7
     worker = "precise" if cfg["realtime"].get("enabled") else "planner"  # (without the front, the planner does the tasks)
     off = {"tasks": [] if worker in instead else lack[worker]}
-    ears = lack["asr"] if "asr" in lack else lack["realtime"]
-    if "asr" not in lack and ears and all(map(has, (cfg["asr"]["app_id_key"], cfg["asr"]["token_key"]))):
-        ears = []  # speech recognition can do the listening
-    off["voice"] = [*ears, *(k for k in off["tasks"] if k not in ears)]
+    off["voice"] = [*lack["asr"], *(k for k in off["tasks"] if k not in lack["asr"])]
     off["fast"] = lack["reflex"]
     cfg["off"] = {k: v for k, v in off.items() if v}
     deaf = lack.get("realtime")

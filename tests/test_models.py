@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "brain"))
-from glide_brain import asr, captions, config, line, llm, places, realtime  # noqa: E402
+from glide_brain import asr, captions, config, duplex, line, llm, places, realtime  # noqa: E402
 from glide_brain.agent import fmt_obs  # noqa: E402
 from glide_brain.llm import LLM, parse_json  # noqa: E402
 from glide_brain.realtime import UNREACHABLE, RealtimeFront  # noqa: E402
@@ -151,18 +151,15 @@ class Fit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((cfg["realtime"]["model"], self.states(cfg)), ("", "+~-++"))
 
     def test_full_duplex(self):
-        live = "DOUBAO_VOICE_API_KEY"
-        for models, keys in (("doubao", (ARK, live)), ("doubao-gpt", (GPT, QWEN, live))):
-            cfg = self.fit(models, *keys)  # speech recognition is not needed
-            self.assertEqual((cfg["off"], self.states(cfg), cfg["realtime"]["model"]), ({}, "++++", "1.3.0.0"), models)
-        self.assertEqual(self.fit("doubao", ARK)["off"], {"voice": [live]})
-        cfg = self.fit("doubao", ARK, *ASR)  # speech recognition listens instead
-        self.assertEqual((cfg["off"], cfg["realtime"]["model"], self.states(cfg)[:2]), ({}, "", "+~"))
+        for models, keys in (("doubao", (ARK, *ASR)), ("doubao-gpt", (GPT, QWEN, *ASR))):
+            cfg = self.fit(models, *keys)
+            self.assertEqual((cfg["off"], self.states(cfg), cfg["realtime"]["model"]), ({}, "++++", "1.2.6.1"), models)
+        self.assertEqual(self.fit("doubao", ARK)["off"], {"voice": [*ASR]})
 
     def test_a_package_shows_nothing_of_its_keys(self):
         about = self.fit("openai", GPT, QWEN, *ASR, packaged=True)["setup"]
         self.assertEqual((about["managed"], about["keys"], about["features"], about["conf"]), (True, [], [], ""))
-        self.assertEqual([s["name"] for s in about["sets"]], ["openai"])  # the others have no keys in it
+        self.assertEqual([s["name"] for s in about["sets"]], ["openai", "doubao-gpt"])  # the others have no keys in it
         self.assertNotIn("API_KEY", json.dumps(about))
 
     async def test_what_the_user_sees_and_the_model_is_told(self):
@@ -568,10 +565,10 @@ class Hands:
 
 
 class Seed:
-    """Behaves as the documentation says Seed-Realtime does; `script` tells what it answers to a sentence."""
+    """Behaves as Seeduplex was seen to; `hears` is a sentence of the user and what comes of it."""
 
     def __init__(self):
-        self.got, self.conns, self.said, self.live = [], 0, [], None
+        self.got, self.conns, self.said, self.yes, self.live = [], 0, [], [], None
 
     async def start(self):
         import websockets
@@ -599,7 +596,7 @@ class Seed:
             e = json.loads(raw)
             self.got.append(e)
             if e["type"] == "speech_text_buffer.commit":
-                self.said.append(e["text"])
+                (self.yes if e["text"] in duplex.YES else self.said).append(e["text"])
                 await ws.send(json.dumps({"type": "response.output_audio.delta", "delta": "AAAA"}))
                 await ws.send(json.dumps({"type": "response.output_audio.done"}))
             if e["type"] == "session.close":
@@ -608,7 +605,7 @@ class Seed:
     async def hears(self, text, call=None, reply="", wait=0.05):
         a = "conversation.item.input_audio_transcription."
         await self.live.send(json.dumps({"type": a + "started"}))
-        for c in (text[:2], text[2:]):
+        for c in dict.fromkeys((text[:2], text)):  # the whole sentence so far each time
             if c:
                 await self.live.send(json.dumps({"type": a + "delta", "delta": c}))
                 await asyncio.sleep(0.01)
@@ -641,6 +638,13 @@ class Duplex(unittest.IsolatedAsyncioTestCase):
         self.h.call = call
         self.f = captions.front(cfg, self.h, self.log.append)
         self.assertEqual(type(self.f).__name__, "DuplexFront")
+        self.kind = "command"
+
+        async def judge(*a):
+            return self.kind
+        p = mock.patch.object(duplex, "intent", judge)
+        p.start()
+        self.addCleanup(p.stop)
 
         async def drive(goal, turn0, first=None):
             self.drives.append((goal, self.f.request))
@@ -674,13 +678,54 @@ class Duplex(unittest.IsolatedAsyncioTestCase):
         await self.on()
         await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
         await asyncio.sleep(0.15)
+        self.assertEqual(self.s.yes, ["好，我来。"])
         out = [e for e in self.s.got if e["type"] == "conversation.item.create"]
         self.assertEqual((out[0]["items"][0]["call_id"], out[0]["items"][0]["role"]), ("c1", "tool"))
         self.assertEqual(self.s.said, [])  # not done yet
         await asyncio.sleep(0.6)
         self.assertEqual((self.drives, self.s.said), ([("写一首诗", "写一首诗")], ["好了"]))
         self.assertIn(("/play", {"pcm": "AAAA"}), self.calls)
-        self.assertIn("input_image_buffer.append" if (self.f.obs.get("screenshot")) else "session.create", self.s.types())
+        self.assertEqual(self.s.conns, 1)
+        self.assertIn("写一首诗 → 好了", [e for e in self.s.got if e["type"] == "session.update"][-1]["session"]["instructions"])
+
+    async def test_a_start_without_words_stops_nothing(self):
+        await self.on()
+        await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
+        await asyncio.sleep(0.1)
+        await self.s.live.send(json.dumps({"type": "conversation.item.input_audio_transcription.started"}))
+        await asyncio.sleep(0.6)
+        self.assertEqual((len(self.drives), self.s.said), (1, ["好了"]))
+
+    async def test_the_caption_is_the_sentence(self):
+        await self.on()
+        with mock.patch.object(self.h, "status") as st:
+            await self.s.hears("帮我写一首诗")
+        heard = [c.args[1] for c in st.call_args_list if c.args[0] == "listening"]
+        self.assertEqual(heard[-1], "帮我写一首诗")
+
+    async def test_what_is_said_to_somebody_else_is_not_done(self):
+        await self.on()
+        await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
+        await asyncio.sleep(0.1)
+        self.kind = "chat"
+        await self.s.hears("老张，合同发我一下", ("do", {"task": "把合同发给老张"}))
+        await asyncio.sleep(0.8)
+        self.assertEqual([d[1] for d in self.drives], ["写一首诗", "写一首诗"])  # it carries on with the first
+        self.assertEqual(len(self.s.yes), 1)
+
+    async def test_the_same_call_once_more_is_not_a_new_task(self):
+        await self.on()
+        await self.s.hears("写一首诗", ("do", {"task": "写一首诗"}))
+        await self.s.live.send(json.dumps({"type": "response.function_call_arguments.done", "items": [
+            {"call_id": "c2", "name": "do", "arguments": '{"task": "在备忘录里写一首诗"}'}]}))
+        await asyncio.sleep(0.7)
+        self.assertEqual((len(self.drives), len(self.s.yes), self.s.said), (1, 1, ["好了"]))
+        self.assertEqual({e["items"][0].get("call_id") for e in self.s.got if e["type"] == "conversation.item.create"}, {"c1", "c2"})
+
+    async def test_a_task_typed_with_no_session_is_told_in_one_of_its_own(self):
+        self.f.submit("写一首诗")
+        await asyncio.sleep(0.9)
+        self.assertEqual((self.s.conns, self.s.said, self.f.line_ws), (1, ["好了"], None))
 
     async def test_a_question_in_the_middle_is_answered_and_the_task_goes_on(self):
         await self.on()
@@ -718,8 +763,7 @@ class Duplex(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             self.f.sounds.put_nowait("AAAA")
         self.calls.clear()
-        await self.s.live.send(json.dumps({"type": "response.canceled"}))
-        await asyncio.sleep(0.1)
+        await self.s.hears("等一下，我想问")
         self.assertEqual(self.calls[-1][0], "/quiet")
         self.assertEqual(self.f.sounds.qsize(), 0)
 
@@ -803,7 +847,7 @@ class Duplex(unittest.IsolatedAsyncioTestCase):
             await send(type="response.function_call_arguments.done", items=[
                 {"call_id": "c", "name": "do", "arguments": '{"task": "写一首诗"}'}])
             await asyncio.sleep(0.05)
-            await send(type=a + "delta", delta="诗")
+            await send(type=a + "delta", delta="写一首诗")
             await send(type=a + "completed", transcript=final)
             await asyncio.sleep(1.2)
             self.assertEqual([d[1] for d in self.drives], ["写一首诗"])

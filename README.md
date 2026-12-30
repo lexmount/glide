@@ -135,7 +135,6 @@ A missing key only takes its own feature away. Settings shows what is on and whi
 | Alibaba Cloud, in `openai` | No fast hands, so Glide is late for things that move by themselves. GPT-6 Luna decides whether speech was meant for Glide, about a second later than Qwen |
 | Alibaba Cloud, in `mixed` | No fast hands |
 | OpenAI, in `mixed` | Speech recognition does the listening, as in `volcano` |
-| Doubao Seed-Realtime, in `doubao` and `doubao-gpt` | Doubao speech recognition does the listening if its keys are there, as in `volcano`. Otherwise no voice |
 | The main model: OpenAI in `openai` and `doubao-gpt`, Volcano Engine Ark in `volcano`, `mixed` and `doubao` | No tasks and no voice, only "open X" and web addresses typed in the bar. Choose a set whose keys you have |
 
 ### Sets of models
@@ -147,8 +146,8 @@ A set is a group of models that work together. Choose one in the submenu of the 
 | `openai` (default) | GPT realtime | GPT-6.3 Astra | Qwen3.7 Flash | OpenAI, Alibaba Cloud, Doubao speech recognition |
 | `volcano` | Doubao speech recognition | Doubao Seed 2.1 Pro | Doubao Seed 2.0 Lite | Volcano Engine only (Ark and speech recognition) |
 | `mixed` | GPT realtime | Doubao Seed 2.1 Pro | Qwen3.7 Flash | all of the above |
-| `doubao` (experimental) | Doubao Seed-Realtime 1.0 | Doubao Seed 2.1 Pro | Doubao Seed 2.0 Lite | Volcano Engine only (Ark and Seed-Realtime) |
-| `doubao-gpt` (experimental) | Doubao Seed-Realtime 1.0 | GPT-6.3 Astra | Qwen3.7 Flash | OpenAI, Alibaba Cloud, Doubao Seed-Realtime |
+| `doubao` (experimental) | Doubao Seeduplex | Doubao Seed 2.1 Pro | Doubao Seed 2.0 Lite | Volcano Engine only (Ark and speech) |
+| `doubao-gpt` (experimental) | Doubao Seeduplex | GPT-6.3 Astra | Qwen3.7 Flash | OpenAI, Alibaba Cloud, Doubao speech |
 
 In a quick check on December 28, 2026, each set tried the same 24 MiniWoB++ tasks once, chosen at random from tasks we had not used while adapting Glide to Doubao: `openai`, then with GPT-6.1 Terra, solved 21, `volcano` 18 and `mixed` 17. The median task took 10.0 s, 5.7 s and 5.7 s. This is far too small to be a benchmark result. The sets with Doubao failed mostly on dragging, on tasks with many conditions, and on moving targets.
 
@@ -160,10 +159,11 @@ How `volcano` differs from the default:
 
 How `doubao` and `doubao-gpt` differ from the default:
 
-- **Full duplex.** Doubao Seed-Realtime hears you while it talks, so you can cut in at any time, and it answers in its own voice. It hands tasks to the model that works from the screen, keeps talking with you meanwhile, and says when a task is done.
+- **Full duplex.** Doubao Seeduplex hears you while it talks, so you can cut in at any time, and it answers in its own voice. It hands tasks to the model that works from the screen, keeps talking with you meanwhile, and says when a task is done.
 - **Echo cancellation.** While the microphone is on, macOS takes Glide's voice out of what the microphone hears. Where that is not possible, Glide does not listen while it talks. `defaults write dev.glide.app glide.echo -bool false` turns it off.
-- **No speech recognition key.** Seed-Realtime writes down what it hears. It needs an API key of its own, `DOUBAO_VOICE_API_KEY`, and is billed by the minute. The session opens when you talk and closes 45 s after it was last needed; in always-listening mode it stays open.
-- **Experimental.** So far they have only been tested against a simulated service that follows the documentation, not against the real one.
+- **One app for speech.** They use the App ID and token of speech recognition. The app must also have the realtime voice model (`volc.speech.dialog`), which is billed by tokens. The session opens when you talk and closes 45 s after it was last needed; in always-listening mode it stays open.
+- **It does not see the screen.** Questions about what is on it go to the model that works from the screen.
+- **Experimental.** Tried with the real service in single conversations with synthetic speech, not measured.
 
 By default each model is called at its own provider. To reach the models through another gateway, or to define a set of your own:
 

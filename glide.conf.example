@@ -27,9 +27,7 @@ ARK_API_KEY = ""
 # (volc.seedasr.sauc.duration), https://console.volcengine.com/speech
 DOUBAO_ASR_APP_ID = ""
 DOUBAO_ASR_ACCESS_TOKEN = ""
-# doubao, doubao-gpt: voice, instead of the two above. Doubao Seed-Realtime 1.0, billed by
-# the minute, https://console.volcengine.com/speech (an API key of the new console)
-DOUBAO_VOICE_API_KEY = ""
+# doubao, doubao-gpt: the same app also needs the realtime voice model (volc.speech.dialog)
 
 # To reach the same models through a gateway of your own:
 # [providers.openai]                 # or qwen, volcano
