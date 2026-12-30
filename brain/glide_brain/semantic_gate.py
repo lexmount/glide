@@ -41,6 +41,7 @@ VALID_INTENTS = frozenset({
     "SIDE_TALK",
     "BACKGROUND",
     "COMMAND",
+    "UNCERTAIN",
 })
 
 # Structural OS-level safety allowlist for zero-vision atomic key chords (strictly non-destructive).
@@ -105,12 +106,21 @@ class TurnVerdict:
 
 @dataclass(frozen=True)
 class FastRoute:
-    """Result of `SemanticGate.route_fast`: either an atomic OS op or speculative app prefetch."""
+    """Result of `SemanticGate.route_fast`: atomic OS op, direct text answer, or planner (+prefetch)."""
 
-    mode: str  # "instant" | "plan"
+    mode: str  # "instant" | "answer" | "plan"
     op: dict[str, Any] | None = None
     label: str = ""
     prefetch_app: str = ""
+    answer: str = ""
+
+
+@dataclass(frozen=True)
+class TurnRoute:
+    """Combined single-call turn classification + fast route (eliminates serial 2-call voice latency)."""
+
+    verdict: TurnVerdict
+    route: FastRoute
 
 
 _TURN_GATE_SYSTEM = """You are the real-time full-duplex semantic turn & interruption gate for a computer-use agent.
@@ -161,8 +171,7 @@ Rules:
 
 
 _FAST_ROUTE_SYSTEM = """You are the ultra-fast semantic command router for a desktop computer-use agent.
-Decide whether the user's request is a SINGLE, UNAMBIGUOUS, SAFE atomic OS shortcut that can execute immediately without looking at the screen, OR whether it needs the full vision-action planner.
-Return ONLY a compact JSON object in one of two shapes:
+Decide whether the user's request is:
 1) Atomic instant execution (ONLY when the entire request is completely fulfilled by ONE safe OS action):
    {"mode": "instant", "op": <op_object>, "label": "<short human description>"}
    Allowed <op_object> shapes:
@@ -177,12 +186,43 @@ Return ONLY a compact JSON object in one of two shapes:
      browser back/forward -> "cmd+[" / "cmd+]" (darwin) or "alt+left" / "alt+right" (linux/win),
      navigation/cancel -> "escape", "up", "down", "left", "right", "pageup", "pagedown", "home", "end":
      {"op": "key", "combo": "<exact chord>"}
-2) Full vision-action planner (ANY multi-step task, negated command like "don't open X", question, dictation/writing, clicking UI elements, searching, closing windows/tabs, undo, quitting an app, sending/deleting, or ambiguous request):
-   {"mode": "plan", "prefetch_app": "<exact name from installed_apps ONLY if the user positively asks to open/switch to that app as step 1, else empty string>"}
+2) Direct general-knowledge answer (ONLY when the user asks a pure conceptual/factual/advice question that needs NO screen inspection, NO local files/windows, and NO desktop action — e.g. "What is the difference between TCP and UDP?"):
+   {"mode": "answer", "answer": "<concise, direct answer in the user's language respecting any length constraint>"}
+3) Full vision-action planner (ANY screen-dependent question like "what is this window title/status", multi-step task, negated command like "don't open X", dictation/writing, clicking UI elements, searching, closing windows/tabs, undo, quitting an app, sending/deleting, or ambiguous request):
+   {"mode": "plan", "prefetch_app": "<exact name from installed_apps ONLY if the user positively asks to open/switch to that app as step 1 AND it is NOT already front_app, else empty string>"}
 
 Strict rules:
-- NEVER return mode="instant" for negated instructions, multi-clause tasks ("open X and do Y"), questions, or destructive commands (quitting an app, deleting files, sending messages).
-- For app names, always pick the EXACT matching name from installed_apps (resolving localized/English aliases if unambiguous); if not in installed_apps, return mode="plan"."""
+- NEVER return mode="instant" for negated instructions, multi-clause tasks ("open X and do Y"), questions, or destructive commands.
+- NEVER return mode="answer" if the user asks about the current screen, current window, visible files, emails, or anything requiring looking at the desktop!
+- For app names, always pick the EXACT matching name from installed_apps; if already equal to front_app, leave prefetch_app empty."""
+
+
+_UNIFIED_TURN_ROUTE_SYSTEM = """You are the unified real-time full-duplex turn classifier AND fast command router for a desktop computer-use agent.
+In ONE single JSON object, classify the newly heard utterance AND (when addressed & actionable) select the fastest execution route:
+{
+  "intent": "STOP" | "CORRECTION" | "APPEND" | "UNDO" | "SWITCH" | "INSERT" | "QUESTION" | "BACKCHANNEL" | "SIDE_TALK" | "BACKGROUND" | "COMMAND",
+  "addressed": true | false,
+  "complete": true | false,
+  "summary": "short 1-line summary",
+  "replaces_old": "for CORRECTION or SWITCH, what old part is superseded, else empty string",
+  "mode": "instant" | "answer" | "plan",
+  "op": null | {"op": "open", "app": "..."} | {"op": "url", "url": "..."} | {"op": "scroll", "dy": -5} | {"op": "key", "combo": "..."},
+  "label": "short action description for mode=instant, else empty string",
+  "prefetch_app": "exact name from installed_apps ONLY for mode=plan when step 1 is opening an app different from front_app, else empty string",
+  "answer": "concise direct answer ONLY for mode=answer on pure screen-independent general knowledge questions, else empty string"
+}
+
+Turn classification rules:
+- STOP: User directly tells the assistant to halt/abort the ongoing task. NEVER classify negated stops ("don't stop", "别停继续"), quoted/reported speech ("he said stop"), nouns ("bus stop"), speech to another person ("Sam, stop"), or actionable commands ("cancel my meeting", "取消订单") as STOP. Context matters: cancelling "this command/action" during an unrelated task IS STOP.
+- CORRECTION / APPEND / UNDO / SWITCH / INSERT / QUESTION / BACKCHANNEL / SIDE_TALK / BACKGROUND / COMMAND follow standard full-duplex semantics.
+- If awaiting_answer=true, a brief reply/confirmation is addressed COMMAND, not BACKCHANNEL.
+- Ignore trailing ASR punctuation when setting complete; set complete=false if the utterance cuts off mid-clause expecting an object/recipient.
+- When acoustic rel_db <= -7.8 dB and not an unmistakable direct stop, prefer BACKGROUND (addressed=false).
+
+Routing rules (ONLY apply when addressed=true and intent is COMMAND or QUESTION and Active task is idle; otherwise set mode="plan", op=null, prefetch_app="", answer=""):
+- mode="instant": ONLY for a single safe unambiguous atomic OS op (open an installed app, open http/https URL, scroll, or safe non-destructive shortcut: ctrl+tab, ctrl+shift+tab, <mod>+t, <mod>+r, <mod>+=, <mod>+-, cmd+[/cmd+] or alt+left/alt+right, escape/arrows/pageup/pagedown/home/end). NEVER instant for negations, multi-step tasks, closing tabs/windows, undo, or quitting apps.
+- mode="answer": ONLY for pure general-knowledge questions needing ZERO screen inspection. Any question about the screen, window, emails, or files MUST use mode="plan".
+- mode="plan": all multi-step, screen-dependent, or mid-task turns. Set prefetch_app ONLY if step 1 opens an installed app different from front_app."""
 
 
 # Type alias for pluggable async JSON completion backends:
@@ -342,11 +382,9 @@ class SemanticGate:
             log.warning("SemanticGate.classify_turn failed (%s): %s", type(exc).__name__, exc)
             if acoustic_rel_db is not None and acoustic_rel_db <= -8.0:
                 return TurnVerdict(intent="BACKGROUND", addressed=False, complete=True, summary=raw)
-            # Fail safe: during an active task never fail open into continuing unverified actions;
-            # mark uncertain=True so callers suspend/verify rather than executing through a potential STOP.
-            if active_task:
-                return TurnVerdict(intent="STOP", addressed=True, complete=True, summary=raw, uncertain=True)
-            return TurnVerdict(intent="COMMAND", addressed=True, complete=True, summary=raw, uncertain=True)
+            # Fail safe without fabricating a fake STOP command: mark intent="UNCERTAIN", uncertain=True
+            # so callers keep actuation gated / clarify rather than falsely telling the user they said STOP.
+            return TurnVerdict(intent="UNCERTAIN", addressed=True, complete=True, summary=raw, uncertain=True)
 
     async def check_eou(self, partial_text: str, *, is_opening: bool = True) -> bool:
         """Return True if `partial_text` is semantically complete; False if mid-sentence pause."""
@@ -396,7 +434,11 @@ class SemanticGate:
                 if op is not None:
                     return FastRoute(mode="instant", op=op, label=cached.label)
                 return FastRoute(mode="plan")
+            if cached.mode == "answer" and cached.answer:
+                return cached
             prefetch = cached.prefetch_app if (cached.prefetch_app and cached.prefetch_app in installed_set) else ""
+            if prefetch and front_app and prefetch.lower() == front_app.lower():
+                prefetch = ""
             return FastRoute(mode="plan", prefetch_app=prefetch)
 
         user_prompt = (
@@ -406,7 +448,7 @@ class SemanticGate:
             f"User request: {json.dumps(raw, ensure_ascii=False)}"
         )
         try:
-            obj = await self._complete(_FAST_ROUTE_SYSTEM, user_prompt, 96)
+            obj = await self._complete(_FAST_ROUTE_SYSTEM, user_prompt, 220)
         except Exception as exc:
             log.debug("SemanticGate.route_fast failed (%s): %s", type(exc).__name__, exc)
             return FastRoute(mode="plan")
@@ -418,13 +460,107 @@ class SemanticGate:
                 route = FastRoute(mode="instant", op=op, label=str(obj.get("label") or op["op"])[:60])
                 self._cache_put(cache_key, route)
                 return route
+        if mode == "answer":
+            ans_text = str(obj.get("answer") or "").strip()
+            if ans_text:
+                route = FastRoute(mode="answer", answer=ans_text[:600])
+                self._cache_put(cache_key, route)
+                return route
 
         prefetch = str(obj.get("prefetch_app") or "").strip()
         if not prefetch or not installed_set or prefetch not in installed_set:
             prefetch = ""
+        if prefetch and front_app and prefetch.lower() == front_app.lower():
+            prefetch = ""
         route = FastRoute(mode="plan", prefetch_app=prefetch)
         self._cache_put(cache_key, route)
         return route
+
+    async def classify_and_route(
+        self,
+        text: str,
+        *,
+        active_task: str = "",
+        recent_tasks: str = "",
+        last_spoken: str = "",
+        agent_names: tuple[str, ...] = DEFAULT_AGENT_NAMES,
+        acoustic_rel_db: float | None = None,
+        partial_hint: str = "",
+        awaiting_answer: bool = False,
+        installed_apps: list[str] | tuple[str, ...] = (),
+        front_app: str = "",
+        platform: str | None = None,
+    ) -> TurnRoute:
+        """Single-call unified voice turn classifier + fast OS router (cuts voice TTFA in half)."""
+        raw = (text or "").strip()
+        if not raw or not bare_alnum(raw):
+            return TurnRoute(TurnVerdict("BACKGROUND", False, True, ""), FastRoute("plan"))
+        if last_spoken and is_echo(raw, last_spoken):
+            return TurnRoute(TurnVerdict("BACKGROUND", False, True, "self-echo"), FastRoute("plan"))
+
+        plat = platform or sys.platform
+        mod = "cmd" if plat == "darwin" else "ctrl"
+        apps_sample = tuple(dict.fromkeys(installed_apps))[:80]
+        installed_set = set(apps_sample)
+        norm_names = tuple(str(n).strip().lower() for n in agent_names if str(n).strip()) or DEFAULT_AGENT_NAMES
+
+        parts: list[str] = [
+            f"Agent names: {', '.join(norm_names)}",
+            f"Platform: {plat} (primary modifier: {mod})",
+            f"Front app: {front_app or '(none)'}",
+            f"Installed apps: {json.dumps(list(apps_sample), ensure_ascii=False)}",
+            f"Active task: {active_task[:400] if active_task else '(idle)'}",
+        ]
+        if recent_tasks:
+            parts.append(f"Recent tasks:\n{recent_tasks[:400]}")
+        if awaiting_answer:
+            parts.append("State: awaiting_answer=true (the assistant just asked the user a question).")
+        if acoustic_rel_db is not None:
+            parts.append(f"Acoustic rel_db: {acoustic_rel_db:.1f} dB")
+        if partial_hint and partial_hint.strip() and partial_hint.strip() != raw:
+            parts.append(f"Live partial ASR: {json.dumps(partial_hint.strip(), ensure_ascii=False)}")
+        parts.append(f"New utterance: {json.dumps(raw, ensure_ascii=False)}")
+
+        try:
+            obj = await self._complete(_UNIFIED_TURN_ROUTE_SYSTEM, "\n".join(parts), 260)
+            if not isinstance(obj, dict) or not obj.get("intent"):
+                raise ValueError(f"missing intent in unified reply: {obj!r}")
+            intent = str(obj.get("intent") or "").upper().strip()
+            if intent not in VALID_INTENTS or intent == "UNCERTAIN":
+                raise ValueError(f"invalid intent {intent!r}")
+            default_addr = intent not in ("SIDE_TALK", "BACKGROUND")
+            addressed = _strict_bool(obj.get("addressed", default_addr), default_addr)
+            complete = _strict_bool(obj.get("complete", True), True)
+            if acoustic_rel_db is not None and acoustic_rel_db <= -8.5 and intent != "STOP":
+                verdict = TurnVerdict("BACKGROUND", False, complete, raw)
+                return TurnRoute(verdict, FastRoute("plan"))
+            verdict = TurnVerdict(
+                intent=intent,
+                addressed=addressed,
+                complete=complete,
+                summary=str(obj.get("summary") or raw)[:160],
+                replaces_old=str(obj.get("replaces_old") or "")[:160],
+            )
+            if not addressed or active_task or intent not in ("COMMAND", "QUESTION"):
+                return TurnRoute(verdict, FastRoute("plan"))
+            mode = str(obj.get("mode") or "plan").lower().strip()
+            if mode == "instant" and isinstance(obj.get("op"), dict):
+                op = self._validate_atomic_op(obj["op"], installed_set)
+                if op is not None:
+                    return TurnRoute(verdict, FastRoute("instant", op=op, label=str(obj.get("label") or op["op"])[:60]))
+            if mode == "answer":
+                ans_text = str(obj.get("answer") or "").strip()
+                if ans_text:
+                    return TurnRoute(verdict, FastRoute("answer", answer=ans_text[:600]))
+            prefetch = str(obj.get("prefetch_app") or "").strip()
+            if not prefetch or not installed_set or prefetch not in installed_set:
+                prefetch = ""
+            if prefetch and front_app and prefetch.lower() == front_app.lower():
+                prefetch = ""
+            return TurnRoute(verdict, FastRoute("plan", prefetch_app=prefetch))
+        except Exception as exc:
+            log.warning("SemanticGate.classify_and_route failed (%s): %s", type(exc).__name__, exc)
+            return TurnRoute(TurnVerdict("UNCERTAIN", True, True, raw, uncertain=True), FastRoute("plan"))
 
     @staticmethod
     def _validate_atomic_op(op: dict[str, Any], installed_apps: set[str]) -> dict[str, Any] | None:

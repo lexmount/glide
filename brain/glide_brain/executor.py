@@ -302,7 +302,8 @@ class ActionExecutorMixin:
                 await asyncio.sleep(confirm_s)
                 if getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False):
                     return False, "已停止", False
-        await self.hands.status("acting", self.caption() or label, self.steps + [label])
+        # Always display the actual accepted action label — never stale overheard ASR caption text!
+        await self.hands.status("acting", label, self.steps + [label])
         if not self.t_first_action:
             self.t_first_action = time.perf_counter()
             self.log(f"realtime: first action {(self.t_first_action - self.t_stop) * 1000:.0f} ms after speech end")
@@ -337,11 +338,11 @@ class ActionExecutorMixin:
             return False, f"失败：{r.get('error')}", False
         settled: bytes | None = None
         if op["op"] == "open" or op.get("enter") or op.get("combo") in ("return", "enter"):
-            settled = await self._settle(0.20 if self.continuous else 0.45)
+            settled = await self._settle(0.18 if self.continuous else 0.35)
         elif op["op"] == "scroll":
-            settled = await self._settle(0.25 if self.continuous else 0.45, close=True)
+            settled = await self._settle(0.20 if self.continuous else 0.35, close=True)
         elif op["op"] not in ("type", "mark", "capture_window", "key"):
-            settled = await self._settle(0.12 if self.continuous else 0.25)
+            settled = await self._settle(0.10 if self.continuous else 0.18)
         self.faint = False
         after_grid = settled
         if before and op["op"] in ("click", "press", "double", "right", "scroll"):
@@ -471,7 +472,10 @@ class ActionExecutorMixin:
             if at:
                 await self.hands.act({"op": "click", **at})
         elif kind == "key":
-            op = {"op": "key", "combo": str(act.get("combo") or ""), "times": max(1, min(100, int(act.get("times") or 1)))}
+            combo = str(act.get("combo") or "").strip()
+            if not combo:
+                return "按键", "缺少快捷键 combo，未执行", True
+            op = {"op": "key", "combo": combo, "times": max(1, min(100, int(act.get("times") or 1)))}
         elif kind == "scroll":
             op = {"op": "scroll", "dy": max(-300, min(300, int(act.get("dy") or -5))), **tgt}
         elif kind == "drag":
@@ -495,12 +499,17 @@ class ActionExecutorMixin:
         elif kind == "hover":
             op = {"op": "hover", **tgt}
         elif kind == "open":
-            app_name = str(act.get("app") or "")
-            if app_name and self.installed and app_name not in self.installed:
+            app_name = str(act.get("app") or "").strip()
+            if not app_name:
+                return "打开", "缺少 App 名称，未执行", True
+            if self.installed and app_name not in self.installed:
                 norm = normalize_key(app_name)
                 hit = next((n for n in self.installed if normalize_key(n) == norm), None)
                 if hit:
                     app_name = hit
+            front_now = str(self.obs.get("app") or "").strip()
+            if front_now and front_now.lower() == app_name.lower() and self.obs.get("window"):
+                return f"打开 {app_name}", "已在前台，无需重开", False
             op = {"op": "open", "app": app_name}
         elif kind == "point":
             op = {"op": "mark", "text": str(act.get("text") or "")[:20], "ttl": 7.0, **tgt}

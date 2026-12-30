@@ -412,11 +412,18 @@ class OpenAIChatClient:
         endpoints = [self.primary] + ([self.fallback] if self.fallback else [])
         last_exc: Exception | None = None
         for idx, ep in enumerate(endpoints):
+            ep_extra = dict(ep.extra)
+            eff = str(ep_extra.get("reasoning_effort") or "none").lower()
+            if eff not in ("", "none", "disabled"):
+                min_budget = 1024 if eff == "high" else 640
+                eff_tokens = max(max_completion_tokens, min_budget)
+            else:
+                eff_tokens = max_completion_tokens
             payload: dict[str, Any] = {
                 "model": ep.model,
                 "messages": messages,
-                "max_completion_tokens": max_completion_tokens,
-                **dict(ep.extra),
+                "max_completion_tokens": eff_tokens,
+                **ep_extra,
             }
             if tools:
                 payload["tools"] = tools
@@ -709,7 +716,7 @@ class GlideDuplexSession:
         self._vad_turn_index: int = 0
         self._vad_pause_checked: bool = False
         self._vad_pause_hold: bool = False
-        self._vad_cached_partial: tuple[int, int, str] | None = None
+        self._vad_cached_partial: tuple[int, int, str, Any] | None = None
         self._ref_voice_dbfs: float | None = None
 
         self._ws_send_lock = asyncio.Lock()
@@ -1062,7 +1069,12 @@ class GlideDuplexSession:
         return extract_page_hints(self._latest_obs_text, extra_context=extra)
 
     async def _check_pause_hold(self, *, is_opening: bool) -> None:
-        """Semantic End-of-Utterance check at pause onset using SemanticGate (zero regex)."""
+        """Semantic End-of-Utterance check at pause onset using SemanticGate (zero regex).
+
+        On mid-task pauses, performs a single `classify_turn` call (which returns BOTH
+        intent AND `complete`) and caches the verdict so finalizing the segment needs
+        ZERO second LLM roundtrip (~550 ms faster mid-task resume & STOP response).
+        """
         if self._vad_run_start_16k is None or self._vad_last_voice_16k is None:
             return
         if not self._vad_emitted_start:
@@ -1074,17 +1086,32 @@ class GlideDuplexSession:
         except Exception:
             self._vad_cached_partial = None
             return
-        self._vad_cached_partial = (self._vad_run_start_16k, self._vad_last_voice_16k, partial)
         if not partial:
+            self._vad_cached_partial = (self._vad_run_start_16k, self._vad_last_voice_16k, partial, None)
             return
-        # Only skip EOU on single pure-ASCII words without punctuation (e.g. "Stop", "Okay");
-        # CJK and multi-word fragments always run Semantic EOU so incomplete Chinese pauses hold cleanly.
-        if not is_opening and not has_cjk(partial) and len(partial.split()) <= 1 and not partial.endswith((",", ":", "…", "-")):
+        if is_opening:
+            self._vad_cached_partial = (self._vad_run_start_16k, self._vad_last_voice_16k, partial, None)
+            complete = await self.semantic_gate.check_eou(partial, is_opening=True)
+            if not complete:
+                self._vad_pause_hold = True
+                log.info("Semantic EOU holding VAD open across opening pause (partial=%r)", partial)
             return
-        complete = await self.semantic_gate.check_eou(partial, is_opening=is_opening)
-        if not complete:
+        # Mid-task: single combined classify_turn call gives both completeness AND intent!
+        seg_dbfs = percentile(self._vad_seg_dbfs, 0.75) if self._vad_seg_dbfs else -60.0
+        rel_db = (seg_dbfs - self._ref_voice_dbfs) if self._ref_voice_dbfs is not None else 0.0
+        full_text = (self._incomplete_buf + " " + partial).strip() if self._incomplete_buf else partial
+        verdict = await self.semantic_gate.classify_turn(
+            full_text,
+            active_task=" | ".join(self.ledger.opening_instructions),
+            last_spoken=self._recent_spoken(),
+            acoustic_rel_db=rel_db,
+            page_title=_extract_page_title(self._latest_obs_text)[:80],
+            ledger_context=self.ledger.format_for_gate(),
+        )
+        self._vad_cached_partial = (self._vad_run_start_16k, self._vad_last_voice_16k, partial, verdict)
+        if not verdict.complete and verdict.intent != "STOP" and not verdict.uncertain:
             self._vad_pause_hold = True
-            log.info("Semantic EOU holding VAD open across pause (opening=%s partial=%r)", is_opening, partial)
+            log.info("Semantic EOU holding VAD open across mid-task pause (partial=%r intent=%s)", partial, verdict.intent)
 
     async def _finalize_vad_segment(self) -> None:
         start_16k = self._vad_run_start_16k or 0
@@ -1120,7 +1147,9 @@ class GlideDuplexSession:
 
         cached = self._vad_cached_partial
         self._vad_cached_partial = None
-        cached_text = cached[2] if (cached is not None and cached[0] == start_16k and cached[1] == end_16k) else None
+        same_slice = cached is not None and cached[0] == start_16k and cached[1] == end_16k
+        cached_text = cached[2] if same_slice else None
+        cached_verdict = cached[3] if same_slice else None
 
         task = asyncio.create_task(
             self._process_user_segment(
@@ -1132,6 +1161,7 @@ class GlideDuplexSession:
                 start_ms=start_16k * 1000 // SAMPLE_RATE_VAD,
                 end_ms=end_ms,
                 cached_text=cached_text,
+                cached_verdict=cached_verdict,
             )
         )
         self._pending_commit_tasks.add(task)
@@ -1163,6 +1193,7 @@ class GlideDuplexSession:
         start_ms: int,
         end_ms: int,
         cached_text: str | None = None,
+        cached_verdict: Any = None,
     ) -> None:
         if not emitted_start and rel_db < BACKGROUND_SUPPRESS_REL_DB:
             self._active_speech_segments.discard(item_id)
@@ -1207,20 +1238,60 @@ class GlideDuplexSession:
             self._incomplete_flush_task.cancel()
             self._incomplete_flush_task = None
 
-        verdict = await self.semantic_gate.classify_turn(
-            text,
-            active_task=" | ".join(self.ledger.opening_instructions),
-            last_spoken=recent_spoken,
-            acoustic_rel_db=rel_db,
-            page_title=_extract_page_title(self._latest_obs_text)[:80],
-            ledger_context=self.ledger.format_for_gate(),
-        )
+        if cached_verdict is not None:
+            verdict = cached_verdict
+        else:
+            verdict = await self.semantic_gate.classify_turn(
+                text,
+                active_task=" | ".join(self.ledger.opening_instructions),
+                last_spoken=recent_spoken,
+                acoustic_rel_db=rel_db,
+                page_title=_extract_page_title(self._latest_obs_text)[:80],
+                ledger_context=self.ledger.format_for_gate(),
+            )
+        # If classification failed/truncated (UNCERTAIN), retry once cleanly; if still uncertain,
+        # NEVER fabricate a fake STOP command or tell the user they asked to stop — instead keep
+        # execution safely paused and ask for brief clarification.
+        if verdict.uncertain or verdict.intent == "UNCERTAIN":
+            log.warning("SemanticGate [%s] returned UNCERTAIN; retrying once", item_id)
+            verdict = await self.semantic_gate.classify_turn(
+                text,
+                active_task=" | ".join(self.ledger.opening_instructions),
+                last_spoken=recent_spoken,
+                acoustic_rel_db=rel_db,
+                page_title=_extract_page_title(self._latest_obs_text)[:80],
+                ledger_context=self.ledger.format_for_gate(),
+            )
         intent = verdict.intent
         addressed = verdict.addressed
         log.info(
             "SemanticGate [%s] intent=%s addressed=%s complete=%s uncertain=%s summary=%r",
             item_id, intent, addressed, verdict.complete, verdict.uncertain, verdict.summary,
         )
+
+        if verdict.uncertain or intent == "UNCERTAIN":
+            self.memory.add("memo", f"[UNCERTAIN] {text}")
+            await self._cancel_active_response(emit_done=True)
+            self._active_speech_segments.discard(item_id)
+            self._sync_speech_gate()
+            if not self._open_calls and self._active_resp_id is None:
+                clarify = (
+                    "刚才没完全听清，需要我停下还是继续？"
+                    if self.language == "zh"
+                    else "Sorry, I didn't quite catch that — should I stop or keep going?"
+                )
+                rid = self._next_resp_id()
+                self._active_resp_id = rid
+                msg = {"role": "assistant", "content": clarify}
+                self._history.append(msg)
+                await self._send({"type": "response.created", "response": {"id": rid}})
+                msg_id = await self._emit_spoken_message(rid, clarify, msg)
+                self._active_resp_id = None
+                await self._send({
+                    "type": "response.done",
+                    "response": {"id": rid, "status": "completed", "output": [{"id": msg_id}], "usage": {}},
+                })
+            return
 
         if not addressed or intent in ("SIDE_TALK", "BACKGROUND"):
             self.memory.add("memo", f"[IGNORED {intent} rel_db={rel_db:.1f}] {text}")

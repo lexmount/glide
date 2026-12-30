@@ -63,7 +63,8 @@ class LLM:
         if self.spec["model"].startswith("gpt-"):
             limit = {"max_completion_tokens": max_tokens + 1000}
         else:
-            limit = {"max_tokens": max(max_tokens, 1600) if needs_headroom else max_tokens}
+            min_r = 2200 if eff == "high" else 1600
+            limit = {"max_tokens": max(max_tokens, min_r) if needs_headroom else max_tokens}
         body = {"model": self.spec["model"], "messages": messages, **limit, **extra}
         last_err = ""
         for _ in range(2):
@@ -151,7 +152,7 @@ class LLM:
         image: str | None,
         max_tokens: int = 1500,
         effort: str | None = None,
-        late_s: float = 4.5,
+        late_s: float = 3.2,
         before: str | None = None,
         extra_images: list[str] | None = None,
     ) -> dict:
@@ -261,6 +262,16 @@ class LLM:
                 t.cancel()
             if tries or first_words:
                 await asyncio.gather(*tries, first_words, return_exceptions=True)
+
+    async def warm(self) -> None:
+        """Establish a warm TLS/HTTP keep-alive connection to the gateway so first-turn latency has 0 ms handshake overhead."""
+        base = (self.spec.get("base_url") or "").rstrip("/")
+        if not base or not self.key:
+            return
+        try:
+            await self.http.get(base + "/models", timeout=3.0, headers={"Authorization": f"Bearer {self.key}"})
+        except Exception:
+            pass
 
     async def aclose(self) -> None:
         await self.http.aclose()

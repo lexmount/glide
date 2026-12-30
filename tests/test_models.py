@@ -767,11 +767,13 @@ class Turns(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.drives, self.f.task_open), ([], False))
 
     async def test_task_survives_chat_and_nods(self):
+        # Full-duplex freeze-actuation-preserve-inference: ignored chat/nods do NOT cancel
+        # and restart the running task (zero wasted replanning!) and the task completes cleanly.
         for words, kind in (("我在跟别人说话", "chat"), ("嗯", "chat")):
             self.drives.clear()
             await self.say("写一首诗")
             await self.say(words, kind, 0.5)
-            self.assertEqual(self.drives, ["写一首诗", "写一首诗"], words)
+            self.assertEqual(self.drives, ["写一首诗"], words)
             self.assertEqual(self.f.past[-1]["request"], "写一首诗")
 
     async def test_correction_knows_the_task(self):
@@ -809,11 +811,13 @@ class Turns(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("停下", "听下。"), seen_partials)
 
     async def test_sentence_that_never_ends(self):
+        # Unfinished ambient partial preserves in-flight inference and resumes cleanly on timeout.
         self.f.QUIET_S = 0.1
         await self.say("写一首诗")
         self.f.partial("那个")
-        await asyncio.sleep(0.8)
-        self.assertEqual(self.drives, ["写一首诗", "写一首诗"])
+        await asyncio.sleep(0.6)
+        self.assertEqual(self.drives, ["写一首诗"])
+        self.assertEqual(self.f.past[-1]["request"], "写一首诗")
 
     async def test_no_network_is_said_plainly(self):
         async def drive(*a):

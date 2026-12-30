@@ -505,6 +505,200 @@ class TestHardenedConcurrencyAndSafety(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(rep.same({"type": "repeat", "do": {"type": "click", "id": 1, "irreversible": False}, "every_ms": 1200, "times": 3}))
         self.assertFalse(rep.same({"type": "repeat", "do": {"type": "click", "id": 1, "irreversible": False}, "every_ms": 500, "times": 5}))
 
+    async def test_speculative_parallel_observe_eliminates_duplicate_capture_and_outbox_leak(self):
+        from glide_brain import captions, config
+
+        obs_calls = 0
+        route_started = asyncio.Event()
+
+        class CountingHands:
+            async def observe(self, **kw):
+                nonlocal obs_calls
+                obs_calls += 1
+                await asyncio.sleep(0.05)
+                return {
+                    "app": "Demo",
+                    "window": "Main",
+                    "pid": 42,
+                    "elements": [{"id": 1, "role": "Button", "name": "OK", "x": 100, "y": 100}],
+                    "screenshot": {"image": "ZmFrZQ==", "width": 1000, "height": 1000, "origin_x": 0, "origin_y": 0, "pt_per_px": 1.0},
+                }
+
+            async def call(self, path, body=None):
+                return {"pid": 42, "apps": ["Demo"], "own_pid": 1}
+
+            async def act(self, op):
+                return {"ok": True}
+
+            async def status(self, *a, **kw):
+                return {"ok": True}
+
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+        cfg["realtime"].update(model="", speak=False, stream=False, verify=False, prewarm=False)
+        f = captions.front(cfg, CountingHands(), lambda m: None)
+
+        async def slow_route(*a, **kw):
+            route_started.set()
+            await asyncio.sleep(0.08)
+            return semantic_gate.FastRoute(mode="plan")
+
+        async def fake_act(*a, **kw):
+            return {"actions": [{"type": "done", "outcome": "already_done", "say": "done"}]}
+
+        f.semantic_gate.route_fast = slow_route
+        f.precise.act = fake_act
+        f.submit("check the main page")
+        await asyncio.sleep(0.25)
+        # Only ONE screenshot capture happened (in parallel with route_fast) and was reused in look 0!
+        self.assertEqual(obs_calls, 1)
+        # Single-hop CaptionFront (ws=None) never leaks base64 screenshots into outbox!
+        self.assertEqual(f.outbox.qsize(), 0)
+
+    async def test_voice_stop_does_not_wait_for_slow_observation(self):
+        from glide_brain import config, realtime
+
+        slow_obs_gate = asyncio.Event()
+        statuses: list[str] = []
+
+        class SlowObsHands:
+            async def observe(self, **kw):
+                await slow_obs_gate.wait()
+                return {"app": "Demo", "window": "Main", "elements": []}
+
+            async def status(self, state, *a, **kw):
+                statuses.append(state)
+                return {"ok": True}
+
+            async def act(self, op):
+                return {"ok": True}
+
+        f = realtime.RealtimeFront(config.at_providers(json.loads(json.dumps(config.DEFAULTS))), SlowObsHands(), lambda m: None, caption=lambda: "停下")
+        f.t_speech_start = 1.0
+        f.caption_at = 2.0
+        f.task_open = True
+
+        async def fast_stop(*a, **kw):
+            return semantic_gate.TurnVerdict("STOP", True, True)
+
+        f.semantic_gate.classify_turn = fast_stop
+        obs_task = asyncio.create_task(f._observe())
+        t0 = time.perf_counter()
+        await asyncio.wait_for(f._respond(obs_task), timeout=0.5)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        obs_task.cancel()
+        self.assertIn("stopped", statuses)
+        self.assertFalse(f.task_open)
+        self.assertLess(elapsed_ms, 200.0)
+
+    async def test_caption_insert_failed_answer_halts_instead_of_silent_save(self):
+        from glide_brain import captions, config
+
+        acted: list[dict] = []
+        statuses: list[tuple[str, str]] = []
+
+        class StubHands:
+            async def observe(self, **kw):
+                return {"app": "Mail", "window": "Compose", "pid": 10, "elements": [], "screenshot": {"image": "ZmFrZQ==", "width": 1000, "height": 1000, "origin_x": 0, "origin_y": 0, "pt_per_px": 1.0}}
+
+            async def act(self, op):
+                acted.append(op)
+                return {"ok": True}
+
+            async def status(self, state, text=None, steps=None):
+                statuses.append((state, str(text or "")))
+                return {"ok": True}
+
+            async def note(self, text):
+                return {"ok": True}
+
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+        cfg["realtime"].update(model="", speak=False, stream=False, verify=False, prewarm=False)
+        f = captions.front(cfg, StubHands(), lambda m: None)
+        f.task_open = True
+        f.request = "Draft email and click Save"
+
+        async def pending_save():
+            await f._audio_gate.wait()
+            await f._perform({"op": "click", "x": 100, "y": 100})
+
+        f.exec_task = asyncio.create_task(pending_save())
+        f._speech_frozen = True
+        f._audio_gate.clear()
+
+        async def classify_insert(*a, **kw):
+            return semantic_gate.TurnVerdict("INSERT", True, True, "who sent email 2")
+
+        async def failing_answer(*a, **kw):
+            return ""
+
+        f._classify_utterance = classify_insert
+        f._answer_detour_now = failing_answer
+        await f._handle_midtask_speech("Quick detour: who sent email 2?", "", time.perf_counter())
+        await asyncio.sleep(0.05)
+        self.assertEqual(acted, [])
+        self.assertTrue(any(st == "stopped" for st, _ in statuses), statuses)
+
+    async def test_voice_prefetch_updates_work_pid_and_audio_stop_reports_stopped(self):
+        from glide_brain import captions, config
+
+        statuses: list[tuple[str, str]] = []
+
+        class SwitchHands:
+            def __init__(self):
+                self.front_app = "Finder"
+                self.front_pid = 241
+
+            async def observe(self, **kw):
+                return {
+                    "app": self.front_app,
+                    "window": "Main",
+                    "pid": self.front_pid,
+                    "elements": [],
+                    "screenshot": {"image": "ZmFrZQ==", "width": 1000, "height": 1000, "origin_x": 0, "origin_y": 0, "pt_per_px": 1.0},
+                }
+
+            async def act(self, op):
+                if op.get("op") == "open" and op.get("app") == "Safari":
+                    self.front_app = "Safari"
+                    self.front_pid = 242
+                    return {"ok": True, "pid": 242}
+                return {"ok": True}
+
+            async def status(self, state, text=None, steps=None):
+                statuses.append((state, str(text or "")))
+                return {"ok": True}
+
+        cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+        cfg["realtime"].update(model="", speak=False, stream=False, verify=False, prewarm=False)
+        f = captions.front(cfg, SwitchHands(), lambda m: None, caption=lambda: "打开 Safari 搜论文")
+        f.installed = ["Safari", "Finder"]
+        f.obs = {"app": "Finder", "window": "Desktop", "pid": 241, "elements": []}
+        f.work_pid = 241
+        f.t_speech_start = 1.0
+        f.caption_at = 2.0
+
+        async def fake_unified(*a, **kw):
+            return semantic_gate.TurnRoute(
+                semantic_gate.TurnVerdict("COMMAND", True, True, "search in Safari"),
+                semantic_gate.FastRoute("plan", prefetch_app="Safari"),
+            )
+
+        asked = []
+        f._classify_and_route_utterance = fake_unified
+        f._head_start = lambda: None
+        f._ask_when_free = lambda: asyncio.sleep(0)
+        await f._respond(None)
+        self.assertEqual(f.work_pid, 242)
+
+        # Verify audio-feed STOP emits status("stopped"), NOT status("done").
+        statuses.clear()
+        f._audio_stopped = True
+        async def stopped_drive(goal, turn0, first=None):
+            return "已停止", False
+        f._drive = stopped_drive
+        await f._take_over("demo")
+        self.assertEqual(statuses[-1][0], "stopped")
+
 
 if __name__ == "__main__":
     unittest.main()
