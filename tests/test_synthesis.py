@@ -881,14 +881,15 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             ter[570:578, 50:310] = (245, 248, 255)       # left snow top, surface y=570
             ter[535:695, 480:780] = (170, 225, 245)      # right stepped icy bank, surface y=535
             ter[530:538, 480:780] = (245, 248, 255)      # right snow top, surface y=530
+            ter[650:690, 360:425] = (235, 240, 250)      # white water reflection inside gap (must NOT create fake bank!)
             ter[550:556, 390:396] = (255, 255, 255)      # stray snowflake in gap (must NOT mark covered!)
             gaps = io_obj.terrain_gaps(ter, (30, 430, 1250, 695))
             self.assertEqual(len(gaps), 1)
             self.assertFalse(gaps[0]["covered"])
-            self.assertAlmostEqual(gaps[0]["y1"], 575, delta=5)
-            self.assertAlmostEqual(gaps[0]["y2"], 535, delta=5)
-            # Draw bright sloped bridge across gap -> must now report covered=True!
-            cv2.line(ter, (gaps[0]["x1"], gaps[0]["y1"]), (gaps[0]["x2"], gaps[0]["y2"]), (240, 245, 255), 5)
+            self.assertAlmostEqual(gaps[0]["y1"], 570, delta=4)
+            self.assertAlmostEqual(gaps[0]["y2"], 530, delta=4)
+            # Draw bright cyan-white sloped bridge across gap -> must now report covered=True!
+            cv2.line(ter, (gaps[0]["x1"], gaps[0]["y1"]), (gaps[0]["x2"], gaps[0]["y2"]), (195, 235, 255), 5)
             gaps2 = io_obj.terrain_gaps(ter, (30, 430, 1250, 695))
             self.assertTrue(gaps2[0]["covered"])
 
@@ -914,9 +915,9 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             rc_img = np.full((800, 1280, 3), 50, dtype=np.uint8)
             cv2.circle(rc_img, (1040, 465), 11, (60, 220, 240), 2)  # hollow cyan ring
             rc_img[458:472, 1033:1047] = (40, 200, 60)               # green cube behind cyan ring!
-            # Fixed wrist camera crosshair (still cyan!) + green cube next to it
+            # Fixed wrist camera crosshair (still cyan!) on top of a GIANT green cube -> MUST stay locked=False!
+            rc_img[185:225, 1060:1100] = (40, 210, 60)
             cv2.circle(rc_img, (1080, 205), 16, (60, 225, 245), 3)
-            rc_img[195:210, 1055:1070] = (40, 210, 60)
             c1 = io_obj.ring_cursor(rc_img, (925, 435, 1235, 575), lock_box=(1050, 180, 1110, 232))
             self.assertIsNotNone(c1)
             self.assertAlmostEqual(c1["x"], 1040, delta=4)
@@ -949,9 +950,14 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             # Two side-by-side bars separated by >200px MUST split into slot=0 and slot=1!
             hb2 = np.full((800, 1280, 3), 24, dtype=np.uint8)
             hb2[202:209, 320:460] = (240, 195, 70)
-            hb2[202:209, 760:920] = (80, 235, 170)
+            hb2[202:209, 691:890] = (80, 235, 170)
             bars2 = io_obj.horizontal_bars(hb2, (30, 110, 1250, 260))
             self.assertEqual([(b["slot"], b["color"]) for b in bars2], [(0, "amber"), (1, "green")])
+            # When left bar disappears leaving ONLY right bar (left=691 > W*0.50), it MUST stay slot=1!
+            hb3 = np.full((800, 1280, 3), 24, dtype=np.uint8)
+            hb3[202:209, 691:709] = (240, 195, 70)  # narrow 18px early Ready bar on right!
+            bars3 = io_obj.horizontal_bars(hb3, (300, 185, 975, 225), min_w=14)
+            self.assertEqual([(b["slot"], b["color"]) for b in bars3], [(1, "amber")])
 
             # 5) Scroll-compensated ask_vlm(prev_rgb=...): background pans left by 12px while a
             #    local object pops up -> magenta box highlights ONLY the local mover!

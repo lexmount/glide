@@ -399,7 +399,7 @@ class IO:
         )
         med_area = active_areas[len(active_areas) // 2] if len(active_areas) >= 2 else 0
         med_w = active_ws[len(active_ws) // 2] if len(active_ws) >= 2 else 0
-        ambig_r = max(med_w * 1.25, 28.0) if med_w > 0 else 65.0
+        ambig_r = max(med_w * 2.0, 48.0) if med_w > 0 else 65.0
         match_blobs = blobs
         if len(blobs) < len(tracks) and (med_area > 0 or len(tracks) >= 2):
             filtered = []
@@ -819,7 +819,10 @@ class IO:
         snow = (hsv[:, :, 1] <= 55) & (hsv[:, :, 2] >= int(bright_v))
         ground = ice | snow
         bot_start = int(rh * 0.65)
-        cols = np.mean(ground[bot_start:, :], axis=0) > 0.35
+        # Prefer solid colored ice columns so bright water reflections or bottom UI buttons never create fake banks.
+        cols = np.mean(ice[bot_start:, :], axis=0) > 0.35
+        if not np.any(cols):
+            cols = np.mean(ground[bot_start:, :], axis=0) > 0.35
         cols = cv2.morphologyEx(cols.astype(np.uint8)[None, :], cv2.MORPH_CLOSE, np.ones((1, 11), np.uint8))[0] > 0
         edges = np.diff(np.r_[False, cols, False].astype(np.int8))
         banks = [
@@ -831,8 +834,8 @@ class IO:
         def _surface_at(sx: int) -> int:
             u = max(0, min(rw - 1, sx - x0))
             lo_u, hi_u = max(0, u - 5), min(rw, u + 6)
-            # Scan bottom-up on the icy/colored body (immune to white characters/igloos standing on top!),
-            # anchoring flush with the solid ice top (zero raised lip above the walker's feet!).
+            # Scan bottom-up on the solid ice body first (immune to white characters/igloos/sky!),
+            # then climb upward across the contiguous white snow crust sitting right atop the ice (capped at 28 px).
             row_solid = np.mean(ice[:, lo_u:hi_u], axis=1) > 0.40
             if not np.any(row_solid):
                 row_solid = np.mean(ground[:, lo_u:hi_u], axis=1) > 0.45
@@ -851,16 +854,24 @@ class IO:
                     if air >= 8:
                         break
                 r -= 1
-            return max(y0, int(y0 + last_solid))
+            top = last_solid
+            row_snow = np.mean(snow[:, lo_u:hi_u], axis=1) > 0.45
+            for rr in range(last_solid - 1, max(-1, last_solid - 29), -1):
+                if row_snow[rr] or row_solid[rr]:
+                    top = rr
+                else:
+                    break
+            return max(y0, int(y0 + top))
 
         def _bank_surface(b_left: int, b_right: int, near_right: bool) -> int:
             span = max(1, b_right - b_left)
-            offs = (12, 26, 40) if span >= 55 else (min(12, span // 2),)
+            offs = (12, 26, 40, 56) if span >= 70 else ((12, 26) if span >= 35 else (min(12, span // 2),))
             samples = [
                 _surface_at(max(b_left + 4, b_right - o) if near_right else min(b_right - 4, b_left + o))
                 for o in offs
             ]
-            return int(round(float(np.median(samples))))
+            # Higher y = lower on screen; 70th percentile ignores any white character/igloo sitting on one sample column.
+            return int(round(float(np.percentile(samples, 70))))
 
         out: list[dict] = []
         for left, right in zip(banks, banks[1:]):
@@ -986,7 +997,9 @@ class IO:
                 green_px = int(np.count_nonzero(cv2.inRange(phsv, (42, 80, 130), (80, 255, 255))))
                 cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (84, 70, 130), (100, 255, 255))))
                 gold_px = int(np.count_nonzero(cv2.inRange(phsv, (14, 60, 130), (38, 255, 255))))
-            locked = (green_px >= 90) and (green_px > cyan_px * 1.5)
+            # Require cyan crosshair disappearance (cyan_px < 40) so a green item underneath an unlocked
+            # cyan crosshair NEVER triggers false mid-air locks!
+            locked = (green_px >= 90) and (cyan_px < 40)
             holding = (not locked) and (gold_px >= 35) and (cyan_px < 40)
             wrist_state = "gold" if holding else ("green" if locked else "cyan")
 
@@ -1025,7 +1038,7 @@ class IO:
         rgb: np.ndarray,
         box,
         *,
-        min_w: int = 28,
+        min_w: int = 14,
         max_h: int = 20,
         min_fill: float = 0.65,
     ) -> list[dict]:
@@ -1043,12 +1056,12 @@ class IO:
             ("green", (38, 55, 125), (95, 255, 255)),
         ):
             mask = cv2.inRange(hsv, lo, hi)
-            for b in self._regions(mask, max(40, int(min_w) * 2), x1, y1):
+            for b in self._regions(mask, max(24, int(min_w) * 2), x1, y1):
                 fill = b["area"] / float(max(1, b["w"] * b["h"]))
                 if (
                     b["w"] >= int(min_w)
                     and 3 <= b["h"] <= int(max_h)
-                    and b["w"] >= b["h"] * 4.0
+                    and b["w"] >= b["h"] * 2.4
                     and fill >= float(min_fill)
                     and b["bottom"] < y2 - 2
                     and b["top"] > y1 + 1
@@ -1063,7 +1076,7 @@ class IO:
             if len(raw) >= 2 and span >= 200.0:
                 b["slot"] = 0 if b["x"] < mid else 1
             else:
-                b["slot"] = 1 if b["left"] > self.W * 0.56 else 0
+                b["slot"] = 1 if b["left"] > self.W * 0.50 else 0
         raw.sort(key=lambda b: (b["slot"], b["x"]))
         return raw
 
