@@ -371,6 +371,7 @@ class IO:
         *,
         max_dist: float = 160.0,
         max_missed: int = 18,
+        y_weight: float = 1.0,
     ) -> list[dict]:
         """Constant-velocity multi-object tracker with optimal minimum-cost assignment and occlusion coasting."""
         now = time.monotonic()
@@ -382,15 +383,41 @@ class IO:
                 out.append({
                     "id": tid, "x": float(b["x"]), "y": float(b["y"]),
                     "vx": 0.0, "vy": 0.0, "speed": 0.0,
-                    "vx_s": 0.0, "vy_s": 0.0, "speed_s": 0.0, "t": now,
+                    "vx_s": 0.0, "vy_s": 0.0, "speed_s": 0.0, "t": now, "_mv_t": now,
                     "area": int(b.get("area", 0)), "missed": 0, "blob": b,
                 })
             return out
 
+        # Preserve per-step velocity (vx, vy) & avoid double-coasting when a 60Hz capture loop
+        # observes 1-3 unchanged 15-30Hz rendered frames (all blobs match visible tracks <0.8px).
+        # Decay speed_s every unchanged frame (and vx, vy after 3 unchanged frames or >0.08s)
+        # so stationary settling remains instant while 300ms swaps never lose momentum!
+        vis_prev = [tr for tr in tracks if tr.get("missed", 0) == 0]
+        if blobs and len(blobs) == len(vis_prev) and all(
+            min(math.hypot(b["x"] - tr["x"], b["y"] - tr["y"]) for tr in vis_prev) < 0.8
+            for b in blobs
+        ):
+            last_mv = max((float(tr.get("_mv_t", tr.get("t", now))) for tr in tracks), default=now)
+            dup_n = max((int(tr.get("_dup", 0)) for tr in tracks), default=0) + 1
+            decay_v = (dup_n >= 4) or (now - last_mv > 0.08)
+            settled = []
+            for tr in tracks:
+                nvx = tr.get("vx", 0.0) * (0.55 if decay_v else 1.0)
+                nvy = tr.get("vy", 0.0) * (0.55 if decay_v else 1.0)
+                nvx_s = float(tr.get("vx_s", 0.0)) * 0.60
+                nvy_s = float(tr.get("vy_s", 0.0)) * 0.60
+                settled.append({
+                    **tr, "vx": nvx, "vy": nvy, "speed": math.hypot(nvx, nvy),
+                    "vx_s": nvx_s, "vy_s": nvy_s, "speed_s": math.hypot(nvx_s, nvy_s),
+                    "t": now, "_dup": dup_n,
+                })
+            return settled
+
+        yw = max(0.2, float(y_weight))
         preds = [(tr["x"] + tr.get("vx", 0.0) * 0.85, tr["y"] + tr.get("vy", 0.0) * 0.45) for tr in tracks]
         # When fewer blobs are detected than active tracks, omit merged/occluded blobs (either
-        # oversized OR lying within overlap range of >=2 predicted tracks, which catches 1.0x
-        # full 2D occlusion!) so crossing tracks coast smoothly by constant velocity without flipping IDs.
+        # oversized OR lying within true physical overlap range of >=2 predicted tracks) so
+        # crossing tracks coast smoothly by constant velocity without flipping IDs.
         active_areas = sorted(tr.get("area", 0) for tr in tracks if tr.get("missed", 0) == 0 and tr.get("area", 0) > 0)
         active_ws = sorted(
             int((tr.get("blob") or {}).get("w", 0))
@@ -399,13 +426,13 @@ class IO:
         )
         med_area = active_areas[len(active_areas) // 2] if len(active_areas) >= 2 else 0
         med_w = active_ws[len(active_ws) // 2] if len(active_ws) >= 2 else 0
-        ambig_r = max(med_w * 2.0, 48.0) if med_w > 0 else 65.0
+        ambig_r = max(med_w * 0.95, 22.0) if med_w > 0 else 45.0
         match_blobs = blobs
         if len(blobs) < len(tracks) and (med_area > 0 or len(tracks) >= 2):
             filtered = []
             for b in blobs:
-                oversized = (med_area > 0 and int(b.get("area", 0)) > med_area * 1.38) or (
-                    med_w > 0 and int(b.get("w", 0)) > med_w * 1.35
+                oversized = (med_area > 0 and int(b.get("area", 0)) > med_area * 1.45) or (
+                    med_w > 0 and int(b.get("w", 0)) > med_w * 1.40
                 )
                 near_preds = sum(1 for px, py in preds if math.hypot(b["x"] - px, b["y"] - py) <= ambig_r)
                 if oversized or near_preds >= 2:
@@ -421,23 +448,27 @@ class IO:
             gates = [max_dist * (1.0 + 0.12 * min(int(tr.get("missed", 0)), 6)) for tr in tracks]
             big = 1e6
             # Pad with dummy columns/rows at cost `big` so exact Hungarian maximizes
-            # in-gate match count first, then minimizes total Euclidean prediction error,
+            # in-gate match count first, then minimizes total weighted prediction error,
             # in O(n^3) (<0.1 ms even for 10+ objects, avoiding O(n!) stalls at 60 FPS!).
             raw_cost = [
+                [math.hypot(match_blobs[j]["x"] - preds[i][0], (match_blobs[j]["y"] - preds[i][1]) * yw) for j in range(nb)]
+                for i in range(nt)
+            ]
+            euclid = [
                 [math.hypot(match_blobs[j]["x"] - preds[i][0], match_blobs[j]["y"] - preds[i][1]) for j in range(nb)]
                 for i in range(nt)
             ]
             if nt <= 32 and nb <= 32:
                 gated = [
-                    [raw_cost[i][j] if raw_cost[i][j] <= gates[i] else big for j in range(nb)]
+                    [raw_cost[i][j] if euclid[i][j] <= gates[i] else big for j in range(nb)]
                     for i in range(nt)
                 ]
                 for i, j in _hungarian_min_cost(gated):
-                    if raw_cost[i][j] <= gates[i]:
+                    if euclid[i][j] <= gates[i]:
                         matched_t[i] = j
                         matched_b.add(j)
             else:
-                edges = sorted((raw_cost[i][j], i, j) for i in range(nt) for j in range(nb) if raw_cost[i][j] <= gates[i])
+                edges = sorted((raw_cost[i][j], i, j) for i in range(nt) for j in range(nb) if euclid[i][j] <= gates[i])
                 for _, i, j in edges:
                     if i not in matched_t and j not in matched_b:
                         matched_t[i] = j
@@ -450,12 +481,14 @@ class IO:
                 b = match_blobs[matched_t[i]]
                 nx, ny = float(b["x"]), float(b["y"])
                 dx, dy = nx - tr["x"], ny - tr["y"]
+                step_scale = 1.0 / float(tr.get("missed", 0) + 1)
+                sdx, sdy = dx * step_scale, dy * step_scale
                 pvx, pvy = tr.get("vx", 0.0), tr.get("vy", 0.0)
                 if pvx == 0.0 and pvy == 0.0:
-                    vx, vy = dx, dy
+                    vx, vy = sdx, sdy
                 else:
-                    vx = 0.75 * dx + 0.25 * pvx
-                    vy = 0.75 * dy + 0.25 * pvy
+                    vx = 0.75 * sdx + 0.25 * pvx
+                    vy = 0.75 * sdy + 0.25 * pvy
                 # Smooth speed_s with an EMA + 1.2px quantization deadband so ±0.5px 60 FPS
                 # centroid jitter averages to ~0 px/s when stationary while reacting in <50ms!
                 inst_vx_s = 0.0 if abs(dx) < 1.2 else (dx / dt)
@@ -466,7 +499,7 @@ class IO:
                 next_tracks.append({
                     "id": tr["id"], "x": nx, "y": ny, "vx": vx, "vy": vy,
                     "speed": math.hypot(vx, vy),
-                    "vx_s": vx_s, "vy_s": vy_s, "speed_s": math.hypot(vx_s, vy_s), "t": now,
+                    "vx_s": vx_s, "vy_s": vy_s, "speed_s": math.hypot(vx_s, vy_s), "t": now, "_mv_t": now, "_dup": 0,
                     "area": int(b.get("area", 0)), "missed": 0, "blob": b,
                 })
             elif tr.get("missed", 0) + 1 <= max_missed:
@@ -480,7 +513,7 @@ class IO:
                 next_tracks.append({
                     **tr, "x": nx, "y": ny, "vx": nvx, "vy": nvy,
                     "speed": math.hypot(nvx, nvy),
-                    "vx_s": vx_s, "vy_s": vy_s, "speed_s": math.hypot(vx_s, vy_s), "t": now,
+                    "vx_s": vx_s, "vy_s": vy_s, "speed_s": math.hypot(vx_s, vy_s), "t": now, "_mv_t": now, "_dup": 0,
                     "missed": m_next,
                 })
 
@@ -491,7 +524,7 @@ class IO:
                 next_tracks.append({
                     "id": tid, "x": float(b["x"]), "y": float(b["y"]),
                     "vx": 0.0, "vy": 0.0, "speed": 0.0,
-                    "vx_s": 0.0, "vy_s": 0.0, "speed_s": 0.0, "t": now,
+                    "vx_s": 0.0, "vy_s": 0.0, "speed_s": 0.0, "t": now, "_mv_t": now,
                     "area": int(b.get("area", 0)), "missed": 0, "blob": b,
                 })
         return next_tracks
@@ -962,6 +995,7 @@ class IO:
         min_area: int = 90,
         max_dim: int = 42,
         lock_box=None,
+        holding_hint: bool | None = None,
     ) -> dict | None:
         """General hollow-crosshair/reticle tracker with MORPH_CLOSE + cyan->green lock + gold/amber holding detection."""
         if cv2 is None or np is None:
@@ -984,7 +1018,7 @@ class IO:
             ]
 
         # When a fixed close-up/wrist `lock_box` is provided, read its color state FIRST
-        # (cyan=empty, green=locked, gold=holding) so top-view search uses ONLY the matching
+        # (gold=holding, green=locked, cyan=empty) so top-view search uses ONLY the matching
         # crosshair color and is 100% immune to green/yellow items sitting on the workspace!
         wrist_state = None
         green_px = cyan_px = gold_px = 0
@@ -997,10 +1031,13 @@ class IO:
                 green_px = int(np.count_nonzero(cv2.inRange(phsv, (42, 80, 130), (80, 255, 255))))
                 cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (84, 70, 130), (100, 255, 255))))
                 gold_px = int(np.count_nonzero(cv2.inRange(phsv, (14, 60, 130), (38, 255, 255))))
-            # Require cyan crosshair disappearance (cyan_px < 40) so a green item underneath an unlocked
-            # cyan crosshair NEVER triggers false mid-air locks!
-            locked = (green_px >= 90) and (cyan_px < 40)
-            holding = (not locked) and (gold_px >= 35) and (cyan_px < 40)
+            # Check `holding` BEFORE `locked` so holding a giant green item (green_px=4600 + gold_px=110)
+            # ALWAYS selects gold crosshair tracking instead of locking onto green items in bins!
+            if holding_hint is not None:
+                holding = bool(holding_hint)
+            else:
+                holding = (gold_px >= 35) and (cyan_px < 40)
+            locked = (not holding) and (green_px >= 90) and (cyan_px < 40)
             wrist_state = "gold" if holding else ("green" if locked else "cyan")
 
         found_gold = False

@@ -930,15 +930,22 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(c2)
             self.assertTrue(c2["locked"])
             self.assertFalse(c2["holding"])
-            # Gold/yellow held-item crosshair WITH a bright green cube on the belt -> MUST track the gold crosshair!
+            # Gold/yellow held-item crosshair on top of a GIANT green cube (green_px=4600!) -> MUST track gold crosshair!
             rc_gold = np.full((800, 1280, 3), 50, dtype=np.uint8)
             rc_gold[455:477, 1020:1042] = (35, 225, 65)  # green distractor cube on belt!
+            rc_gold[180:232, 1050:1110] = (40, 210, 65)  # giant green cube filling wrist camera!
             cv2.circle(rc_gold, (1122, 483), 11, (245, 205, 40), 2)
             cv2.circle(rc_gold, (1080, 205), 16, (245, 205, 40), 3)
             c3 = io_obj.ring_cursor(rc_gold, (915, 415, 1245, 575), lock_box=(1050, 180, 1110, 232))
             self.assertIsNotNone(c3)
             self.assertAlmostEqual(c3["x"], 1122, delta=4)
             self.assertTrue(c3["holding"])
+            self.assertFalse(c3["locked"])
+            # Explicit holding_hint=True overrides any wrist color ambiguity
+            c4 = io_obj.ring_cursor(rc_gold, (915, 415, 1245, 575), lock_box=(1050, 180, 1110, 232), holding_hint=True)
+            self.assertIsNotNone(c4)
+            self.assertAlmostEqual(c4["x"], 1122, delta=4)
+            self.assertTrue(c4["holding"])
 
             # 4) io.horizontal_bars: single centered progress bar growing past W//2 MUST stay slot=0!
             hb = np.full((800, 1280, 3), 24, dtype=np.uint8)
