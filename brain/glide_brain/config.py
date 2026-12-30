@@ -1,5 +1,5 @@
 """Settings, later ones winning: these defaults, the conf file inside a packaged
-Glide.app if there is one, the team conf file ~/.config/glide/glide.conf (TOML,
+Glide.app if there is one, the conf file ~/.config/glide/glide.conf (TOML,
 installed by `make app` from ./glide.conf; holds the API keys under [keys]), a personal
 ~/.config/glide/config.json, then the chosen set of models (`models`, see SETS). Keys are looked up in the environment, then in
 the conf files, then in the login Keychain (service dev.glide.app). fit() then makes do with the keys there are.

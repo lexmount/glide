@@ -14,7 +14,7 @@
 	<key>LSUIElement</key><true/>
 	<key>NSMicrophoneUsageDescription</key><string>Glide listens when you press its microphone button or hold Right Option.</string>
 	<key>NSAccessibilityUsageDescription</key><string>Glide reads and operates apps for you.</string>
-	<key>NSLocalNetworkUsageDescription</key><string>Glide connects to the model gateway on your company network.</string>
+	<key>NSLocalNetworkUsageDescription</key><string>Glide connects to a model service on your local network, if you use one.</string>
 	<key>NSAppleEventsUsageDescription</key><string>Glide controls apps when you ask it to.</string>
 </dict>
 </plist>

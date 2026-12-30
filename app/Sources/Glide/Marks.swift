@@ -13,15 +13,13 @@ final class Marks {
         guard let main = NSScreen.screens.first else { return }
         // Top-left global -> AppKit bottom-left global.
         let ap = CGPoint(x: p.x, y: main.frame.maxY - p.y)
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(ap) }) ?? NSScreen.main else { return }
         let r = max(14, min(radius, 260))
         let probe = NSTextField(labelWithString: text ?? "")
         probe.font = .systemFont(ofSize: 14, weight: .semibold)
         let labelW: CGFloat = (text?.isEmpty ?? true) ? 0 : min(420, probe.intrinsicContentSize.width + 32)
         let w = max(r * 2 + 24, labelW + 12)
         let h = r * 2 + 24 + (text == nil ? 0 : 40)
-        var frame = NSRect(x: ap.x - w / 2, y: ap.y - r - 12 - (text == nil ? 0 : 40), width: w, height: h)
-        frame = frame.intersection(screen.frame).isEmpty ? frame : frame
+        let frame = NSRect(x: ap.x - w / 2, y: ap.y - r - 12 - (text == nil ? 0 : 40), width: w, height: h)
         let panel = NSPanel(contentRect: frame, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered,
                             defer: false)
         panel.level = .screenSaver

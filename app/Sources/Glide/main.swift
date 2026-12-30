@@ -212,10 +212,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return Unmanaged.passUnretained(event)
         }, userInfo: me) else {
-            try? "tap: failed".write(toFile: NSTemporaryDirectory() + "glide-tap.txt", atomically: true, encoding: .utf8)
+            toBrain(["type": "log", "text": "mouse: cannot be watched, Glide will not notice when the user takes over"])
             return
         }
-        try? "tap: installed".write(toFile: NSTemporaryDirectory() + "glide-tap.txt", atomically: true, encoding: .utf8)
         userTap = tap
         CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
@@ -552,20 +551,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     await MainActor.run { overlay.setVisible(true) }
                 }
             } else { err = "no target" }
-        case "test_user_move":
-            // Tests only: an untagged mouse move, as if the user nudged the mouse.
-            var p = CGEvent(source: nil)?.location ?? .zero
-            Input.lastActAt = .distantPast
-            for _ in 0..<12 {
-                p.x += 10; p.y += 4
-                let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)
-                ev?.setIntegerValueField(.mouseEventDeltaX, value: 10)
-                ev?.setIntegerValueField(.mouseEventDeltaY, value: 4)
-                ev?.post(tap: .cghidEventTap)
-                usleep(15_000)
-            }
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            return ["ok": true]
         case "release":
             Input.release()
         case "hold":
@@ -614,8 +599,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let ttl = b["ttl"] as? Double ?? 6
             let r = radius == 0 ? 34 : radius
             await MainActor.run { marks.mark(at: p, radius: r, text: text, ttl: ttl) }
-        case "clear_marks":
-            await MainActor.run { marks.clear() }
         case "type":
             // Focus the field with a real click (Electron ignores AXFocused), select its
             // text when asked to replace it, then paste.

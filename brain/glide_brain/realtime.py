@@ -82,7 +82,7 @@ PURE_URL = re.compile(r"^(?:请|帮我|给我)?(?:打开|访问|去|上|进入)(
 OPEN_VERB = re.compile(r"^(?:请|麻烦|帮我|给我)*(?:打开|切到|切换到|回到|开一下|启动)\s*([^\s，,。！？!?、]{1,16})")
 
 
-UNREACHABLE = "网络有问题，连不上模型服务，请检查网络后再试。模型在公司内网时，还要连上 VPN，并在 系统设置 → 隐私与安全性 → 本地网络 里打开 Glide"
+UNREACHABLE = "网络有问题，连不上模型服务，请检查网络后再试。如果模型服务在内网，还要连上 VPN，并在 系统设置 → 隐私与安全性 → 本地网络 里打开 Glide"
 TOO_SLOW = "网络连接太慢，没等到结果，请稍后再试"
 
 
@@ -169,7 +169,7 @@ class RealtimeFront:
         self.caption = caption  # what speech recognition heard, for the overlay
         self.vision = LLM(cfg["vision"])
         self.line = Line(hands, log)
-        self.precise = LLM(cfg.get("precise") or cfg["vision"])  # drives _slow
+        self.precise = LLM(cfg.get("precise") or cfg["vision"])  # the strong model, see _drive
         self.checker = LLM(cfg["planner"])  # fast vision model that checks the claimed result
         self.request = ""
         self.resample = Resampler()
@@ -193,7 +193,6 @@ class RealtimeFront:
         self.asked_turn = -1  # turn of the response requested last
         self.t_ask = 0.0
         self.ask_n = 0
-        self.want_image = False
         self.retry_turn = -1
         self.done_n = 0
         self.failed_once = 0
@@ -237,7 +236,6 @@ class RealtimeFront:
         self.yielding = False
         self.task_open = False  # a request is being worked on (resumed after a reconnect)
         self.looks = 0  # times the strong model has looked, this task
-        self.t_task = 0.0
         self.before = ""  # what was in front when the request came
         self.set_aside: dict | None = None  # the task speech cut into, until we know what was said
         self.items: list[tuple[str, int]] = []  # (conversation item id, turn), oldest first
@@ -257,7 +255,7 @@ class RealtimeFront:
         self.t_halt = 0.0  # when the user last pressed stop
         self.asked = False  # Glide's last words were a question
         self.t_served = 0.0  # when something was last done or answered for the user
-        self.t_speech_start = 0.0  # signatures of the last actions, to stop click loops
+        self.t_speech_start = 0.0  # when the user last began to speak
         self.early: list[bytes] = []  # audio heard while the session is still connecting
         self.t_commit = 0.0
         self.t_connected = 0.0
@@ -1332,7 +1330,7 @@ class RealtimeFront:
             self.outbox.put_nowait(_ev("conversation.item.create", item={
                 "type": "message", "role": "user", "content": [{"type": "input_text", "text":
                     "（用户刚才动了鼠标或键盘，Glide 让开了一下，没执行完的动作已丢弃。看最新屏幕，接着把任务做完。）"}]}))
-            await self._observe(after_action=True)
+            await self._observe()
             await self._go_on()
         except asyncio.CancelledError:
             raise
@@ -1351,11 +1349,6 @@ class RealtimeFront:
         self.steps, self.notes, self.request = [], [], ""
         self.items, self.obs_kept, self.obs_item = [], [], None
         self.yielding, self.t_first_action, self.past, self.lag = False, 0.0, [], 0.0
-        if self.ws is not None:
-            await self.ws.close()
-
-    async def drop(self) -> None:
-        """Debug: close the connection as if the network dropped."""
         if self.ws is not None:
             await self.ws.close()
 
@@ -1608,7 +1601,7 @@ class RealtimeFront:
         self.speaking = True
         try:
             self.voice = await asyncio.create_subprocess_exec(
-                "/usr/bin/say", "-v", self.rt.get("voice", "Tingting"), "-r", str(self.rt.get("rate", 230)), text[:400])
+                "/usr/bin/say", "-v", self.rt.get("voice", "Tingting"), "-r", str(self.rt.get("rate", 230)), "--", text[:400])
             await self.voice.wait()
             await asyncio.sleep(0.25)  # room echo
         finally:
@@ -1781,7 +1774,7 @@ class RealtimeFront:
         self.outbox.put_nowait(_ev("conversation.item.create", item={
             "type": "function_call_output", "call_id": call_id, "output": result}))
 
-    async def _observe(self, fresh_s: float = 0.0, after_action: bool = False) -> None:
+    async def _observe(self, fresh_s: float = 0.0) -> None:
         """Put the current screen into the conversation, replacing the last one.
         With fresh_s, an observation that recent (and no action since) is reused:
         the screen stream keeps it current, and the model has already seen it."""
@@ -1792,19 +1785,7 @@ class RealtimeFront:
         except Exception as exc:  # noqa: BLE001
             self.log(f"realtime: observe failed: {exc}")
             return
-        image = True
-        if after_action and self.rt.get("text_first", False) and not self.want_image:
-            # Controls first, pixels when needed: a new screenshot costs the model
-            # ~1.5 s more per round. Send it when the controls cannot tell what
-            # happened: few controls (WeChat, canvases, games), another app or
-            # window, or a list that did not change.
-            els = obs.get("elements") or []
-            prev = self.obs or {}
-            same_list = self._sig(obs)[2] == self._sig(prev)[2]
-            image = (len(els) < 25 or obs.get("app") != prev.get("app") or obs.get("window") != prev.get("window")
-                     or same_list)
-        self.want_image = False
-        self._put_obs(obs, image=image)
+        self._put_obs(obs)
 
     async def _observe_safely(self) -> dict:
         """An observation that never hangs the task: 8 s, then once more
@@ -1860,7 +1841,7 @@ class RealtimeFront:
             else:
                 self.obs_at = time.perf_counter()
 
-    def _put_obs(self, obs: dict, image: bool = True) -> None:
+    def _put_obs(self, obs: dict) -> None:
         self.obs_sig = self._sig(obs)
         self.obs_at = time.perf_counter()
         shot = obs.get("screenshot")
@@ -1881,10 +1862,9 @@ class RealtimeFront:
         self.obs_n += 1
         self.obs_item = f"glideobs{self.obs_n}"
         self.obs_consumed = False
-        note = "" if image or not shot else "（这次只有元素清单、没附截图；需要看画面就调用 look）"
-        content = [{"type": "input_text", "text": f"屏幕 #{self.obs_n}（{time.strftime('%H:%M:%S')}，以编号最大的屏幕为准）{note}：\n"
+        content = [{"type": "input_text", "text": f"屏幕 #{self.obs_n}（{time.strftime('%H:%M:%S')}，以编号最大的屏幕为准）：\n"
                     + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 5000)))}]
-        if shot and image:
+        if shot:
             content.append({"type": "input_image", "image_url": "data:image/jpeg;base64," + shot["image"]})
         self.outbox.put_nowait(_ev("conversation.item.create", item={
             "id": self.obs_item, "type": "message", "role": "user", "content": content}))

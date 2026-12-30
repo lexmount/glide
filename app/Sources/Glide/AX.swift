@@ -33,7 +33,6 @@ final class AXReader {
     /// The app the element list was read from: numbers mean nothing in another app.
     private(set) var lastPid: pid_t = 0
     private var primed = Set<pid_t>()
-    private var primedAt: [pid_t: Date] = [:]
 
     static let inputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
     static let keepRoles: Set<String> = [
@@ -102,27 +101,22 @@ final class AXReader {
         return t.count > n ? String(t.prefix(n)) + "…" : t
     }
 
-    /// Chromium and Electron apps (Feishu, Chrome, VS Code…) build their
-    /// accessibility tree only when asked.
     /// Ask an app to expose its full accessibility tree as soon as it runs:
     /// Chromium and Electron build theirs (web pages included) over a few
     /// seconds, so asking only when Glide first looks finds an empty page.
     func primeAhead(_ pid: pid_t) {
         guard !primed.contains(pid) else { return }
         primed.insert(pid)
-        primedAt[pid] = Date()
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
     }
 
-    func prime(_ app: AXUIElement, pid: pid_t) {
+    /// The same when it is needed at once: wait a moment for the tree.
+    func prime(_ pid: pid_t) {
         guard !primed.contains(pid) else { return }
-        primed.insert(pid)
-        primedAt[pid] = Date()
-        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        primeAhead(pid)
         usleep(250_000)
     }
 
@@ -132,7 +126,7 @@ final class AXReader {
         lastPid = pid
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
-        prime(app, pid: pid)
+        prime(pid)
         var root: AXUIElement = app
         var title = ""
         var winFrame: CGRect? = nil
@@ -174,7 +168,7 @@ final class AXReader {
                     let desc = str(e, kAXDescriptionAttribute)
                     let value = str(e, kAXValueAttribute)
                     let ph = str(e, kAXPlaceholderValueAttribute)
-                    var name = !title.isEmpty ? title : (!desc.isEmpty ? desc : (!input && role != "AXStaticText" ? "" : ""))
+                    var name = !title.isEmpty ? title : desc
                     if name.isEmpty && role == "AXStaticText" { name = value }
                     if name.isEmpty && input { name = ph }
                     if name.isEmpty { name = str(e, kAXHelpAttribute) }

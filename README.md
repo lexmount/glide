@@ -64,7 +64,7 @@ What happens when you ask for something:
 
 ## Download
 
-[**Download Glide**](https://github.com/lexmount/glide/releases/latest) for Apple silicon Macs with macOS 14 or later. It contains no keys: you add your own in Settings, see step 2 below for which ones. It is not notarized by Apple, so the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
+[**Download Glide**](https://github.com/lexmount/glide/releases/latest) for Apple silicon Macs with macOS 14 or later. It contains no keys: you add your own in Settings, see step 2 below for which ones. Version 0.3.3 and earlier are not notarized by Apple, so their first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
 
 ## Installation (5 minutes)
 
@@ -124,7 +124,7 @@ Things to try:
 
 ## Configuration
 
-Settings are applied in this order, each overriding the one before: defaults in `brain/glide_brain/config.py` → `~/.config/glide/glide.conf` (team configuration) → `~/.config/glide/config.json` (personal overrides, optional) → the chosen [set of models](#sets-of-models). After a change, open Settings (⌘, in the ◉ menu) and press the button at the bottom right to reload. The one at the bottom left opens `~/.config/glide/glide.conf`. `make app` replaces that file with the `glide.conf` in the repository only if the latter is newer, and keeps the old one as `glide.conf.bak`.
+Settings are applied in this order, each overriding the one before: defaults in `brain/glide_brain/config.py` → `~/.config/glide/glide.conf` (keys and models) → `~/.config/glide/config.json` (personal overrides, optional) → the chosen [set of models](#sets-of-models). After a change, open Settings (⌘, in the ◉ menu) and press the button at the bottom right to reload. The one at the bottom left opens `~/.config/glide/glide.conf`. `make app` replaces that file with the `glide.conf` in the repository only if the latter is newer, and keeps the old one as `glide.conf.bak`.
 
 ### Without some of the keys
 
@@ -184,7 +184,7 @@ We recommend the defaults. To change one, put only that setting in `~/.config/gl
 
 | Role | Setting | Recommended (default) | Alternatives | Notes |
 | --- | --- | --- | --- | --- |
-| Main realtime model: hears speech, watches the screen, calls tools | `realtime.model` | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini` (faster and cheaper, weaker on complex tasks; not fully regression-tested) | Must support the OpenAI Realtime protocol (audio input and tool calls). The qwen omni / audio realtime models on the gateway use a different protocol and cannot be swapped in yet |
+| Main realtime model: hears speech, watches the screen, calls tools | `realtime.model` | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini` (faster and cheaper, weaker on complex tasks; not fully regression-tested) | Must support the OpenAI Realtime protocol (audio input and tool calls). Qwen's omni and realtime audio models use a different protocol and cannot be swapped in yet |
 | Works from the screen: every step after the first reply, drawing, dragging, questions about images | `precise.model` | `gpt-6.3-astra` | `gpt-6.1-terra` (same as Skydive) and `gpt-6.2-sol`: about as good and a little faster per look, but need more looks; `gpt-6-luna` (clearly worse at locating things) | Takes most of the steps, at about 3–5 s per look, so a slower model slows everything down. Must accept images and return pixel coordinates |
 | Fast hands: things that move by themselves and are missed if you are half a beat late | `reflex.model` | `qwen3.7-flash` (thinking off) | `qwen3.8-flash` (more accurate, about 0.2 s slower each time); `qwen3.5-flash` (faster, slightly more misclicks) | Must locate a target in an image within 1 s, with coordinates from 0 to 1000. `precise` writes the rules; this model only follows them |
 | Checking results | `vision.model` | `gpt-6-luna` | `gpt-6.1-terra` (tested, checks about as well) | Runs after the reply, so it does not affect response time |
@@ -246,8 +246,9 @@ With a Developer ID certificate the image is signed and notarized (`scripts/rele
 - Glide does not click macOS permission prompts. Allowing or denying them is up to you.
 - It pauses for 2.5 s before sending messages, deleting or paying, and Esc or your voice cancels. It does click and send on your behalf, so keep an eye on anything that goes to other people.
 - Keystrokes and text go only to the app the current task is working in: the one in front when you gave the command, or one opened during the task. Terminals are not specially blocked. If a terminal is in front when you give a command, Glide may type into it.
+- With each sentence you speak, Doubao recognition also gets the hotwords, so that it writes names correctly: the names of your apps, names seen on the screen and, if lark-cli is signed in, those of your Lark chats, including people. Your last few requests go along too. The names are kept in `~/Library/Application Support/Glide/lexicon.json`.
 - In always-listening mode, microphone audio is sent continuously to the realtime model and to Doubao recognition (both billed by usage), and screenshots are sent to the models. Turn it off when you are not using it.
 
 ## License
 
-[Apache License 2.0](LICENSE)
+[Apache License 2.0](LICENSE). Code taken from other projects is listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
