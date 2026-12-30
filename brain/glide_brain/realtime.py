@@ -256,6 +256,7 @@ class RealtimeFront:
         self.t_last_act = 0.0
         self.caption_at = 0.0
         self.t_halt = 0.0  # when the user last pressed stop
+        self.t_served = 0.0  # when something was last done or answered for the user
         self.t_speech_start = 0.0  # signatures of the last actions, to stop click loops
         self.early: list[bytes] = []  # audio heard while the session is still connecting
         self.t_commit = 0.0
@@ -1365,8 +1366,15 @@ class RealtimeFront:
         if not said:
             return None
         names = set(self.installed) | set(self.obs.get("apps") or [])
-        hits = [n for n in names if said.startswith(n.lower()) or (len(said) >= 2 and n.lower().startswith(said))]
-        return max(hits, key=len) if hits else None
+        # The name itself; else the one that adds least to what was said; else one with more words after it.
+        if hits := [n for n in names if n.lower() == said or len(said) >= 2 and n.lower().startswith(said)]:
+            return min(hits, key=lambda n: (len(n), n))
+        return max((n for n in names if said.startswith(n.lower())), key=len, default=None)
+
+    def _name_may_go_on(self, said: str) -> bool:
+        """"微信" may be the beginning of "微信开发者工具"."""
+        said = said.strip().lower()
+        return any(n.lower().startswith(said) and len(n) > len(said) for n in {*self.installed, *(self.obs.get("apps") or [])})
 
     def pure_open(self, text: str) -> str | None:
         """'打开飞书' and nothing else: no model needed."""
@@ -1401,6 +1409,7 @@ class RealtimeFront:
         self.turn += 1
         self.interrupt()
         self.set_aside = None
+        self.t_served = time.perf_counter()
         ok = True
         if not already:
             r = await self.hands.act({"op": "open", "app": app})
@@ -1422,7 +1431,7 @@ class RealtimeFront:
         if not m or self.ws is None:
             return
         app = self.resolve_app(m.group(1))
-        if not app:
+        if not app or m.end() == len(text.rstrip()) and self._name_may_go_on(m.group(1)):
             return
         if app in self.early_opened or (self.obs.get("app") or "").lower().startswith(app.lower()):
             return
@@ -1511,13 +1520,38 @@ class RealtimeFront:
             return
         asyncio.create_task(self._submit_text(text, time.perf_counter()))
 
+    # -- push to talk: every word is for Glide ----------------------------
+
+    def key_down(self) -> None:
+        """What is under way waits until we know what they want."""
+        self._speech_started()
+
+    async def key_up(self, text: str) -> None:
+        said = text.strip()
+        bare = re.sub(r"\W", "", said)
+        if STOP_ONLY.match(said):
+            self.log(f"realtime: {said!r}, stopping")
+            self.halt()
+            await self.hands.status("stopped", "已停止", self.steps)
+        elif not bare or FILLER.match(bare):
+            self.exec_task = asyncio.create_task(self._go_on_or_rest())
+        elif cut := (self.set_aside or {}).get("request"):  # a change to what they cut into
+            self.said = said
+            await self._submit_text(self._cut_into(cut, said), time.perf_counter(), said)
+        else:
+            self.submit(said)
+
+    async def _go_on_or_rest(self) -> None:
+        if not await self._pick_up():
+            await self.hands.status("idle", "")
+
     def halt(self) -> None:
         """The user pressed stop: the task ends, and so does what they said before."""
         self.t_halt = time.perf_counter()
         self.task_open, self.set_aside, self.untold = False, None, None
         self.interrupt()
 
-    async def _submit_text(self, text: str, t: float) -> None:
+    async def _submit_text(self, text: str, t: float, show: str = "") -> None:
         for _ in range(100):  # first request right after start: wait for the session
             if self.ws is not None or self.rt.get("typed_direct", True):
                 break
@@ -1536,7 +1570,7 @@ class RealtimeFront:
         self.request = text
         self.task_open = True
         self.t_task = time.perf_counter()
-        await self.hands.status("thinking", text, [])
+        await self.hands.status("thinking", show or text, [])
         await self._observe(fresh_s=2.0)
         self.outbox.put_nowait(_ev("conversation.item.create", item={
             "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}))
@@ -2112,6 +2146,8 @@ class RealtimeFront:
                     self.task_open = False
                     await self.hands.status("idle", "常听中")
                 return
+            if calls or text:
+                self.t_served = time.perf_counter()
             if not calls and self.steps and self.task_open:
                 # Asked to go on with a task and no action came: not "nothing to do".
                 await self._take_over(self.request)
@@ -2222,6 +2258,7 @@ class RealtimeFront:
     async def _take_over(self, goal: str, first: list[dict] | None = None) -> None:
         """The strong model does the (rest of the) task, then the usual ending."""
         turn0, t0 = self.turn, time.perf_counter()
+        self.t_served = t0
         await self.hands.status("thinking", "看屏幕…", self.steps)
         try:
             finished, seen_done = await self._drive(goal, turn0, first)
@@ -2246,7 +2283,8 @@ class RealtimeFront:
 
     async def _finish(self, finished: str, seen_done: bool = False) -> None:
         self.task_open = False
-        secs = time.perf_counter() - self.t_stop
+        self.t_served = time.perf_counter()
+        secs = self.t_served - self.t_stop
         finished = EMOJI.sub("", finished).strip() or "完成了"
         self.past = (self.past + [{"request": self.request, "steps": list(self.steps), "result": finished}])[-6:]
         self.log(f"realtime: done in {secs:.1f} s after speech end, {len(self.steps)} step(s): {finished}")

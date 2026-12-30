@@ -112,9 +112,9 @@ class CaptionFront(RealtimeFront):
         self.unjudged = True
         self._speech_taken()
 
-    async def _submit_text(self, text: str, t: float) -> None:
+    async def _submit_text(self, text: str, t: float, show: str = "") -> None:
         self.unjudged = False  # typed: meant for Glide
-        await super()._submit_text(text, t)
+        await super()._submit_text(text, t, show)
 
     def _judge(self, said: str) -> None:
         pass  # _decide asks before anything is done

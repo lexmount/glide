@@ -362,7 +362,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         stateLabel.textColor = waiting ? rgb(0xFBBF24) : NSColor(white: 1, alpha: 0.55)
         textLabel.stringValue = text.isEmpty ? "…" : text
         input.placeholderAttributedString = NSAttributedString(
-            string: listening ? (note.isEmpty ? "常听中，直接说话，或在这里输入…" : note) : voice ? "输入指令，或按两下右 Option 说话" : "输入指令",
+            string: listening ? (note.isEmpty ? "一直在听，直接说话…" : note) : voice ? "按住右 Option 说话，或在这里输入" : "输入指令",
             attributes: [.foregroundColor: NSColor(white: 1, alpha: 0.4), .font: NSFont.systemFont(ofSize: 14)])
         orb.setState(idle && listening ? "armed" : (idle ? "idle" : state))
 
@@ -372,11 +372,11 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         style(chip, title: chipTitle, size: 12, color: NSColor(white: 1, alpha: 0.8), bg: NSColor(white: 1, alpha: 0.1))
 
         if listening {
-            style(mic, title: "● 停止常听", size: 13, color: rgb(0xFDA4AF), bg: rgb(0xF43F5E, 0.2), weight: .semibold)
+            style(mic, title: "暂停", size: 13, color: rgb(0xFDA4AF), bg: rgb(0xF43F5E, 0.2), weight: .semibold)
         } else if !voice {
             style(mic, title: "语音未配置", size: 13, color: NSColor(white: 1, alpha: 0.45), bg: NSColor(white: 1, alpha: 0.08))
         } else {
-            style(mic, title: "开始常听", size: 13, color: rgb(0x1E1B4B), bg: rgb(0xC7D2FE), weight: .semibold)
+            style(mic, title: "常听", size: 13, color: NSColor(white: 1, alpha: 0.8), bg: NSColor(white: 1, alpha: 0.1), weight: .semibold)
         }
 
         let body = NSMutableAttributedString()

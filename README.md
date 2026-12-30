@@ -93,8 +93,8 @@ You can speak or type in English or Chinese. The app's own menus, buttons and st
 
 | Action | Effect |
 | --- | --- |
-| Double-tap right Option | Turn always-listening mode on or off (the menu bar icon shows when it is on). Just speak; speaking interrupts whatever Glide is doing |
-| Hold right Option and speak | Push-to-talk: Glide acts when you let go |
+| Hold right Option and speak | The usual way: Glide listens only while you hold the key and acts when you let go. Hold it again during a task to change or stop it |
+| Double-tap right Option | Always listening, on or off. Just speak; speaking interrupts whatever Glide is doing. It hears everybody in the room, so it is for quiet places, and it pauses by itself when nothing was asked for two minutes (`realtime.listen_idle_s`) |
 | Double-tap Esc | Stop the current task |
 | Text field in the bar | Type a task and press Return. Focus goes back to the app you were in |
 | Buttons in the bar | Turn listening on or off, expand the steps and result, or open the "⋯" menu for settings, permissions, hiding the bar or quitting |

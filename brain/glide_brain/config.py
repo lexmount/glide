@@ -73,6 +73,7 @@ DEFAULTS = {
         # through speakers it hears itself). false pauses the mic meanwhile, so
         # only the first short sentence is spoken and the rest stays in the bar.
         "barge_in": False,
+        "listen_idle_s": 120,  # always listening ends when nothing was asked for so long; 0: never
         "voice": "Tingting",
         "rate": 230,
     },

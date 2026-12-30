@@ -386,6 +386,73 @@ class Typed(unittest.IsolatedAsyncioTestCase):
         self.assertIn("conversation.item.create", sent)  # but it knows of it, for what is said next
 
 
+class PushToTalk(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.goals, self.fronts = [], []
+        for model in ("gpt-realtime-2.1", ""):  # with a realtime model, and with speech recognition alone
+            cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+            cfg["realtime"].update(speak=False, model=model)
+            f = captions.front(cfg, Hands(), lambda m: None)
+            f.goals = []
+
+            async def drive(goal, turn0, first=None, f=f):
+                f.goals.append(goal)
+                await asyncio.sleep(0.3)
+                return "ok", True
+            f._drive, f.ws = drive, object()
+            f.installed = ["微信", "WeChat", "微信开发者工具", "企业微信"]
+            self.fronts.append(f)
+
+    async def say(self, f, text, held=0.05):
+        f.key_down()
+        await asyncio.sleep(held)
+        await f.key_up(text)
+        await asyncio.sleep(0.05)
+
+    async def test_a_change_keeps_what_was_asked_before(self):
+        for f in self.fronts:
+            await self.say(f, "写一首诗")
+            await self.say(f, "改成红色")
+            self.assertEqual(len(f.goals), 2)
+            self.assertIn("写一首诗", f.goals[1])
+            self.assertIn("改成红色", f.goals[1])
+
+    async def test_stop_stops(self):
+        for f in self.fronts:
+            await self.say(f, "写一首诗")
+            await self.say(f, "停")
+            await asyncio.sleep(0.4)
+            self.assertEqual((len(f.goals), f.task_open, f.hands.states[-1]), (1, False, "stopped"))
+
+    async def test_nothing_said_goes_on(self):
+        for f in self.fronts:
+            await self.say(f, "写一首诗")
+            await self.say(f, "嗯")
+            await asyncio.sleep(0.4)
+            self.assertEqual((f.goals[1:], f.task_open), (["写一首诗"], False))
+            await self.say(f, "")
+            await asyncio.sleep(0.1)
+            self.assertEqual((len(f.goals), f.hands.states[-1]), (2, "idle"))
+
+    async def test_the_app_that_was_named(self):
+        f = self.fronts[0]
+        for said, app in (("微信", "微信"), ("微信开发者工具", "微信开发者工具"), ("微信开发", "微信开发者工具"), ("企业微信", "企业微信"),
+                          ("wechat", "WeChat"), ("微信然后", "微信"), ("微", None), ("日历", None)):
+            self.assertEqual(f.resolve_app(said), app, said)
+        opened = []
+
+        async def act(op):
+            opened.append(op["app"])
+            return {"ok": True}
+        f.hands.act = act
+        f.partial("帮我打开微信")  # may go on
+        await asyncio.sleep(0.05)
+        self.assertEqual(opened, [])
+        f.partial("帮我打开微信，然后")
+        await asyncio.sleep(0.05)
+        self.assertEqual(opened, ["微信"])
+
+
 class Claims(unittest.IsolatedAsyncioTestCase):
     async def test_nothing_done_is_not_done(self):
         for say, looks in (("已删除 Rosella 的邮件", 2), ("Deleted the email", 2), ("第一条是苹果", 1), ("The first one is red", 1)):

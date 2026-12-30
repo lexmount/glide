@@ -26,7 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var optionDown = false
     var optionDownAt = Date.distantPast
     var lastTap = Date.distantPast
-    let listenItem = NSMenuItem(title: "常听模式（连按两下右 Option）", action: #selector(toggleListening), keyEquivalent: "")
+    let listenItem = NSMenuItem(title: "一直听着（连按两下右 Option）", action: #selector(toggleListening), keyEquivalent: "")
     let modelMenu = NSMenu()
     let settings = SettingsWindow()
     lazy var permissions = PermissionsWindow(model: settings.model)
