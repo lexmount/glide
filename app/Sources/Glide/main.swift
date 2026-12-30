@@ -22,11 +22,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var brain: Process?
     var brainIn: FileHandle?
     var talking = false
+    var talkingByClick = false
+    var optionSeen = false
     var listening = false
     var optionDown = false
     var optionDownAt = Date.distantPast
     var lastTap = Date.distantPast
-    let listenItem = NSMenuItem(title: "常听模式（连按两下右 Option）", action: #selector(toggleListening), keyEquivalent: "")
+    let listenItem = NSMenuItem(title: "一直听着（连按两下右 Option）", action: #selector(toggleListening), keyEquivalent: "")
     let modelMenu = NSMenu()
     let settings = SettingsWindow()
     lazy var permissions = PermissionsWindow(model: settings.model)
@@ -71,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         installKeys()
         overlay.onSubmit = { [weak self] t in self?.give(t) }
         overlay.onToggleListen = { [weak self] in self?.toggleListening() }
+        overlay.onMic = { [weak self] in self?.micPressed() }
         overlay.onCheckPerms = { [weak self] in self?.openPermissions() }
         overlay.onSettings = { [weak self] in self?.openSettings() }
         overlay.onQuit = { [weak self] in self?.quit() }
@@ -173,6 +176,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func installKeys() {
         NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged]) { [weak self] e in self?.flags(e) }
         NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] e in self?.keyDown(e) }
+        // (and while Glide itself has the keyboard, which the ones above do not see)
+        NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] e in
+            if e.type == .keyDown { self?.keyDown(e) } else { self?.flags(e) }
+            return e
+        }
+        watchOption()
         installUserWatch()
         NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] e in
             guard let self, let cg = e.cgEvent else { return }
@@ -223,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if type == .keyDown && e.getIntegerValueField(.keyboardEventKeycode) == 53 { return }  // Esc has its own meaning
+        if type == .leftMouseDown && overlay.covers(e.location) { return }  // Glide's own buttons: no takeover
         // The window server sends pointer events of its own when windows change
         // under the pointer (an app Glide just opened): not the user.
         if Input.acting || Date().timeIntervalSince(Input.lastActAt) < 0.6 { lastMouse = e.location; return }
@@ -246,26 +256,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 
     // Hold Right Option: push to talk. Tap it twice: always listening on/off.
+    // The button on the bar: one sentence, which ends by itself.
+
     func flags(_ e: NSEvent) {
-        guard e.keyCode == 61 else { return }  // right option
-        let down = e.modifierFlags.contains(.option)
+        if e.keyCode == 61 { option(e.modifierFlags.contains(.option)) }  // right option
+    }
+
+    /// An input method or another app may keep the key to itself, and then no event
+    /// comes. The state of the key itself still tells.
+    func watchOption() {
+        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let down = CGEventSource.keyState(.hidSystemState, key: 61)
+            if down != self.optionSeen {
+                self.optionSeen = down
+                self.option(down)
+            }
+        }
+    }
+
+    func option(_ down: Bool) {
         if down && !optionDown {
             optionDown = true
             optionDownAt = Date()
-            if !listening && setup.voiceOff.isEmpty && micReady() {
-                talking = true
-                toBrain(["type": "ptt_down"])
-                mic.start()
-                overlay.show(state: "listening", text: "…", steps: [])
-            }
+            if talking { endTalk() } else if !listening { startTalk(byClick: false) }
         } else if !down && optionDown {
             optionDown = false
             let tap = Date().timeIntervalSince(optionDownAt) < 0.3
-            if talking {
-                talking = false
-                if !listening { mic.stop() }
-                toBrain(["type": tap ? "ptt_cancel" : "ptt_up"])
-            }
+            if talking && !talkingByClick { endTalk(cancelled: tap) }
             guard tap else {
                 if !setup.voiceOff.isEmpty { overlay.show(state: "error", text: setup.voiceOff, steps: []) }
                 return
@@ -276,6 +294,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 lastTap = Date()
             }
+        }
+    }
+
+    func startTalk(byClick: Bool) {
+        guard setup.voiceOff.isEmpty, micReady() else { return }
+        (talking, talkingByClick) = (true, byClick)
+        toBrain(["type": "log", "text": byClick ? "talk: button pressed" : "talk: right Option held"])
+        toBrain(["type": "ptt_down", "click": byClick])
+        mic.start()
+        overlay.setTalking(true)
+        overlay.show(state: "listening", text: byClick ? "请说，说完会自动开始" : "请说，说完松手", steps: [])
+    }
+
+    func endTalk(cancelled: Bool = false) {
+        guard talking else { return }
+        talking = false
+        if !listening { mic.stop() }
+        toBrain(["type": cancelled ? "ptt_cancel" : "ptt_up"])
+        overlay.setTalking(false)
+        if cancelled { overlay.show(state: "idle", text: "", steps: []) }
+    }
+
+    func micPressed() {
+        if !setup.voiceOff.isEmpty {
+            overlay.show(state: "error", text: setup.voiceOff, steps: [])
+            openSettings()
+        } else if listening {
+            setListening(false)
+        } else if talking {
+            endTalk()
+        } else {
+            startTalk(byClick: true)
         }
     }
 
@@ -300,6 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if on && !micReady() { return }
+        endTalk(cancelled: true)
         listening = on
         toBrain(["type": "listen", "on": on])
         if on { mic.start() } else { mic.stop() }
@@ -312,6 +363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func keyDown(_ e: NSEvent) {
         guard e.keyCode == 53 else { return }  // esc
         if Date().timeIntervalSince(lastEsc) < 1.0 {
+            endTalk(cancelled: true)
             toBrain(["type": "stop"])
             overlay.show(state: "stopped", text: "已停止", steps: nil)
             lastEsc = .distantPast
@@ -404,6 +456,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let on = b["on"] as? Bool ?? false
             let now = await MainActor.run { setListening(on); return listening }
             return ["ok": now == on, "listening": now]
+        case "/talked":  // the sentence begun with the button is over
+            await MainActor.run { if talkingByClick { endTalk() } }
+            return ["ok": true]
         case "/setup":
             await MainActor.run { apply(Setup(b)) }
             return ["ok": true]

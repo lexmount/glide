@@ -23,6 +23,8 @@ from .realtime import UNREACHABLE, RealtimeFront, unreachable
 from .llm import LLM
 
 # Noises and backchannel that should not interrupt anything.
+END_S = 2.0  # so long without a new word, and the sentence begun with the button is over
+NOTHING_S = 8.0  # the same, when nothing was said at all
 FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好的?|对|是|ok)$", re.I)
 PAUSE_TIMEOUT_S = 8
 BAD_CONF = 78  # exit status: starting again is no use before the conf file is put right
@@ -57,6 +59,9 @@ async def serve() -> None:
     caption = ""
     resume_later: asyncio.Handle | None = None
     t_speech = 0.0
+    t_listen = 0.0  # when always listening was switched on
+    pressed: asyncio.TimerHandle | None = None  # push to talk
+    ending: asyncio.Task | None = None  # noqa: F841 - kept, or it may be collected
     asyncio.create_task(lexicon.refresh_feishu(log))
     if cfg["realtime"].get("enabled"):
         # One realtime session for typed, push-to-talk and always-listening requests,
@@ -136,17 +141,33 @@ async def serve() -> None:
     def partial(text: str) -> None:
         asyncio.create_task(hands.status("listening", text or "…"))
 
+    async def until_said(u: Utterance) -> None:
+        """Begun with the button, not a key to let go of: it is over when no more
+        words come. Words, not loudness: a noisy room would never be quiet."""
+        said, since = "", time.perf_counter()
+        while u is utt:
+            await asyncio.sleep(0.1)
+            if u.text != said:
+                said, since = u.text, time.perf_counter()
+            if u.error or time.perf_counter() - since > (END_S if said else NOTHING_S):
+                await hands.call("/talked")
+                return
+
     async def push_to_talk_done(u: Utterance) -> None:
         t = time.perf_counter()
         text = await u.finish()
         log(f"push to talk: final {(time.perf_counter() - t) * 1000:.0f} ms after release {u.error or ''}")
-        if text and front and not STOP_ONLY.match(text):
+        if front:
             log(f"heard (push to talk): {text!r}")
-            front.submit(text)
+            going = front.set_aside is not None
+            await front.key_up(text)
+            if text or going:
+                return
         elif text:
-            heard(text, "push to talk")
+            return heard(text, "push to talk")
         else:
             resume()
+        if not text:
             await hands.status("error", REFUSED if refused(u.error) else UNREACHABLE if unreachable(u.error or "") else u.error or "没听清，再说一次")
 
     def caption_final(text: str) -> None:
@@ -175,7 +196,7 @@ async def serve() -> None:
         await hands.status("error", REFUSED, [])
 
     async def listen_on() -> None:
-        nonlocal listener, front
+        nonlocal listener, front, t_listen
         if listener:
             return
         try:
@@ -192,8 +213,26 @@ async def serve() -> None:
                                 on_final=lambda t: heard(t, "listening"), log=log,
                                 on_refused=lambda: asyncio.create_task(voice_refused()))
         listener.start()
+        t_listen = time.perf_counter()
         log(f"always listening: on ({'realtime ' + (cfg['realtime']['model'] or 'captions') if front else 'asr + planner'})")
 
+    async def rest_when_unused() -> None:
+        """Always listening hears everybody in the room, and is billed by the
+        minute: it ends by itself when nobody has asked Glide for anything for a while."""
+        wait = float(cfg["realtime"].get("listen_idle_s", 120))
+        while wait and front:
+            await asyncio.sleep(min(5, wait / 4))
+            busy = front.task_open or front.set_aside or front.speaking or front.exec_task and not front.exec_task.done()
+            if listener and not busy and time.perf_counter() - max(t_listen, front.t_served) > wait:
+                log(f"always listening: nothing asked for {wait:.0f} s, pausing")
+                try:
+                    await hands.call("/listen", {"on": False})
+                    await hands.status("idle", "")
+                    await hands.note("")
+                except Exception:  # noqa: BLE001 - Glide.app restarting
+                    pass
+
+    resting = asyncio.create_task(rest_when_unused())  # noqa: F841 - kept, or it may be collected
     while line := await reader.readline():
         try:
             msg = json.loads(line)
@@ -214,15 +253,26 @@ async def serve() -> None:
         elif kind == "ptt_down":
             if front:
                 front.hush()
+                pressed = loop.call_later(0 if msg.get("click") else 0.3, front.key_down)  # (sooner it may be half of a double tap)
             pause()
             utt = Utterance(cfg, lexicon.corpus(), partial)
             utt.start()
+            if msg.get("click"):
+                ending = asyncio.create_task(until_said(utt))
         elif kind == "ptt_up" and utt:
             u, utt = utt, None
+            if front and pressed.when() > loop.time() and not pressed.cancelled():
+                pressed.cancel()
+                front.key_down()
             asyncio.create_task(push_to_talk_done(u))
         elif kind == "ptt_cancel" and utt:  # a tap, not a hold (first half of a double tap)
             utt.cancel()
             utt = None
+            if front:
+                if pressed.when() > loop.time():
+                    pressed.cancel()
+                else:
+                    await front.key_up("")
             resume()
         elif kind == "listen":
             if msg.get("on") and no_voice:
