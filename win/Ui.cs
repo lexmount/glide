@@ -39,7 +39,7 @@ sealed class Ui
     public Dictionary<string, object?> Observe(double budget)
     {
         var t = Stopwatch.StartNew(); var h = Front(); var frame = Frame(h); uint pid = Pid(h);
-        var found = new List<Elem>(); int seen = 0;
+        Exe(pid); var found = new List<Elem>(); int seen = 0;
         var roots = new List<nint> { h }; roots.AddRange(AllWindows().Where(w => w != h && Shown(w) && Pid(w) == pid && Class(w) is "#32768" or "#32770"));  // menus and dialogs
         var work = Task.Run(() => { foreach (var r in roots) try { using (Want().Activate()) Walk(AutomationElement.FromHandle(r), "", false, 0); } catch { } });
         work.Wait(TimeSpan.FromSeconds(budget));
@@ -85,6 +85,8 @@ sealed class Ui
         catch (ElementNotAvailableException) { return $"stale: element {id} is gone from the screen"; }
     }
     public Point Center(int id) { var b = Last[id - 1].Box; return new(b.X + b.Width / 2, b.Y + b.Height / 2); }
+
+    public static bool OnButton() { try { return AutomationElement.FocusedElement.Current.ControlType == ControlType.Button; } catch { return false; } }
 
     /// The text now in an element, or in what has the keyboard.
     public string? Text(int? id)

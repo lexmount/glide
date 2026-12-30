@@ -48,5 +48,8 @@ static class Native
     /// Not hidden by the shell (other desktops, suspended store apps).
     public static bool Shown(nint h) => IsWindowVisible(h) && !IsIconic(h) && !(DwmGetWindowAttribute(h, 14, out int c, 4) == 0 && c != 0);
     public static uint Pid(nint h) { GetWindowThreadProcessId(h, out var p); return p; }
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<uint, string> exes = new();
+    /// The program behind a process, remembered after it has ended: some start a new process for every window.
+    public static string Exe(uint pid) => exes.GetOrAdd(pid, p => { try { using var q = System.Diagnostics.Process.GetProcessById((int)p); return q.MainModule?.FileName ?? p.ToString(); } catch { return p.ToString(); } });
     public static List<nint> AllWindows() { var l = new List<nint>(); EnumWindows((h, _) => { l.Add(h); return true; }, 0); return l; }  // front to back
 }

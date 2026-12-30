@@ -64,7 +64,7 @@ static class Program
             case "/screenshot": return Shot.Region(R(b) ?? Screen.PrimaryScreen!.Bounds, width, quality, M(b));
             case "/front": var h = Front(); return new { pid = (int)Pid(h), app = Ui.AppName(h) };
             case "/apps": return new { apps = Apps.Installed().Keys.ToList(), own_pid = Environment.ProcessId };
-            case "/act": lock (hands) return Input.Acting(() => Act(b));
+            case "/act": lock (hands) return Act(b);
             case "/task": App.Me.ToBrain(new { type = "task", text = S(b, "text") }); return new { ok = true };
             case "/stop": Input.Abort = true; Input.Release(); Input.Hold([]); App.Me.ToBrain(new { type = "stop" }); return new { ok = true };
             case "/reset": App.Me.ToBrain(new { type = "reset" }); return new { ok = true };
@@ -82,7 +82,8 @@ static class Program
             if (id != null && ui.LastPid != 0 && front != ui.LastPid) return Fail("stale: another app is in front now, element numbers are from the previous screen; wait for the new screen");
             if (id is int i && ui.Recheck(i) is string why) return Fail(why);
         }
-        if (op is "type" or "key" or "hold" && N(b, "expect_pid") is double want && want != 0 && front != (uint)want) return Fail("refused: another app is in front, not the one you were working in; open_app the app you mean to type in first");
+        if (op is "type" or "key" or "hold" && N(b, "expect_pid") is double want && want != 0 && front != (uint)want && Exe(front) != Exe((uint)want)) return Fail("refused: another app is in front, not the one you were working in; open_app the app you mean to type in first");
+        if (op == "type" && id == null && N(b, "x") == null && Class(Front()) == "#32770" && Ui.OnButton()) return Fail("refused: a dialog is open with the keyboard on one of its buttons, there is no field for this text; look at the dialog first");
         Point? at = N(b, "x") is double x && N(b, "y") is double y ? new((int)x, (int)y) : id is int n ? ui.Center(n) : null;
         switch (op)
         {

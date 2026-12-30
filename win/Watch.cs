@@ -28,7 +28,7 @@ static class Watch
         if (code >= 0)
         {
             var m = Marshal.PtrToStructure<MS>(l);
-            if (m.extra == Input.Tag || Input.Busy) last = m.p;
+            if (m.extra == Input.Tag) last = m.p;
             else if (w == 0x200)
             {
                 double d = Math.Sqrt(Math.Pow(m.p.X - last.X, 2) + Math.Pow(m.p.Y - last.Y, 2)); last = m.p;
@@ -67,7 +67,6 @@ static class Watch
 
     static void User(string kind)
     {
-        if (kind != "key" && Input.Quiet < 300) return;  // windows moving under the pointer right after an action
         Input.Abort = true; if (Now - userAt < 500) return; userAt = Now; Task.Run(() => { Input.Release(); Input.Hold([]); OnUser(kind); });
     }
 }

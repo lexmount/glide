@@ -9,11 +9,6 @@ static class Input
     public const nint Tag = 0x474C4944;  // "GLID": tells Glide's input from the user's
     public static volatile bool Abort;
     static Point? held;
-    static int running; static long endedAt;
-    /// While an action runs, what moves is not the user.
-    public static bool Busy => running > 0;
-    public static long Quiet => Environment.TickCount64 - Volatile.Read(ref endedAt);  // ms since the last one
-    public static T Acting<T>(Func<T> f) { Interlocked.Increment(ref running); try { return f(); } finally { Volatile.Write(ref endedAt, Environment.TickCount64); Interlocked.Decrement(ref running); } }
 
     static void Send(params INPUT[] i) => SendInput((uint)i.Length, i, Marshal.SizeOf<INPUT>());
 
