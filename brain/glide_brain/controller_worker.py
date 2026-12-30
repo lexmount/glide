@@ -982,6 +982,7 @@ class IO:
                 cov = 1.0
             out.append({
                 "x1": int(a), "y1": int(ya), "x2": int(b), "y2": int(yb),
+                "bank_l_x1": int(left[0]), "bank_r_x2": int(right[1]),
                 "w": int(gap_w), "covered": bool(cov > 0.72), "coverage": round(cov, 3),
                 "banks": len(banks),
             })
