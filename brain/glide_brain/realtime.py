@@ -1890,7 +1890,7 @@ class RealtimeFront:
             self._head_start()
             # The caption recognizer knows the user's contacts, apps and on-screen
             # names (hotwords); the realtime model only hears the sound. Give it the
-            # caption too, so "孙相会" is not written as "孙向慧".
+            # caption too, so that a name is written as it is, not as it sounds.
             self.outbox.put_nowait(_ev("conversation.item.create", item={
                 "type": "message", "role": "user", "content": [{"type": "input_text", "text":
                     f"（这句话的语音识别字幕：「{self.caption().strip()}」。字幕对人名、App 名、专有名词和要输入的原话更准，"
