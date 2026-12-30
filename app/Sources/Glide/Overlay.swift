@@ -60,8 +60,8 @@ final class Orb: NSView {
         host.frame = b
         host.cornerRadius = b.width / 2
         host.shadowPath = CGPath(ellipseIn: b, transform: nil)
-        host.shadowRadius = 9
-        host.shadowOpacity = 0.85
+        host.shadowRadius = 6
+        host.shadowOpacity = 0.55
         host.shadowOffset = .zero
         core.frame = b
         core.cornerRadius = b.width / 2
@@ -145,15 +145,68 @@ final class Orb: NSView {
     }
 }
 
+/// The round button at the end of the bar: talk, finish, or pause listening.
+final class RoundButton: NSView {
+    var onPress: () -> Void = {}
+    private let disc = CAGradientLayer()
+    private let icon = NSImageView()
+    private var symbol = ""
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        disc.frame = bounds
+        disc.cornerRadius = bounds.width / 2
+        disc.startPoint = CGPoint(x: 0.1, y: 1)
+        disc.endPoint = CGPoint(x: 0.9, y: 0)
+        layer?.addSublayer(disc)
+        icon.frame = bounds
+        icon.imageScaling = .scaleNone
+        icon.unregisterDraggedTypes()
+        addSubview(icon)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func look(_ name: String, _ a: NSColor, _ b: NSColor, ink: NSColor = .white, tip: String) {
+        disc.colors = [a.cgColor, b.cgColor]
+        if name != symbol {
+            symbol = name
+            icon.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold))
+        }
+        icon.contentTintColor = ink
+        toolTip = tip
+        setAccessibilityLabel(tip)
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
+    override func hitTest(_ p: NSPoint) -> NSView? { super.hitTest(p) == nil ? nil : self }
+    override func mouseEntered(with e: NSEvent) { layer?.opacity = 0.88 }
+    override func mouseExited(with e: NSEvent) { layer?.opacity = 1 }
+    override func mouseDown(with e: NSEvent) { layer?.opacity = 0.65 }
+    override func mouseUp(with e: NSEvent) {
+        layer?.opacity = 1
+        if bounds.contains(convert(e.locationInWindow, from: nil)) { onPress() }
+    }
+    override func accessibilityPerformPress() -> Bool { onPress(); return true }
+}
+
 final class Overlay: NSObject, NSTextFieldDelegate {
     var onSubmit: (String) -> Void = { _ in }
     var onToggleListen: () -> Void = {}
+    var onMic: () -> Void = {}
     var onCheckPerms: () -> Void = {}
     var onSettings: () -> Void = {}
     var onQuit: () -> Void = {}
 
-    static let W: CGFloat = 560
-    static let H: CGFloat = 60
+    static let W: CGFloat = 500
+    static let H: CGFloat = 56
     static let titles: [String: String] = [
         "listening": "正在聆听", "thinking": "正在思考", "acting": "正在操作", "done": "完成",
         "error": "出错了", "stopped": "已停止", "idle": "Glide",
@@ -165,18 +218,19 @@ final class Overlay: NSObject, NSTextFieldDelegate {
     private let card = NSVisualEffectView()
     private let barTint = NSView()
     private let cardTint = NSView()
-    private let orb = Orb(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
+    private let orb = Orb(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
     private let stateLabel = NSTextField(labelWithString: "")
     private let textLabel = NSTextField(labelWithString: "")
     private let input = NSTextField()
     private let chip = NSButton()
-    private let mic = NSButton()
+    private let mic = RoundButton(frame: NSRect(x: 0, y: 0, width: 38, height: 38))
     private let more = NSButton()
     private let cardText = NSTextField(wrappingLabelWithString: "")
     private var steps: [String] = []
     private var text = ""
     private var state = "idle"
     private var listening = false
+    private var talking = false  // one sentence, by the button or the key
     private var note = ""  // what a wait is due to: a slow connection, a slow model
     private var voice = true  // the keys for it are there
     private var cardOpen = false
@@ -213,20 +267,20 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         card.layer?.cornerRadius = 18
         for (t, host) in [(barTint, bar), (cardTint, card)] {
             t.wantsLayer = true
-            t.layer?.backgroundColor = rgb(0x0B1020, 0.8).cgColor
+            t.layer?.backgroundColor = rgb(0x14161E, 0.84).cgColor
             t.autoresizingMask = [.width, .height]
             host.addSubview(t)
         }
 
-        orb.frame = NSRect(x: 18, y: 15, width: 30, height: 30)
-        stateLabel.frame = NSRect(x: 62, y: 32, width: 296, height: 15)
+        orb.frame = NSRect(x: 18, y: 16, width: 24, height: 24)
+        stateLabel.frame = NSRect(x: 56, y: 31, width: 290, height: 14)
         stateLabel.font = .systemFont(ofSize: 11, weight: .semibold)
         stateLabel.textColor = NSColor(white: 1, alpha: 0.55)
-        textLabel.frame = NSRect(x: 62, y: 12, width: 296, height: 19)
+        textLabel.frame = NSRect(x: 56, y: 10, width: 290, height: 19)
         textLabel.font = .systemFont(ofSize: 14, weight: .medium)
         textLabel.textColor = NSColor(white: 1, alpha: 0.95)
         textLabel.lineBreakMode = .byTruncatingHead
-        input.frame = NSRect(x: 62, y: 19, width: 296, height: 22)
+        input.frame = NSRect(x: 54, y: 18, width: 292, height: 19)
         input.isBordered = false
         input.drawsBackground = false
         input.focusRingType = .none
@@ -239,14 +293,13 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         input.target = self
         input.action = #selector(submit)
 
-        chip.frame = NSRect(x: 366, y: 18, width: 56, height: 24)
+        chip.frame = NSRect(x: 354, y: 16, width: 56, height: 24)
         chip.target = self
         chip.action = #selector(toggleCard)
-        mic.frame = NSRect(x: 430, y: 13, width: 88, height: 34)
-        mic.target = self
-        mic.action = #selector(toggleListen)
+        mic.frame.origin = NSPoint(x: Self.W - 38 - 9, y: 9)
+        mic.onPress = { [weak self] in self?.onMic() }
         style(more, title: "⋯", size: 18, color: NSColor(white: 1, alpha: 0.6), bg: .clear)
-        more.frame = NSRect(x: 524, y: 17, width: 26, height: 26)
+        more.frame = NSRect(x: 418, y: 15, width: 28, height: 26)
         more.target = self
         more.action = #selector(showMenu)
         for v in [orb, stateLabel, textLabel, input, chip, mic, more] as [NSView] { bar.addSubview(v) }
@@ -317,6 +370,11 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         render()
     }
 
+    func setTalking(_ on: Bool) {
+        talking = on
+        render()
+    }
+
     func setNote(_ s: String) {
         note = s
         render()
@@ -362,7 +420,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         stateLabel.textColor = waiting ? rgb(0xFBBF24) : NSColor(white: 1, alpha: 0.55)
         textLabel.stringValue = text.isEmpty ? "…" : text
         input.placeholderAttributedString = NSAttributedString(
-            string: listening ? (note.isEmpty ? "常听中，直接说话，或在这里输入…" : note) : voice ? "输入指令，或按两下右 Option 说话" : "输入指令",
+            string: listening ? (note.isEmpty ? "一直在听，直接说话…" : note) : voice ? "点麦克风说话，或在这里输入" : "输入指令",
             attributes: [.foregroundColor: NSColor(white: 1, alpha: 0.4), .font: NSFont.systemFont(ofSize: 14)])
         orb.setState(idle && listening ? "armed" : (idle ? "idle" : state))
 
@@ -372,11 +430,13 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         style(chip, title: chipTitle, size: 12, color: NSColor(white: 1, alpha: 0.8), bg: NSColor(white: 1, alpha: 0.1))
 
         if listening {
-            style(mic, title: "● 停止常听", size: 13, color: rgb(0xFDA4AF), bg: rgb(0xF43F5E, 0.2), weight: .semibold)
+            mic.look("pause.fill", rgb(0xFB7185), rgb(0xE11D48), tip: "暂停，不再听")
+        } else if talking {
+            mic.look("stop.fill", rgb(0xFB7185), rgb(0xE11D48), tip: "说完了")
         } else if !voice {
-            style(mic, title: "语音未配置", size: 13, color: NSColor(white: 1, alpha: 0.45), bg: NSColor(white: 1, alpha: 0.08))
+            mic.look("mic.slash.fill", NSColor(white: 1, alpha: 0.1), NSColor(white: 1, alpha: 0.1), ink: NSColor(white: 1, alpha: 0.45), tip: "语音未配置")
         } else {
-            style(mic, title: "开始常听", size: 13, color: rgb(0x1E1B4B), bg: rgb(0xC7D2FE), weight: .semibold)
+            mic.look("mic.fill", rgb(0x6C9BFF), rgb(0x7A55F7), tip: "点一下说话，说完自动开始（也可以按住右 Option 说）")
         }
 
         let body = NSMutableAttributedString()
@@ -434,6 +494,13 @@ final class Overlay: NSObject, NSTextFieldDelegate {
 
     @objc private func showMenu() {
         let m = NSMenu()
+        if voice {
+            let l = NSMenuItem(title: "一直听着（适合安静的地方）", action: #selector(toggleListen), keyEquivalent: "")
+            l.target = self
+            l.state = listening ? .on : .off
+            m.addItem(l)
+            m.addItem(.separator())
+        }
         for (title, sel) in [("设置…", #selector(menuSettings)), ("权限…", #selector(menuPerms)), ("隐藏浮条（菜单栏 ◉ 可再打开）", #selector(menuHide))] {
             let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
             i.target = self

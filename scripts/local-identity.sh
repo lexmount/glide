@@ -1,7 +1,7 @@
 #!/bin/sh
 # Print the SHA-1 of a stable, self-signed code signing identity and the
 # keychain it lives in ("<sha1> <keychain>"), creating it on first use.
-# Adapted from Freefall's app/scripts/local-identity.sh (MIT).
+# Adapted from Freefall's app/scripts/local-identity.sh (MIT, see THIRD_PARTY_NOTICES).
 #
 # Why: an ad-hoc signature changes with every build, and macOS ties
 # Accessibility, Screen Recording and Microphone grants to it, so each rebuild

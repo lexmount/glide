@@ -6,11 +6,12 @@
 
     uv run docs/art.py            (needs Google Chrome; iconutil comes with macOS)
 
-Writes docs/icon.svg, docs/results-{light,dark}.png and app/Resources/Glide.icns.
+Writes docs/icon.svg, docs/icon.png, docs/results-{light,dark}.png and app/Resources/Glide.icns.
 The scores are the ones in the README tables: change both together."""
 
 import asyncio
 import math
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -118,6 +119,7 @@ async def main():
                     await tab.screenshot(path=str(folder / f"icon_{size}x{size}{'@2x' if scale == 2 else ''}.png"), omit_background=True)
                     await tab.close()
             subprocess.run(["iconutil", "-c", "icns", str(folder), "-o", str(ICNS)], check=True)
+            shutil.copyfile(folder / "icon_512x512@2x.png", DOCS / "icon.png")
         await browser.close()
 
 

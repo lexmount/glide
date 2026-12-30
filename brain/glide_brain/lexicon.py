@@ -2,7 +2,8 @@
 command words and app names built in, Feishu chat and contact names from
 lark-cli (when it is installed and signed in), and names seen on screen while
 tasks run. They go to Doubao as hotwords, and recent requests plus what is on
-screen go as dialog context, so "孙相会" stops coming back as "孙向慧"."""
+screen go as dialog context, so a name comes back
+as it is written, not as another that sounds the same."""
 
 from __future__ import annotations
 
@@ -58,8 +59,10 @@ class Lexicon:
 
     def _save(self) -> None:
         CACHE.parent.mkdir(parents=True, exist_ok=True)
+        CACHE.touch(mode=0o600)
         CACHE.write_text(json.dumps({"feishu": self.feishu, "feishu_at": self.feishu_at, "screen": self.screen},
                                     ensure_ascii=False))
+        CACHE.chmod(0o600)  # names of people
 
     async def refresh_feishu(self, log=print) -> None:
         """Recent chats (people and groups), most active first."""
@@ -82,7 +85,7 @@ class Lexicon:
                 log(f"lexicon: feishu chats unavailable ({type(exc).__name__})")
                 break
             for c in data.get("chats", []):
-                # p2p chats with several people come back as "王枫, 李望, 孙相会"
+                # p2p chats with several people come back as one name, with commas
                 for n in re.split(r"[,，、]\s*", c.get("name") or ""):
                     n = n.strip()
                     if 1 < len(n) <= 20 and n not in names:

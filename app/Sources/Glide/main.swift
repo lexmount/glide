@@ -22,11 +22,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var brain: Process?
     var brainIn: FileHandle?
     var talking = false
+    var talkingByClick = false
+    var optionSeen = false
     var listening = false
     var optionDown = false
     var optionDownAt = Date.distantPast
     var lastTap = Date.distantPast
-    let listenItem = NSMenuItem(title: "常听模式（连按两下右 Option）", action: #selector(toggleListening), keyEquivalent: "")
+    let listenItem = NSMenuItem(title: "一直听着（连按两下右 Option）", action: #selector(toggleListening), keyEquivalent: "")
     let modelMenu = NSMenu()
     let settings = SettingsWindow()
     lazy var permissions = PermissionsWindow(model: settings.model)
@@ -64,12 +66,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        quitOthers()
         startServer()
         writeSession()
         startBrain()
         installKeys()
         overlay.onSubmit = { [weak self] t in self?.give(t) }
         overlay.onToggleListen = { [weak self] in self?.toggleListening() }
+        overlay.onMic = { [weak self] in self?.micPressed() }
         overlay.onCheckPerms = { [weak self] in self?.openPermissions() }
         overlay.onSettings = { [weak self] in self?.openSettings() }
         overlay.onQuit = { [weak self] in self?.quit() }
@@ -172,6 +176,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func installKeys() {
         NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged]) { [weak self] e in self?.flags(e) }
         NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] e in self?.keyDown(e) }
+        // (and while Glide itself has the keyboard, which the ones above do not see)
+        NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] e in
+            if e.type == .keyDown { self?.keyDown(e) } else { self?.flags(e) }
+            return e
+        }
+        watchOption()
         installUserWatch()
         NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] e in
             guard let self, let cg = e.cgEvent else { return }
@@ -202,10 +212,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return Unmanaged.passUnretained(event)
         }, userInfo: me) else {
-            try? "tap: failed".write(toFile: NSTemporaryDirectory() + "glide-tap.txt", atomically: true, encoding: .utf8)
+            toBrain(["type": "log", "text": "mouse: cannot be watched, Glide will not notice when the user takes over"])
             return
         }
-        try? "tap: installed".write(toFile: NSTemporaryDirectory() + "glide-tap.txt", atomically: true, encoding: .utf8)
         userTap = tap
         CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
@@ -222,6 +231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if type == .keyDown && e.getIntegerValueField(.keyboardEventKeycode) == 53 { return }  // Esc has its own meaning
+        if type == .leftMouseDown && overlay.covers(e.location) { return }  // Glide's own buttons: no takeover
         // The window server sends pointer events of its own when windows change
         // under the pointer (an app Glide just opened): not the user.
         if Input.acting || Date().timeIntervalSince(Input.lastActAt) < 0.6 { lastMouse = e.location; return }
@@ -245,26 +255,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 
     // Hold Right Option: push to talk. Tap it twice: always listening on/off.
+    // The button on the bar: one sentence, which ends by itself.
+
     func flags(_ e: NSEvent) {
-        guard e.keyCode == 61 else { return }  // right option
-        let down = e.modifierFlags.contains(.option)
+        if e.keyCode == 61 { option(e.modifierFlags.contains(.option)) }  // right option
+    }
+
+    /// An input method or another app may keep the key to itself, and then no event
+    /// comes. The state of the key itself still tells.
+    func watchOption() {
+        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let down = CGEventSource.keyState(.hidSystemState, key: 61)
+            if down != self.optionSeen {
+                self.optionSeen = down
+                self.option(down)
+            }
+        }
+    }
+
+    func option(_ down: Bool) {
         if down && !optionDown {
             optionDown = true
             optionDownAt = Date()
-            if !listening && setup.voiceOff.isEmpty && micReady() {
-                talking = true
-                toBrain(["type": "ptt_down"])
-                mic.start()
-                overlay.show(state: "listening", text: "…", steps: [])
-            }
+            if talking { endTalk() } else if !listening { startTalk(byClick: false) }
         } else if !down && optionDown {
             optionDown = false
             let tap = Date().timeIntervalSince(optionDownAt) < 0.3
-            if talking {
-                talking = false
-                if !listening { mic.stop() }
-                toBrain(["type": tap ? "ptt_cancel" : "ptt_up"])
-            }
+            if talking && !talkingByClick { endTalk(cancelled: tap) }
             guard tap else {
                 if !setup.voiceOff.isEmpty { overlay.show(state: "error", text: setup.voiceOff, steps: []) }
                 return
@@ -275,6 +293,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 lastTap = Date()
             }
+        }
+    }
+
+    func startTalk(byClick: Bool) {
+        guard setup.voiceOff.isEmpty, micReady() else { return }
+        (talking, talkingByClick) = (true, byClick)
+        toBrain(["type": "log", "text": byClick ? "talk: button pressed" : "talk: right Option held"])
+        toBrain(["type": "ptt_down", "click": byClick])
+        mic.start()
+        overlay.setTalking(true)
+        overlay.show(state: "listening", text: byClick ? "请说，说完会自动开始" : "请说，说完松手", steps: [])
+    }
+
+    func endTalk(cancelled: Bool = false) {
+        guard talking else { return }
+        talking = false
+        if !listening { mic.stop() }
+        toBrain(["type": cancelled ? "ptt_cancel" : "ptt_up"])
+        overlay.setTalking(false)
+        if cancelled { overlay.show(state: "idle", text: "", steps: []) }
+    }
+
+    func micPressed() {
+        if !setup.voiceOff.isEmpty {
+            overlay.show(state: "error", text: setup.voiceOff, steps: [])
+            openSettings()
+        } else if listening {
+            setListening(false)
+        } else if talking {
+            endTalk()
+        } else {
+            startTalk(byClick: true)
         }
     }
 
@@ -299,6 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if on && !micReady() { return }
+        endTalk(cancelled: true)
         listening = on
         toBrain(["type": "listen", "on": on])
         if on { mic.start() } else { mic.stop() }
@@ -311,6 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func keyDown(_ e: NSEvent) {
         guard e.keyCode == 53 else { return }  // esc
         if Date().timeIntervalSince(lastEsc) < 1.0 {
+            endTalk(cancelled: true)
             toBrain(["type": "stop"])
             overlay.show(state: "stopped", text: "已停止", steps: nil)
             lastEsc = .distantPast
@@ -320,6 +372,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: HTTP for the brain
+
+    /// One opened from the disk image may still be running: two cannot share the port.
+    func quitOthers() {
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0.processIdentifier != getpid() }
+        others.forEach { $0.terminate() }
+        let until = Date().addingTimeInterval(3)
+        while others.contains(where: { !$0.isTerminated }) && Date() < until { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
+        others.filter { !$0.isTerminated }.forEach { $0.forceTerminate() }
+    }
 
     func startServer() {
         do {
@@ -394,6 +455,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let on = b["on"] as? Bool ?? false
             let now = await MainActor.run { setListening(on); return listening }
             return ["ok": now == on, "listening": now]
+        case "/talked":  // the sentence begun with the button is over
+            await MainActor.run { if talkingByClick { endTalk() } }
+            return ["ok": true]
         case "/setup":
             await MainActor.run { apply(Setup(b)) }
             return ["ok": true]
@@ -487,20 +551,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     await MainActor.run { overlay.setVisible(true) }
                 }
             } else { err = "no target" }
-        case "test_user_move":
-            // Tests only: an untagged mouse move, as if the user nudged the mouse.
-            var p = CGEvent(source: nil)?.location ?? .zero
-            Input.lastActAt = .distantPast
-            for _ in 0..<12 {
-                p.x += 10; p.y += 4
-                let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)
-                ev?.setIntegerValueField(.mouseEventDeltaX, value: 10)
-                ev?.setIntegerValueField(.mouseEventDeltaY, value: 4)
-                ev?.post(tap: .cghidEventTap)
-                usleep(15_000)
-            }
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            return ["ok": true]
         case "release":
             Input.release()
         case "hold":
@@ -549,8 +599,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let ttl = b["ttl"] as? Double ?? 6
             let r = radius == 0 ? 34 : radius
             await MainActor.run { marks.mark(at: p, radius: r, text: text, ttl: ttl) }
-        case "clear_marks":
-            await MainActor.run { marks.clear() }
         case "type":
             // Focus the field with a real click (Electron ignores AXFocused), select its
             // text when asked to replace it, then paste.
@@ -760,13 +808,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openPermissions() { permissions.show() }
 
-    /// At the start: the card if something is missing, or if it was open before
-    /// Glide opened itself again.
+    /// At the start: the card if something is missing, or until the user has been
+    /// through it once (macOS may open Glide again in the middle).
     func startPermissions() {
         let d = UserDefaults.standard, again = Date().timeIntervalSince1970 - d.double(forKey: "glide.reopened") < 20
-        Permissions.forgetOtherSigner(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess())
-        if !mayWork || again { openPermissions() }
-        if !mayWork && !again { awaitPermissions() }  // (opening once more did not help: not in circles)
+        let cleared = d.bool(forKey: "glide.permissions.cleared")  // by "重新授权", just now
+        d.removeObject(forKey: "glide.permissions.cleared")
+        permissions.onClosed = { d.set(true, forKey: "glide.permissions.seen") }
+        if !Permissions.misplaced { Permissions.forgetOtherSigner(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess()) }
+        settings.model.look()
+        if !mayWork || again || settings.model.step != nil && !d.bool(forKey: "glide.permissions.seen") { openPermissions() }
+        if !mayWork && (!again || cleared) { awaitPermissions() }  // (opening once more did not help: not in circles)
+        if cleared, let p = settings.model.step { permissions.ask(p) }
     }
 
     /// Both permissions only work fully in a process started with them: when the
@@ -793,10 +846,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { try? p.run(); self.quit() }
     }
 
+    /// Start over with what is missing. Only a new process can ask macOS again.
     func resetPerms() {
         Permissions.forgetStale(ax: AXIsProcessTrusted(), screen: CGPreflightScreenCaptureAccess())
-        permissions.forget()
-        for p in [Permission.ax, .screen] where p == .ax ? !AXIsProcessTrusted() : !CGPreflightScreenCaptureAccess() { permissions.ask(p) }
+        UserDefaults.standard.set(true, forKey: "glide.permissions.cleared")
+        reopen()
     }
 
     /// Whether the microphone may be used; if not, ask for it or show where to.
@@ -810,7 +864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func give(_ task: String) {
         guard mayWork else {
-            overlay.show(state: "error", text: "先打开辅助功能和录屏权限，才能做任务", steps: [])
+            overlay.show(state: "error", text: "先完成授权，才能做任务", steps: [])
             openPermissions()
             return
         }

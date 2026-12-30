@@ -3,6 +3,7 @@
     brain/.venv/bin/python -m unittest discover -s tests"""
 import asyncio
 import json
+import socket
 import os
 import sys
 import tempfile
@@ -56,7 +57,7 @@ class Settings(unittest.TestCase):
         self.assertEqual((cfg["realtime"]["url"], cfg["reflex"]["key"]), ("wss://gw/v1/realtime", "OPENAI_API_KEY"))
 
     def test_volcano_needs_no_other_provider(self):
-        # The team conf names the usual models one by one; the set replaces them.
+        # The conf names the usual models one by one; the set replaces them.
         cfg, _ = self.load('models = "volcano"\n[planner]\nmodel = "qwen3.8-flash"\nbase_url = "https://x/v1"\nkey = "K"\n')
         for role in config.ROLES:
             self.assertTrue(cfg[role]["model"].startswith("doubao-"), role)
@@ -351,8 +352,10 @@ class Slow(unittest.IsolatedAsyncioTestCase):
                     pass
             else:  # a line that takes no more data
                 await asyncio.sleep(9)
-        server = await asyncio.start_server(serve, "127.0.0.1", 0, limit=1024)
-        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
+        ear = socket.create_server(("127.0.0.1", 0))
+        ear.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)  # or macOS lets it grow until all has arrived
+        server = await asyncio.start_server(serve, sock=ear, limit=1024)
+        url = f"http://127.0.0.1:{ear.getsockname()[1]}/v1"
         for reads, size in ((False, 20_000_000), (False, 700_000), (True, 700_000)):  # (the smaller fits into the buffers)
             if reads:
                 got.set()
@@ -381,6 +384,124 @@ class Typed(unittest.IsolatedAsyncioTestCase):
         sent = [json.loads(f.outbox.get_nowait())["type"] for _ in range(f.outbox.qsize())]
         self.assertNotIn("response.create", sent)
         self.assertIn("conversation.item.create", sent)  # but it knows of it, for what is said next
+
+
+class PushToTalk(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.goals, self.fronts = [], []
+        for model in ("gpt-realtime-2.1", ""):  # with a realtime model, and with speech recognition alone
+            cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+            cfg["realtime"].update(speak=False, model=model)
+            f = captions.front(cfg, Hands(), lambda m: None)
+            f.goals = []
+
+            async def drive(goal, turn0, first=None, f=f):
+                f.goals.append(goal)
+                await asyncio.sleep(0.3)
+                return "ok", True
+            f._drive, f.ws = drive, object()
+            f.installed = ["微信", "WeChat", "微信开发者工具", "企业微信"]
+            self.fronts.append(f)
+
+    async def say(self, f, text, held=0.05):
+        f.key_down()
+        await asyncio.sleep(held)
+        await f.key_up(text)
+        await asyncio.sleep(0.05)
+
+    async def test_a_change_keeps_what_was_asked_before(self):
+        for f in self.fronts:
+            await self.say(f, "写一首诗")
+            await self.say(f, "改成红色")
+            self.assertEqual(len(f.goals), 2)
+            self.assertIn("写一首诗", f.goals[1])
+            self.assertIn("改成红色", f.goals[1])
+
+    async def test_stop_stops(self):
+        for f in self.fronts:
+            await self.say(f, "写一首诗")
+            await self.say(f, "停")
+            await asyncio.sleep(0.4)
+            self.assertEqual((len(f.goals), f.task_open, f.hands.states[-1]), (1, False, "stopped"))
+
+    async def test_stop_in_other_words(self):
+        for f in self.fronts:
+            for said, kind, left in (("先不弄了", "stop", 1), ("这个特别长的词是什么意思", "command", 2)):
+                async def judge(*a, kind=kind):
+                    await asyncio.sleep(0.05)
+                    return kind
+                f.goals.clear()
+                with mock.patch.object(realtime, "intent", judge):
+                    await self.say(f, "写一首诗")
+                    f.hands.states.clear()
+                    await self.say(f, said)
+                    await asyncio.sleep(0.5)
+                self.assertFalse(f.task_open)
+                self.assertEqual("stopped" in f.hands.states, kind == "stop", said)
+                self.assertEqual("done" in f.hands.states, kind != "stop", said)
+
+    async def test_yes_to_a_question_is_an_answer(self):
+        for f in self.fronts:
+            await f._finish("要现在发出去吗？")
+            await self.say(f, "可以")
+            self.assertEqual(f.goals, ["可以"])
+            await asyncio.sleep(0.4)
+            await self.say(f, "可以")  # nothing was asked now
+            self.assertEqual(len(f.goals), 1)
+
+    async def test_nothing_said_goes_on(self):
+        for f in self.fronts:
+            await self.say(f, "写一首诗")
+            await self.say(f, "嗯")
+            await asyncio.sleep(0.4)
+            self.assertEqual((f.goals[1:], f.task_open), (["写一首诗"], False))
+            await self.say(f, "")
+            await asyncio.sleep(0.1)
+            self.assertEqual((len(f.goals), f.hands.states[-1]), (2, "idle"))
+
+    async def test_the_app_that_was_named(self):
+        f = self.fronts[0]
+        for said, app in (("微信", "微信"), ("微信开发者工具", "微信开发者工具"), ("微信开发", "微信开发者工具"), ("企业微信", "企业微信"),
+                          ("wechat", "WeChat"), ("微信然后", "微信"), ("微", None), ("日历", None)):
+            self.assertEqual(f.resolve_app(said), app, said)
+        opened = []
+
+        async def act(op):
+            opened.append(op["app"])
+            return {"ok": True}
+        f.hands.act = act
+        f.partial("帮我打开微信")  # may go on
+        await asyncio.sleep(0.05)
+        self.assertEqual(opened, [])
+        for text in ("不要打开微信，", "他刚才打开微信，"):
+            f.partial(text)
+            await asyncio.sleep(0.05)
+            self.assertEqual(opened, [], text)
+        f.partial("帮我打开微信，然后")
+        await asyncio.sleep(0.05)
+        self.assertEqual(opened, ["微信"])
+
+
+class Verdicts(unittest.IsolatedAsyncioTestCase):
+    async def test_a_question_in_the_middle_ends_the_task_only_if_they_said_so(self):
+        for kind, goes_on in (("command", True), ("stop", False)):
+            cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+            cfg["realtime"].update(speak=False)
+            f, goals = RealtimeFront(cfg, Hands(), lambda m: None), []
+
+            async def drive(goal, turn0, first=None):
+                goals.append(goal)
+                return "ok", True
+
+            async def judge():
+                return kind
+            f._drive = drive
+            f.request, f.task_open = "写一首诗", True
+            f.set_aside = {k: getattr(f, k) for k in f.TASK}
+            f.said, f.by_voice, f.meant, f.steps = "这个特别长的词是什么意思", True, asyncio.create_task(judge()), []
+            await f._execute([], "是形容很长的意思。")
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(goals), int(goes_on), kind)
 
 
 class Claims(unittest.IsolatedAsyncioTestCase):

@@ -74,7 +74,7 @@ What happens when you ask for something:
 
 ## Download
 
-[**Download Glide**](https://github.com/lexmount/glide/releases/latest) for Apple silicon Macs with macOS 14 or later. It contains no keys: you add your own in Settings, see step 2 below for which ones. It is not notarized by Apple, so the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
+[**Download Glide**](https://github.com/lexmount/glide/releases/latest) for Apple silicon Macs with macOS 14 or later. It contains no keys: you add your own in Settings, see step 2 below for which ones. Version 0.3.3 and earlier are not notarized by Apple, so their first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
 
 ## Installation (5 minutes)
 
@@ -90,7 +90,7 @@ To build it yourself, you need macOS 14 or later, the Xcode command line tools (
 
    For speech recognition, enable streaming recognition 2.0, billed by the hour (`volc.seedasr.sauc.duration`). Your OpenAI account needs access to `gpt-realtime-2.1`, `gpt-6.3-astra` and `gpt-6-luna`.
 3. Run `make app`. It installs the configuration to `~/.config/glide/glide.conf` (mode 600), then builds and opens `/Applications/Glide.app`.
-4. The first launch shows a card with the permissions Glide needs. Press the button in each row and turn on the switch macOS takes you to: **Accessibility** and **Screen & System Audio Recording** are required, **Microphone** is for voice only. Glide opens again by itself once the first two are on.
+4. The first launch takes you through the permissions Glide needs, one at a time. Press the button of the step and turn on the switch macOS takes you to: **Accessibility** and **Screen & System Audio Recording** are required, **Microphone** is for voice only. If Glide is not on the list, drag its icon from the card onto it. From macOS 27.3 on, the first permission is called **System & App Protection Override** and has no switch: press **+**, choose Glide under **Recently Requested**, then **Override System Protections**, and confirm each item. Glide opens again by itself once the first two are on.
 5. Run `make check` to test the configuration, models, speech recognition and permissions. When every line shows ✓, you are ready. A line with ○ is a feature that is off because its key is missing.
 
 To give Glide to a colleague who has none of these tools, see [Packaging](#packaging).
@@ -103,11 +103,12 @@ You can speak or type in English or Chinese. The app's own menus, buttons and st
 
 | Action | Effect |
 | --- | --- |
-| Double-tap right Option | Turn always-listening mode on or off (the menu bar icon shows when it is on). Just speak; speaking interrupts whatever Glide is doing |
-| Hold right Option and speak | Push-to-talk: Glide acts when you let go |
+| Press the microphone on the bar and speak | The usual way: Glide listens to one sentence and starts when you stop talking. Press again to start at once. During a task it changes or stops the task |
+| Hold right Option and speak | The same without the mouse: Glide acts when you let go |
+| Double-tap right Option | Always listening, on or off. Just speak; speaking interrupts whatever Glide is doing. It hears everybody in the room, so it is for quiet places, and it pauses by itself when nothing was asked for two minutes (`realtime.listen_idle_s`) |
 | Double-tap Esc | Stop the current task |
 | Text field in the bar | Type a task and press Return. Focus goes back to the app you were in |
-| Buttons in the bar | Turn listening on or off, expand the steps and result, or open the "⋯" menu for settings, permissions, hiding the bar or quitting |
+| Buttons in the bar | Talk or pause listening, expand the steps and result, or open the "⋯" menu for always listening, settings, permissions, hiding the bar or quitting |
 | Settings: the item marked ⌘, in the ◉ menu, or the first one in the "⋯" menu | See which features are on, which keys are missing and which permissions are granted; switch the set of models |
 
 While Glide is listening, "stop" or "never mind" ends the task. "No, change that to…" redoes it with the steps so far in mind. After a mere "uh-huh" or "okay", or speech not meant for it, Glide pauses briefly and carries on.
@@ -133,7 +134,7 @@ Things to try:
 
 ## Configuration
 
-Settings are applied in this order, each overriding the one before: defaults in `brain/glide_brain/config.py` → `~/.config/glide/glide.conf` (team configuration) → `~/.config/glide/config.json` (personal overrides, optional) → the chosen [set of models](#sets-of-models). After a change, open Settings (⌘, in the ◉ menu) and press the button at the bottom right to reload. The one at the bottom left opens `~/.config/glide/glide.conf`. `make app` replaces that file with the `glide.conf` in the repository only if the latter is newer, and keeps the old one as `glide.conf.bak`.
+Settings are applied in this order, each overriding the one before: defaults in `brain/glide_brain/config.py` → `~/.config/glide/glide.conf` (keys and models) → `~/.config/glide/config.json` (personal overrides, optional) → the chosen [set of models](#sets-of-models). After a change, open Settings (⌘, in the ◉ menu) and press the button at the bottom right to reload. The one at the bottom left opens `~/.config/glide/glide.conf`. `make app` replaces that file with the `glide.conf` in the repository only if the latter is newer, and keeps the old one as `glide.conf.bak`.
 
 ### Without some of the keys
 
@@ -193,7 +194,7 @@ We recommend the defaults. To change one, put only that setting in `~/.config/gl
 
 | Role | Setting | Recommended (default) | Alternatives | Notes |
 | --- | --- | --- | --- | --- |
-| Main realtime model: hears speech, watches the screen, calls tools | `realtime.model` | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini` (faster and cheaper, weaker on complex tasks; not fully regression-tested) | Must support the OpenAI Realtime protocol (audio input and tool calls). The qwen omni / audio realtime models on the gateway use a different protocol and cannot be swapped in yet |
+| Main realtime model: hears speech, watches the screen, calls tools | `realtime.model` | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini` (faster and cheaper, weaker on complex tasks; not fully regression-tested) | Must support the OpenAI Realtime protocol (audio input and tool calls). Qwen's omni and realtime audio models use a different protocol and cannot be swapped in yet |
 | Works from the screen: every step after the first reply, drawing, dragging, questions about images | `precise.model` | `gpt-6.3-astra` | `gpt-6.1-terra` (same as Skydive) and `gpt-6.2-sol`: about as good and a little faster per look, but need more looks; `gpt-6-luna` (clearly worse at locating things) | Takes most of the steps, at about 3–5 s per look, so a slower model slows everything down. Must accept images and return pixel coordinates |
 | Fast hands: things that move by themselves and are missed if you are half a beat late | `reflex.model` | `qwen3.7-flash` (thinking off) | `qwen3.8-flash` (more accurate, about 0.2 s slower each time); `qwen3.5-flash` (faster, slightly more misclicks) | Must locate a target in an image within 1 s, with coordinates from 0 to 1000. `precise` writes the rules; this model only follows them |
 | Checking results | `vision.model` | `gpt-6-luna` | `gpt-6.1-terra` (tested, checks about as well) | Runs after the reply, so it does not affect response time |
@@ -229,14 +230,15 @@ An image with keys inside is set up already. Its settings show nothing about key
 - `scripts/package.sh --trial trial.conf` is for people outside: it is named `Trial` and is refused if any model in it needs a private network. The keys can be read here too, so use only keys with a spending limit.
 - `scripts/package.sh` without options leaves the keys out. The user adds them through Settings (⌘, in the ◉ menu).
 
-The image is signed with your local certificate, not notarized by Apple. On another Mac, the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
+With a Developer ID certificate the image is signed and notarized (`scripts/release-identity.sh` says how to set it up). Notarizing uploads the image to Apple, so one with a conf inside is only signed unless you set `GLIDE_NOTARIZE=1`. Without the certificate it is signed with your local one, and on another Mac the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
 
 ## Troubleshooting
 
 - **The bar shows a yellow note about a slow connection or a slow model**: an answer is late. It is the connection if the request does not get out, or if opening a second connection to the service takes more than 2 s or fails. That can be your network or the way to the service. Otherwise the connection is fine and the model takes long. Glide keeps waiting and the note goes away by itself.
 - **Glide says it cannot reach the model service**: check the network (and the VPN, if your `glide.conf` uses a private gateway), then turn Glide on under **System Settings → Privacy & Security → Local Network**. macOS asks for this once, when Glide first starts.
 - **Glide does not respond to speech and the bar shows no text**: look at `~/Library/Logs/Glide/brain.log`. The line `mic: default input gives only silence` means that the default microphone (often a Bluetooth headset) records silence. Glide has already switched to the Mac's built-in microphone, so speak towards the computer. It does not switch when the default input is a virtual audio device.
-- **A permission is on but has no effect, or macOS keeps asking for it**: macOS ties permissions to the app's signature, so those given to a Glide built on another Mac do not count for this one. Open the permissions from the ◉ menu and press the green link at the bottom, then turn the switches on. Glide does this by itself at the first start after its signature changed, and opens again once screen recording is on.
+- **A permission is on but has no effect, or macOS keeps asking for it**: macOS ties permissions to the app's signature, so those given to a Glide built on another Mac do not count for this one. Open the permissions from the ◉ menu, press the button of the step and then the green link at the bottom: Glide clears the old permission, opens again and asks afresh. It does this by itself at the first start after its signature changed.
+- **The card says to put Glide into Applications first**: it was opened straight from the disk image or the Downloads folder, where macOS runs a temporary copy. Quit it, drag it into Applications and open it from there.
 - **Planning or recognition errors**: `make check` tells you which key or service is at fault.
 - **To see the list of interface elements**: `make observe` prints the elements the model currently sees.
 - Always-listening mode streams microphone audio to the Doubao recognition service, which bills by duration. Turn it off when you are not using it.
@@ -245,7 +247,7 @@ The image is signed with your local certificate, not notarized by Apple. On anot
 
 `make test` checks settings, coordinates and turn-taking without a model or a Mac desktop.
 
-`brain/.venv/bin/python tests/scenarios.py [name ...]` runs end-to-end scenarios on the real desktop from typed commands. It really operates the computer, so leave the mouse and keyboard alone while it runs. Results and timings are printed at the end, and the full log is in `tests/last_run.log`. The Lark scenarios send messages only to your own chat (the signed-in account). Do not add scenarios that type into a terminal: on a development machine, the frontmost terminal may be running your coding agent. Each scenario switches to Finder before it starts.
+`brain/.venv/bin/python tests/scenarios.py [name ...]` runs end-to-end scenarios on the real desktop from typed commands. It really operates the computer, so leave the mouse and keyboard alone while it runs. Results and timings are printed at the end, and the full log is in `tests/last_run.log`. The Lark scenarios send messages only to your own chat, whose name you give in `GLIDE_TEST_ME`; without it they are left out. Do not add scenarios that type into a terminal: on a development machine, the frontmost terminal may be running your coding agent. Each scenario switches to Finder before it starts.
 
 ## Safety
 
@@ -254,8 +256,9 @@ The image is signed with your local certificate, not notarized by Apple. On anot
 - Glide does not click macOS permission prompts. Allowing or denying them is up to you.
 - It pauses for 2.5 s before sending messages, deleting or paying, and Esc or your voice cancels. It does click and send on your behalf, so keep an eye on anything that goes to other people.
 - Keystrokes and text go only to the app the current task is working in: the one in front when you gave the command, or one opened during the task. Terminals are not specially blocked. If a terminal is in front when you give a command, Glide may type into it.
+- With each sentence you speak, Doubao recognition also gets the hotwords, so that it writes names correctly: the names of your apps, names seen on the screen and, if lark-cli is signed in, those of your Lark chats, including people. Your last few requests go along too. The names are kept in `~/Library/Application Support/Glide/lexicon.json`.
 - In always-listening mode, microphone audio is sent continuously to the realtime model and to Doubao recognition (both billed by usage), and screenshots are sent to the models. Turn it off when you are not using it.
 
 ## License
 
-[Apache License 2.0](LICENSE)
+[Apache License 2.0](LICENSE). Code taken from other projects is listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

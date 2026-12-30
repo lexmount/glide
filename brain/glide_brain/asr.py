@@ -160,6 +160,7 @@ class Utterance:
 
     def __init__(self, cfg: dict, corpus: dict | None, on_partial: Callable[[str], None]):
         self.finals: list[str] = []
+        self.text = ""  # so far
         self.on_partial = on_partial
         self.stream = Stream(cfg, corpus, self._partial, self.finals.append)
 
@@ -168,7 +169,8 @@ class Utterance:
         return self.stream.error
 
     def _partial(self, text: str) -> None:
-        self.on_partial("".join(self.finals) + text)
+        self.text = "".join(self.finals) + text
+        self.on_partial(self.text)
 
     def start(self) -> None:
         self.stream.start()

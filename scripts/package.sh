@@ -9,6 +9,11 @@
 # Anyone who has an image with a conf inside can read the keys in it. The one made
 # with --conf is named Internal and must never leave the company. Give --trial only
 # keys with a spending limit; it is refused if it needs a private network.
+#
+# With a Developer ID certificate (scripts/release-identity.sh) the app is signed with
+# it, and notarized if there are credentials for that. Notarizing uploads the image to
+# Apple, so one with a conf inside is only notarized with GLIDE_NOTARIZE=1. Without a
+# certificate the app is signed with the local identity.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONF=""; KIND=""
@@ -53,15 +58,17 @@ sed -i '' "s#$BUILD/python/[^/' ]*#/python#g" "$LIB"/_sysconfigdata_*.py
 [ -z "$CONF" ] || install -m 644 "$CONF" "$OWN/glide.conf"
 
 # Sign from the inside out: every binary first, then the app around them.
-if SIGN="$("$ROOT/scripts/local-identity.sh")"; then ID="${SIGN%% *}"; KC="${SIGN#* }"; else ID=-; KC=""; fi
+STAMP=none; RELEASE=""
+if SIGN="$("$ROOT/scripts/release-identity.sh")"; then STAMP=""; RELEASE=1; ID="${SIGN%% *}"; KC="${SIGN#* }"
+elif SIGN="$("$ROOT/scripts/local-identity.sh")"; then ID="${SIGN%% *}"; KC="${SIGN#* }"; else ID=-; KC=""; fi
 if [ -n "$KC" ]; then
   OLD="$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')"
   trap 'security list-keychains -d user -s $OLD; rm -rf "${STAGE:?}"' EXIT
   security list-keychains -d user -s $OLD "$KC"
 fi
-sign() { codesign --force --options runtime --timestamp=none ${KC:+--keychain "$KC"} --sign "$ID" "$@"; }
+sign() { codesign --force --options runtime --timestamp${STAMP:+=$STAMP} ${KC:+--keychain "$KC"} --sign "$ID" "$@"; }
 find "$OWN" -type f \( -name '*.so' -o -name '*.dylib' \) > "$STAGE/libs"
-while read -r f; do sign "$f" 2>/dev/null; done < "$STAGE/libs"
+while read -r f; do sign "$f" 2>/dev/null || sign "$f"; done < "$STAGE/libs"  # (Apple's clock is not always reachable)
 if grep -rq "$HOME" "$APP"; then echo "error: paths of this Mac are left in the app:" >&2; grep -rl "$HOME" "$APP" >&2; exit 1; fi
 sign --entitlements "$ROOT/app/Resources/Python.entitlements" "$PY/bin/python$PYV" 2>/dev/null
 sign --entitlements "$ROOT/app/Resources/Glide.entitlements" "$APP" 2>/dev/null
@@ -73,10 +80,30 @@ if [ "$KIND" = Trial ]; then
   env -i HOME="$STAGE/home" PATH=/usr/bin:/bin GLIDE_BUNDLED_CONF="$OWN/glide.conf" "$PY/bin/python3" -B "$ROOT/scripts/public-hosts.py"
 fi
 NAME="Glide-$VERSION${KIND:+-$KIND}-arm64"
-ln -s /Applications "$STAGE/image/Applications"
-cat "$ROOT/scripts/first-run.txt" > "$STAGE/image/READ ME FIRST.txt"
-[ -z "$KIND" ] || cat "$ROOT/scripts/first-run-$KIND.txt" >> "$STAGE/image/READ ME FIRST.txt"
-hdiutil create -quiet -ov -volname Glide -srcfolder "$STAGE/image" -format UDZO -o "$OUT/$NAME.dmg"
+# The window says all there is to know: drag Glide to Applications (scripts/dmg-background.swift).
+rm -f "$OUT/$NAME.dmg"
+uv run -q --no-project --python "$PYV" --with dmgbuild==1.6.5 dmgbuild -s "$ROOT/scripts/dmg-settings.py" \
+  -D app="$APP" -D background="$ROOT/app/Resources/dmg-background.tiff" Glide "$OUT/$NAME.dmg" >/dev/null
+notary_ready() {  # (Apple does not always answer the first time)
+  for _ in 1 2 3; do
+    xcrun notarytool history --keychain-profile glide-notary --keychain "$KC" >"$STAGE/history" 2>&1 && return 0
+    sleep 3
+  done
+  return 1
+}
+if [ -n "$RELEASE" ]; then
+  sign "$OUT/$NAME.dmg" 2>/dev/null
+  if [ -n "$KIND" ] && [ "${GLIDE_NOTARIZE:-}" != 1 ]; then
+    echo "note: signed, not notarized: that would send the keys inside to Apple (GLIDE_NOTARIZE=1 does it)" >&2
+  elif notary_ready; then
+    xcrun notarytool submit "$OUT/$NAME.dmg" --keychain-profile glide-notary --keychain "$KC" --wait | tee "$STAGE/notary"
+    grep -q 'status: Accepted' "$STAGE/notary" || { echo "error: Apple did not accept it; see: xcrun notarytool log ID --keychain-profile glide-notary" >&2; exit 1; }
+    xcrun stapler staple -q "$OUT/$NAME.dmg"
+    spctl -a -t open --context context:primary-signature "$OUT/$NAME.dmg"
+  else
+    echo "warning: signed but not notarized, a downloaded copy still needs Open Anyway: $(tail -1 "$STAGE/history")" >&2
+  fi
+fi
 [ -z "$CONF" ] || chmod 600 "$OUT/$NAME.dmg"
 ( cd "$OUT" && shasum -a 256 "$NAME.dmg" > "$NAME.dmg.sha256" )
 echo "$OUT/$NAME.dmg ($(du -h "$OUT/$NAME.dmg" | cut -f1 | tr -d ' '))"

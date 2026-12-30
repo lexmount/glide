@@ -24,7 +24,8 @@ enum Shot {
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let frontWin = content.windows.first { $0.owningApplication?.processID == frontPid && $0.isOnScreen && $0.frame.width > 100 }
         let center = frontWin.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
-        let disp = content.displays.first { d in center.map { d.frame.contains($0) } ?? false } ?? content.displays.first!
+        guard let disp = content.displays.first(where: { d in center.map { d.frame.contains($0) } ?? false }) ?? content.displays.first
+        else { throw NSError(domain: "glide", code: 3) }
         let mine = content.windows.filter { $0.owningApplication?.processID == getpid() }
         let filter = SCContentFilter(display: disp, excludingWindows: mine)
         let cfg = SCStreamConfiguration()
@@ -49,7 +50,8 @@ enum Shot {
     static func region(_ r: CGRect, maxWidth: Int = 1280, mark: CGPoint? = nil, quality: CGFloat = 0.8) async throws -> [String: Any] {
         let content = try await shareable(false)
         let center = CGPoint(x: r.midX, y: r.midY)
-        let disp = content.displays.first { $0.frame.contains(center) } ?? content.displays.first!
+        guard let disp = content.displays.first(where: { $0.frame.contains(center) }) ?? content.displays.first
+        else { throw NSError(domain: "glide", code: 3) }
         let rect = r.intersection(disp.frame)
         guard rect.width > 20, rect.height > 20 else { throw NSError(domain: "glide", code: 2) }
         let mine = content.windows.filter { $0.owningApplication?.processID == getpid() }
@@ -60,7 +62,6 @@ enum Shot {
         let w = min(maxWidth, Int(rect.width * scale))
         cfg.width = w
         cfg.height = Int(Double(w) * rect.height / rect.width)
-        cfg.showsCursor = false
         cfg.showsCursor = mark != nil
         var img = try await SCScreenshotManager.captureImage(
             contentFilter: SCContentFilter(display: disp, excludingWindows: mine), configuration: cfg)
