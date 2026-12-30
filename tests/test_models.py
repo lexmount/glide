@@ -57,7 +57,7 @@ class Settings(unittest.TestCase):
         self.assertEqual((cfg["realtime"]["url"], cfg["reflex"]["key"]), ("wss://gw/v1/realtime", "OPENAI_API_KEY"))
 
     def test_volcano_needs_no_other_provider(self):
-        # The team conf names the usual models one by one; the set replaces them.
+        # The conf names the usual models one by one; the set replaces them.
         cfg, _ = self.load('models = "volcano"\n[planner]\nmodel = "qwen3.8-flash"\nbase_url = "https://x/v1"\nkey = "K"\n')
         for role in config.ROLES:
             self.assertTrue(cfg[role]["model"].startswith("doubao-"), role)

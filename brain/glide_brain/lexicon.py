@@ -59,8 +59,10 @@ class Lexicon:
 
     def _save(self) -> None:
         CACHE.parent.mkdir(parents=True, exist_ok=True)
+        CACHE.touch(mode=0o600)
         CACHE.write_text(json.dumps({"feishu": self.feishu, "feishu_at": self.feishu_at, "screen": self.screen},
                                     ensure_ascii=False))
+        CACHE.chmod(0o600)  # names of people
 
     async def refresh_feishu(self, log=print) -> None:
         """Recent chats (people and groups), most active first."""

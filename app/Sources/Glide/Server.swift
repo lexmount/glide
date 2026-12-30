@@ -54,7 +54,7 @@ final class Server {
                 headers[l[..<i].lowercased()] = l[l.index(after: i)...].trimmingCharacters(in: .whitespaces)
             }
         }
-        let len = Int(headers["content-length"] ?? "0") ?? 0
+        let len = max(0, Int(headers["content-length"] ?? "0") ?? 0)
         let body = buf[r.upperBound...]
         guard body.count >= len else { return nil }
         return Req(path: first.count > 1 ? String(first[1]) : "/", headers: headers, body: Data(body.prefix(len)))
@@ -73,8 +73,7 @@ final class Server {
 
     func send(_ c: NWConnection, _ status: Int, _ obj: [String: Any]) {
         let body = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
-        var head = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        head += ""
+        let head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Error")\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var d = Data(head.utf8)
         d.append(body)
         c.send(content: d, completion: .contentProcessed { _ in c.cancel() })

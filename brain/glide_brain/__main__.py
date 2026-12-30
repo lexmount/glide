@@ -22,9 +22,9 @@ from .captions import CaptionFront, front as make_front
 from .realtime import UNREACHABLE, RealtimeFront, unreachable
 from .llm import LLM
 
-# Noises and backchannel that should not interrupt anything.
 END_S = 2.0  # so long without a new word, and the sentence begun with the button is over
 NOTHING_S = 8.0  # the same, when nothing was said at all
+# Noises and backchannel that should not interrupt anything.
 FILLER = re.compile(r"^(嗯+|啊+|哦+|噢+|呃+|额+|唉+|哎+|嘿+|哈+|好的?|对|是|ok)$", re.I)
 PAUSE_TIMEOUT_S = 8
 BAD_CONF = 78  # exit status: starting again is no use before the conf file is put right
@@ -299,8 +299,6 @@ async def serve() -> None:
             front.user_input(msg.get("kind", ""))
         elif kind == "reset" and front:
             asyncio.create_task(front.reset())
-        elif kind == "debug_drop" and front:
-            asyncio.create_task(front.drop())
         elif kind == "stop":
             if front:
                 front.halt()

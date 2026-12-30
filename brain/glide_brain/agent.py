@@ -242,7 +242,7 @@ class Agent:
                     self.log(f"done in {secs:.1f} s, {step + 1} step(s): {say}")
                     await self.hands.status("done", say, rec["steps"])
                     if self.cfg.get("speak"):
-                        subprocess.Popen(["say", say])
+                        subprocess.Popen(["/usr/bin/say", "--", say])
                     return say
             rec["result"] = "步数用完，没有完成"
             await self.hands.status("error", rec["result"], rec["steps"])
