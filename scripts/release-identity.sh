@@ -11,6 +11,7 @@
 #   security set-key-partition-list -S apple-tool:,apple: -s -k "$(cat $DIR/keychain.pass)" $KC
 # For notarization, with an App Store Connect API key:
 #   xcrun notarytool store-credentials glide-notary --keychain $KC --key AuthKey.p8 --key-id ID --issuer UUID
+# or with an Apple ID and an app-specific password: --apple-id MAIL --team-id TEAM (asks for the password).
 set -eu
 KC="${GLIDE_RELEASE_KEYCHAIN:-$HOME/Library/Keychains/glide-release.keychain-db}"
 PASS="$HOME/.config/glide/signing/keychain.pass"
