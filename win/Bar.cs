@@ -29,7 +29,7 @@ namespace Glide;
 /// screenshots and takes the keyboard only while something is typed into it.
 sealed class Bar : Window
 {
-    public Action<string> OnSubmit = _ => { }; public Action OnMic = () => { }, OnListen = () => { }, OnSettings = () => { }, OnQuit = () => { };
+    public Action<string> OnSubmit = _ => { }; public Action OnMic = () => { }, OnListen = () => { }, OnStop = () => { }, OnSettings = () => { }, OnQuit = () => { };
 
     static readonly Dictionary<string, (string Title, uint A, uint B)> States = new() {
         ["idle"] = ("Glide", 0x7DD3FC, 0x8B5CF6), ["listening"] = ("正在聆听", 0xFDA4AF, 0xF43F5E), ["thinking"] = ("正在思考", 0xC4B5FD, 0x6366F1), ["acting"] = ("正在操作", 0x67E8F9, 0x2563EB),
@@ -38,12 +38,12 @@ sealed class Bar : Window
     readonly Ellipse orb = new() { Width = 24, Height = 24, RenderTransformOrigin = new(0.5, 0.5), RenderTransform = new ScaleTransform(1, 1) };
     readonly TextBlock title = Text(11, 0.55, FontWeights.SemiBold), line = Text(14, 0.95, FontWeights.Medium), hint = Text(14, 0.4, FontWeights.Normal);
     readonly TextBox input = new() { Background = Brushes.Transparent, BorderThickness = new(0), Foreground = Brushes.White, CaretBrush = Brushes.White, FontSize = 14, VerticalContentAlignment = VerticalAlignment.Center };
-    readonly Button chip = Flat("", 12), more = Flat("⋯", 18), mic = Flat("\uE720", 16);
+    readonly Button chip = Flat("", 12), more = Flat("⋯", 18), mic = Flat("\uE720", 16), stop = Flat("\uE71A", 11);  // stop: in the place of ⋯ during a task
     readonly Border card = new() { CornerRadius = new(18), Margin = new(0, 8, 0, 0), Padding = new(18, 14, 18, 14), Visibility = Visibility.Collapsed };
     readonly TextBlock cardText = new() { TextWrapping = TextWrapping.Wrap, Foreground = Brushes.White, FontSize = 13 };
     readonly StackPanel busy = new() { VerticalAlignment = VerticalAlignment.Center }; readonly Grid idle = new();
     readonly DispatcherTimer back = new(), calm = new() { Interval = TimeSpan.FromSeconds(2) };
-    string state = "idle", text = "", note = ""; List<string> steps = []; bool open, listening, talking, voice = true; nint before; int covered;
+    string state = "idle", text = "", note = ""; List<string> steps = []; bool open, working, listening, talking, voice = true; nint before; int covered;
 
     static Brush Ink(double a) => new SolidColorBrush(Color.FromArgb((byte)(a * 255), 255, 255, 255));
     static Color Rgb(uint c) => Color.FromRgb((byte)(c >> 16), (byte)(c >> 8), (byte)c);
@@ -70,7 +70,8 @@ sealed class Bar : Window
         void Put(UIElement e, int c) { Grid.SetColumn(e, c); row.Children.Add(e); }
         busy.Children.Add(title); busy.Children.Add(line); hint.VerticalAlignment = VerticalAlignment.Center; hint.Margin = new(3, 0, 0, 0); hint.IsHitTestVisible = false; idle.Children.Add(hint); idle.Children.Add(input); idle.Margin = new(0, 12, 8, 12);
         chip.Background = Ink(0.1); chip.Padding = new(10, 0, 10, 0); chip.Height = 24; chip.MinWidth = 52; mic.Width = mic.Height = 38; mic.FontFamily = new("Segoe Fluent Icons, Segoe MDL2 Assets"); mic.Foreground = Brushes.White;
-        Put(orb, 0); Put(busy, 1); Put(idle, 1); Put(chip, 2); Put(more, 3); Put(mic, 4);
+        Put(orb, 0); Put(busy, 1); Put(idle, 1); Put(chip, 2); Put(more, 3); Put(stop, 3); Put(mic, 4);
+        const string halt = "停下（也可以连按两下 Esc）"; stop.Width = stop.Height = 30; stop.FontFamily = mic.FontFamily; stop.Foreground = Brushes.White; stop.Background = new LinearGradientBrush(Rgb(0xFB7185), Rgb(0xE11D48), 45); stop.ToolTip = halt; System.Windows.Automation.AutomationProperties.SetName(stop, halt); stop.Click += (_, _) => OnStop();
         var pill = new Border { CornerRadius = new(28), Background = dark, BorderBrush = edge, BorderThickness = new(0.8), Child = row };
         card.Background = dark; card.BorderBrush = edge; card.BorderThickness = new(0.8); card.Child = new ScrollViewer { MaxHeight = 260, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = cardText };
         Content = new StackPanel { Margin = new(10), Children = { pill, card } };
@@ -138,7 +139,7 @@ sealed class Bar : Window
 
     public void Say(string s, string? t, List<string>? st)
     {
-        state = States.ContainsKey(s) ? s : "idle"; if (t != null) text = t; if (st != null) steps = st; back.Stop(); calm.Stop();
+        state = States.ContainsKey(s) ? s : "idle"; if (state != "listening") working = state is "thinking" or "acting"; if (t != null) text = t; if (st != null) steps = st; back.Stop(); calm.Stop();
         if (state is "idle" or "listening") open = false;
         if (state is "done" or "error" or "stopped") { if (state != "stopped" && text.Length > 24) open = true; back.Interval = TimeSpan.FromSeconds(open ? Math.Clamp(text.Length / 4.0, 14, 60) : 5); back.Start(); calm.Start(); }
         Render();
@@ -159,7 +160,8 @@ sealed class Bar : Window
         title.Text = name + (steps.Count > 0 ? $" · 第 {steps.Count} 步" : "") + (wait ? " · " + note : ""); title.Foreground = wait ? new SolidColorBrush(Rgb(0xFBBF24)) : Ink(0.55); line.Text = text == "" ? "…" : text.ReplaceLineEndings(" ");
         hint.Text = listening ? note != "" ? note : "一直在听，直接说话…" : voice ? "点麦克风说话，或在这里输入" : "输入指令";
         chip.Visibility = steps.Count > 0 || text.Length > 24 ? Visibility.Visible : Visibility.Collapsed; chip.Content = open ? "收起" : steps.Count == 0 ? "详情" : $"{steps.Count} 步";
-        (mic.Content, uint x, uint y, string tip) = listening ? ("\uE769", 0xFB7185u, 0xE11D48u, "暂停，不再听") : talking ? ("\uE71A", 0xFB7185u, 0xE11D48u, "说完了") : voice ? ("\uE720", 0x6C9BFFu, 0x7A55F7u, "点一下说话，说完自动开始（也可以按住右 Ctrl 说）") : ("\uF781", 0x3A3D46u, 0x3A3D46u, "语音未配置");
+        stop.Visibility = working && !talking ? Visibility.Visible : Visibility.Collapsed; more.Visibility = working && !talking ? Visibility.Collapsed : Visibility.Visible;
+        (mic.Content, uint x, uint y, string tip) = listening && working ? ("\uF781", 0x6C9BFFu, 0x7A55F7u, "不再听（任务照常做）") : listening ? ("\uE769", 0xFB7185u, 0xE11D48u, "暂停，不再听") : talking ? ("\uE71A", 0xFB7185u, 0xE11D48u, "说完了") : voice ? ("\uE720", 0x6C9BFFu, 0x7A55F7u, "点一下说话，说完自动开始（也可以按住右 Ctrl 说）") : ("\uF781", 0x3A3D46u, 0x3A3D46u, "语音未配置");
         mic.Background = new LinearGradientBrush(Rgb(x), Rgb(y), 45); mic.ToolTip = tip; System.Windows.Automation.AutomationProperties.SetName(mic, tip);
         card.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
         cardText.Text = string.Join("\n", steps.Select((t, i) => $"{i + 1,2}  {t}")) + (text != "" && state is "done" or "error" or "stopped" or "idle" && text != "" ? (steps.Count > 0 ? "\n\n" : "") + text : "");

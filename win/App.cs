@@ -37,9 +37,9 @@ sealed class App : Application
 
     void Begin()
     {
-        Bar = new() { OnSubmit = t => ToBrain(new { type = "task", text = t }), OnMic = MicPressed, OnListen = () => Listen(!listening), OnSettings = Settings, OnQuit = Quit }; Bar.Show();
+        Bar = new() { OnSubmit = t => ToBrain(new { type = "task", text = t }), OnMic = MicPressed, OnListen = () => Listen(!listening), OnStop = StopTask, OnSettings = Settings, OnQuit = Quit }; Bar.Show();
         tray = new() { Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!), Text = "Glide", Visible = true, ContextMenuStrip = new() };
-        tray.ContextMenuStrip.Items.Add("显示浮条", null, (_, _) => Bar.Show()); tray.ContextMenuStrip.Items.Add("设置…", null, (_, _) => Settings()); tray.ContextMenuStrip.Items.Add("退出 Glide", null, (_, _) => Quit()); tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) Bar.Show(); };
+        tray.ContextMenuStrip.Items.Add("停下（连按两下 Esc）", null, (_, _) => StopTask()); tray.ContextMenuStrip.Items.Add("显示浮条", null, (_, _) => Bar.Show()); tray.ContextMenuStrip.Items.Add("设置…", null, (_, _) => Settings()); tray.ContextMenuStrip.Items.Add("退出 Glide", null, (_, _) => Quit()); tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) Bar.Show(); };
         Mic.OnInfo = s => ToBrain(new { type = "log", text = s });
         Mic.OnChunk = d =>
         {
@@ -47,7 +47,7 @@ sealed class App : Application
             On(() => Bar.Level(Math.Sqrt(sum / (d.Length / 2 + 1)) * 9));
         };
         Watch.OnUser = k => ToBrain(new { type = "user_input", kind = k }); Watch.OnTalk = () => On(() => { if (talking) EndTalk(); else if (!listening) StartTalk(false); });
-        Watch.OnTalkEnd = c => On(() => { if (talking && !byClick) EndTalk(c); }); Watch.OnListen = () => On(() => Listen(!listening)); Watch.OnStop = () => On(() => { EndTalk(true); ToBrain(new { type = "stop" }); Bar.Say("stopped", "已停止", null); });
+        Watch.OnTalkEnd = c => On(() => { if (talking && !byClick) EndTalk(c); }); Watch.OnListen = () => On(() => Listen(!listening)); Watch.OnStop = () => On(StopTask);
         Watch.Ours = Bar.Covers; 
         if (!Program.Serve()) { Bar.Say("error", "端口 8777 被别的程序占用了，Glide 用不了", null); return; }
         if (!Watch.Start()) Log("keys and mouse: cannot be watched");
@@ -77,6 +77,8 @@ sealed class App : Application
 
     // -- talking --------------------------------------------------------------
 
+    /// The stop button, or Esc twice.
+    void StopTask() { Input.Abort = true; Input.Release(); Input.Hold([]); EndTalk(true); ToBrain(new { type = "stop" }); Bar.Say("stopped", "已停止", null); }
     bool MicOn() { if (Mic.Start() is not string why) return true; Bar.Say("error", why, null); return false; }
     void MicPressed() { if (voiceOff != "") { Bar.Say("error", voiceOff, []); Settings(); } else if (listening) Listen(false); else if (talking) EndTalk(); else StartTalk(true); }
     void StartTalk(bool click)
