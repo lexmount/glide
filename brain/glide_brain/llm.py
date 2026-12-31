@@ -75,14 +75,67 @@ class LLM:
         raise RuntimeError(f"{self.spec['model']}: {last_err}")
 
 
+    async def quick_vision(self, prompt: str, image_b64: str, *, max_tokens: int = 80, timeout: float = 4.5) -> str:
+        """Sub-second single-turn multimodal query returning plain text (used by 60Hz controller semantic eye)."""
+        model = self.spec["model"]
+        use_resp = model.startswith("gpt-") and self.spec.get("api") != "chat"
+        base = self.spec["base_url"].rstrip("/")
+        if use_resp:
+            url = base + "/responses"
+            effort = (self.spec.get("extra") or {}).get("reasoning_effort", "low")
+            min_out = 128 if effort == "none" else 256
+            body = {
+                "model": model,
+                "max_output_tokens": max(min_out, max_tokens + (64 if effort == "none" else 192)),
+                "reasoning": {"effort": effort},
+                "input": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": prompt},
+                        {"type": "input_image", "image_url": "data:image/jpeg;base64," + image_b64},
+                    ],
+                }],
+            }
+        else:
+            url = base + "/chat/completions"
+            extra = {k: v for k, v in (self.spec.get("extra") or {}).items()}
+            body = {
+                "model": model,
+                "max_tokens": max_tokens,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image_b64}},
+                    ],
+                }],
+                **extra,
+            }
+        r = await self.http.post(url, json=body, headers={"Authorization": f"Bearer {self.key}"}, timeout=timeout)
+        if r.status_code != 200:
+            raise RuntimeError(f"{model}: HTTP {r.status_code}: {r.text[:140]}")
+        data = r.json()
+        if use_resp:
+            parts = []
+            for o in data.get("output") or []:
+                for c in o.get("content") or []:
+                    if c.get("text"):
+                        parts.append(str(c["text"]))
+            return "".join(parts).strip()
+        choices = data.get("choices") or []
+        return ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+
     async def act(self, system: str, text: str, image: str | None, max_tokens: int = 1500,
-                  effort: str | None = None, late_s: float = 7, before: str | None = None) -> dict:
+                  effort: str | None = None, late_s: float = 7, before: str | None = None,
+                  extra_images: list[str] | None = None) -> dict:
         """One JSON object from the Responses API, streamed: it answers a
         screenshot about a second sooner than chat completions do. The service
         is now and then several times slower than usual: when nothing has come
         after `late_s`, ask a second time and take whichever answers first.
-        `before` is an earlier picture, shown ahead of the current one."""
-        images = [x for x in (before, image) if x]
+        `before` is an earlier picture, shown ahead of the current one.
+        `extra_images` appends additional pictures (close-up zoom, audio-onset
+        frames, or recalled historical keyframes) after the current one."""
+        images = [x for x in (before, image, *(extra_images or ())) if x]
         t0 = time.perf_counter()
         content: list[dict] = [{"type": "input_text", "text": text}]
         content += [{"type": "input_image", "image_url": "data:image/jpeg;base64," + x} for x in images]
@@ -128,6 +181,22 @@ class LLM:
                     if err.startswith(("thinks aloud", "no JSON")) and self.spec.get("think_extra"):
                         # It has something to work out: let it, where that belongs.
                         body = {**plain, **self.spec["think_extra"], "max_tokens": max(max_tokens, 6000)}
+                    elif err.startswith("cut off: max_output_tokens"):
+                        if "max_output_tokens" in body:
+                            body = {**body, "max_output_tokens": max(int(body["max_output_tokens"]), 4096)}
+                        elif "max_tokens" in body:
+                            body = {**body, "max_tokens": max(int(body["max_tokens"]), 4096)}
+                    elif err.startswith(("thinks aloud", "no JSON")):
+                        nudge = "\n\nIMPORTANT: Your previous attempt was not valid JSON. Reply ONLY with a single raw JSON object {\"actions\": [...]}. Do not write prose, XML/DSML tags, or markdown."
+                        if "input" in body and body["input"]:
+                            inp = [dict(body["input"][0])]
+                            c0 = list(inp[0].get("content") or [])
+                            if c0 and c0[0].get("type") == "input_text" and "Reply ONLY with a single raw JSON" not in c0[0].get("text", ""):
+                                c0[0] = {**c0[0], "text": c0[0]["text"] + nudge}
+                                inp[0]["content"] = c0
+                                body = {**body, "input": inp}
+                        elif "messages" in body:
+                            body = {**plain, "messages": [*plain["messages"], {"role": "user", "content": nudge.strip()}]}
                     elif err == TOO_LONG:  # enough of that
                         body = {**plain, "messages": [*plain["messages"], {"role": "user", "content": "不要再推理了，现在就只回复 JSON，给出最有把握的下一步。"}]}
                 if not tries and sent < 4:
@@ -195,6 +264,43 @@ class LLM:
         return obj, usage, err or f"no JSON in reply: …{out[-160:]!r}", False
 
 
+def _parse_dsml(text: str) -> dict | None:
+    """Fallback for DeepSeek XML/DSML tool-call blocks emitted instead of JSON."""
+    if "DSML" not in text or "invoke" not in text:
+        return None
+    acts: list[dict[str, object]] = []
+    extra: dict[str, object] = {}
+    for inv in re.finditer(r'invoke\s+name="([^"]+)"[^>]*>(.*?)</[^>]*invoke>', text, re.S):
+        act: dict[str, object] = {"type": inv.group(1).strip()}
+        for pm in re.finditer(
+            r'parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?[^>]*>(.*?)</[^>]*parameter>',
+            inv.group(2),
+            re.S,
+        ):
+            k, is_str, raw_v = pm.group(1).strip(), pm.group(2), pm.group(3)
+            if is_str == "true":
+                act[k] = raw_v
+            else:
+                stripped = raw_v.strip()
+                if is_str == "false" or (k != "text" and stripped.startswith(("[", "{"))):
+                    try:
+                        act[k] = json.loads(stripped)
+                    except ValueError:
+                        act[k] = stripped
+                else:
+                    act[k] = stripped
+        if isinstance(act.get("actions"), list) and all(isinstance(x, dict) for x in act["actions"]):
+            acts.extend(act["actions"])
+            for k, v in act.items():
+                if k not in ("type", "actions"):
+                    extra[k] = v
+        else:
+            acts.append(act)
+    if not acts:
+        return None
+    return {**extra, "actions": acts}
+
+
 def parse_json(text: str) -> dict | None:
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
     try:
@@ -202,6 +308,11 @@ def parse_json(text: str) -> dict | None:
         return obj if isinstance(obj, dict) else None
     except ValueError:
         pass
+    # When a non-JSON reply wraps tool calls in DeepSeek DSML blocks, read them
+    # before scanning for inner braces so typed JSON text or an `actions` list
+    # parameter is not mistaken for the whole reply.
+    if not text.startswith("{") and (dsml := _parse_dsml(text)):
+        return dsml
     # Sometimes the answer comes twice in a row, the second thought last.
     found, at = [], text.find("{")
     while at >= 0:
@@ -213,7 +324,9 @@ def parse_json(text: str) -> dict | None:
             found.append(obj)
         at = text.find("{", end)
     if found:
-        return next((o for o in reversed(found) if o.get("actions")), found[-1])
+        # Take the FIRST non-empty action plan so a multi-turn self-simulation
+        # ending in a premature {"type": "done"} never skips step 1.
+        return next((o for o in found if o.get("actions")), found[-1])
     # A note to itself with quotation marks in it, or one action written wrongly,
     # spoils the whole: the actions up to the first unreadable one still hold.
     if text.startswith("{") and (m := re.search(r'"actions"\s*:\s*\[', text)):
@@ -241,4 +354,4 @@ def parse_json(text: str) -> dict | None:
             return obj if isinstance(obj, dict) else None
         except ValueError:
             continue
-    return None
+    return _parse_dsml(text)

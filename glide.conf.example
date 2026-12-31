@@ -25,8 +25,18 @@ ARK_API_KEY = ""
 # (volc.seedasr.sauc.duration), https://console.volcengine.com/speech
 DOUBAO_ASR_APP_ID = ""
 DOUBAO_ASR_ACCESS_TOKEN = ""
+# optional: Google Gemini Live realtime voice/vision frontend
+# GEMINI_API_KEY = ""
+
+# Optional System-2 Code Brain settings (enabled by default; shell stays off by default):
+# [system2]
+# provider = "openai"
+# model = "gpt-6.3-astra"
+# allow_controller = true            # 30-60 Hz sandboxed visual/audio reactive controllers
+# allow_solve = true                 # pure-math / BFS / scheduling sandbox (no I/O or OS)
+# allow_shell = false                # keep false on screen-only benchmarks
 
 # To reach the same models through a gateway of your own:
-# [providers.openai]                 # or qwen, volcano
+# [providers.openai]                 # or qwen, volcano, google
 # base_url = "https://my-gateway.example/v1"
 # key = "MY_KEY"                     # a name under [keys]

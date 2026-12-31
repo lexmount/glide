@@ -76,6 +76,9 @@ def to_pixels(act: dict, shot: dict) -> dict:
         out["strokes"] = [_stroke(s, px, kx, ky) for s in act["strokes"] if isinstance(s, dict)]
     if act.get("type") == "repeat" and isinstance(act.get("do"), dict):
         out["do"] = to_pixels(act["do"], shot)
+    if act.get("type") == "zoom" and isinstance(act.get("rect"), list) and len(act["rect"]) == 4:
+        rx, ry, rw, rh = (float(v) for v in act["rect"])
+        out["rect"] = [round(rx * kx, 1), round(ry * ky, 1), round(rw * kx, 1), round(rh * ky, 1)]
     return out
 
 

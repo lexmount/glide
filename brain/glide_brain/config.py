@@ -9,6 +9,7 @@ An app packaged with keys inside is set up already: it goes by its own conf file
 from __future__ import annotations
 
 import functools
+import importlib.util
 import json
 import os
 import re
@@ -47,10 +48,20 @@ DEFAULTS = {
         "provider": "qwen",
         "model": "qwen3.7-flash",
         "extra": {"enable_thinking": False},
-        "every_s": 0.3,  # a look this often
-        "at_once": 3,  # looks under way at the same time
+        "every_s": 0.25,  # a look this often
+        "at_once": 4,  # looks under way at the same time
         "shot_px": 960,
         "check_s": 4,  # the strong model looks in this long after its last answer
+    },
+    # System-2 Code Brain: synthesizes 30-60 Hz sandboxed vision/audio controllers,
+    # pure-math solvers, and (only when explicitly enabled) desktop shell commands.
+    "system2": {
+        "provider": "openai",
+        "model": "gpt-6.3-astra",
+        "extra": {"reasoning_effort": "low"},
+        "allow_controller": True,
+        "allow_solve": True,
+        "allow_shell": False,
     },
     # Doubao streaming ASR (SeedASR 2.0) with a second, non-streaming pass per
     # sentence: partial text while you talk, the more accurate text when a
@@ -91,6 +102,7 @@ PROVIDERS = {
     "openai": {"base_url": "https://api.openai.com/v1", "key": "OPENAI_API_KEY"},
     "qwen": {"base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "key": "DASHSCOPE_API_KEY"},
     "volcano": {"base_url": "https://ark.cn-beijing.volces.com/api/v3", "key": "ARK_API_KEY"},
+    "google": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "key": "GEMINI_API_KEY"},
 }
 
 _SEED_FAST = {"provider": "volcano", "model": "doubao-seed-2-0-lite-260428", "extra": {"thinking": {"type": "disabled"}}}
@@ -126,6 +138,22 @@ def tls(url: str) -> ssl.SSLContext | None:
     """Whom to trust: the system's certificates and the usual ones. A new Windows PC
     has few of them; its own programs fetch a missing one when they need it."""
     return _trusted() if url.startswith("wss:") else None
+
+
+def has_os_sandbox() -> bool:
+    """True only when this host can enforce an OS-level process sandbox
+    (macOS Seatbelt `/usr/bin/sandbox-exec`, or Linux `pyseccomp`).
+    No OS sandbox -> no generated code (`solve` or `controller`)."""
+    if sys.platform == "darwin":
+        return Path("/usr/bin/sandbox-exec").is_file()
+    if sys.platform.startswith("linux"):
+        if "pyseccomp" in sys.modules:
+            return sys.modules["pyseccomp"] is not None
+        try:
+            return importlib.util.find_spec("pyseccomp") is not None
+        except (ImportError, ValueError):
+            return False
+    return False
 
 
 def native(text: str) -> str:
@@ -182,11 +210,34 @@ def at_providers(cfg: dict) -> dict:
     for role in ROLES:
         if where := cfg[role].get("provider"):
             cfg[role] = {**cfg["providers"][where], **cfg[role]}
+    s2 = cfg.get("system2")
+    if isinstance(s2, dict) and (where := s2.get("provider")) and where in cfg["providers"]:
+        cfg["system2"] = {**cfg["providers"][where], **s2}
     rt = cfg["realtime"]
     if where := rt.get("provider"):
         spec = cfg["providers"][where]
         cfg["realtime"] = {"url": re.sub("^http", "ws", spec["base_url"].rstrip("/")) + "/realtime", "key": spec["key"], **rt}
     return cfg
+
+
+def load_file(path: str | Path, models: str | None = None) -> dict:
+    """Load settings from a specific TOML/JSON file (for headless & benchmark runs)."""
+    cfg = json.loads(json.dumps({**DEFAULTS, "providers": PROVIDERS, "sets": SETS, "models": "openai"}))
+    raw = _read(Path(path))
+    keys = raw.get("keys") or {}
+    for k, v in keys.items():
+        if str(v).strip() and not os.environ.get(k):
+            os.environ[k] = str(v).strip()
+    _merge(cfg, {k: v for k, v in raw.items() if k != "keys"})
+    cfg["models"] = models or cfg["models"]
+    if cfg["models"] not in cfg["sets"]:
+        raise ValueError(f"models = {cfg['models']!r}: choose one of {', '.join(cfg['sets'])}")
+    for role, spec in cfg["sets"][cfg["models"]].items():
+        if "model" in spec and role in ROLES:
+            for k in ("provider", "base_url", "key", "extra", "api", "coords", "think_extra"):
+                cfg[role].pop(k, None)
+        cfg[role].update(json.loads(json.dumps(spec)))
+    return at_providers(cfg)
 
 
 def load(models: str | None = None) -> dict:
@@ -246,6 +297,10 @@ def fit(cfg: dict) -> dict:
         cfg["realtime"]["model"] = ""  # no session: typed tasks need none, and speech recognition can do the listening
     if off["fast"]:
         cfg["reflex"]["model"] = ""
+    s2 = cfg.get("system2")
+    if isinstance(s2, dict) and s2.get("key") and not has(s2["key"]) and not lack["precise"]:
+        flags = {k: v for k, v in s2.items() if k.startswith("allow_")}
+        cfg["system2"] = {**cfg["precise"], **flags}
 
     def missing(keys: list[str]) -> str:
         return "缺少 " + "、".join(keys)

@@ -46,6 +46,7 @@ MOVING = "Things move: your action lands about {late:.1f} seconds after the last
 WAYS = ("click", "move", "drag", "key", "hold")
 # What a person would press on purpose. The fast hands leave these alone unless they were named to them.
 CONTROL = re.compile(r"Button|Link|MenuItem|Tab|CheckBox|Slider|ComboBox|Triangle|Icon|TextField|TextArea|SearchField|按钮|链接|输入框|下拉框")
+ABORT_CONTROL = re.compile(r"\b(?:give\s*up|abandon|forfeit|quit\s+test|skip\s+game)\b|放弃|跳过本关|退出测试", re.I)
 LINE = re.compile(r"^\W*(click|move|drag|key|hold|none|stuck)\b[\s:(]*(.*)$", re.I)
 
 
@@ -265,11 +266,13 @@ class Reflex:
         return False
 
     def _named(self, at: list[float]) -> str | None:
-        """The control here, if pressing it is not for the fast hands (sends, deletes, pays…)."""
+        """The control here, if pressing it is not for the fast hands (sends, deletes, pays, abort/give-up…)."""
         for e in self.front.obs.get("elements") or []:
-            if not e.get("off") and abs(e.get("x", 1e9) - at[0]) < 40 and abs(e.get("y", 1e9) - at[1]) < 18 \
-                    and e.get("name") and self.front._risky({"op": "press", "id": e.get("id")}):
-                return e["name"]
+            if not e.get("off") and abs(e.get("x", 1e9) - at[0]) < 40 and abs(e.get("y", 1e9) - at[1]) < 18 and e.get("name"):
+                if self.front._risky({"op": "press", "id": e.get("id")}):
+                    return e["name"]
+                if (e.get("role"), e.get("name")) not in self.may and ABORT_CONTROL.search(str(e["name"])):
+                    return e["name"]
         return None
 
     def same(self, act: dict) -> bool:
