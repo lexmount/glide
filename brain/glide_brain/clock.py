@@ -99,15 +99,14 @@ class TelemetryLog:
         return self.record("action_clock", **timing.to_dict())
 
     def summary(self) -> dict[str, Any]:
+        action_rows = [e for e in self.entries if e.get("kind") == "action_clock"]
         totals = [
             e["clocks"]["total"]
-            for e in self.entries
-            if e.get("kind") == "action_clock" and isinstance((e.get("clocks") or {}).get("total"), (int, float))
+            for e in action_rows
+            if isinstance((e.get("clocks") or {}).get("total"), (int, float))
         ]
         by_clock: dict[str, list[float]] = {k: [] for k in CLOCKS}
-        for e in self.entries:
-            if e.get("kind") != "action_clock":
-                continue
+        for e in action_rows:
             clocks = e.get("clocks") or {}
             for k in CLOCKS:
                 v = clocks.get(k)
@@ -127,7 +126,7 @@ class TelemetryLog:
 
         return {
             "elapsed_s": round(self.clock.now(), 2),
-            "actions": len(totals),
+            "actions": len(action_rows),
             "total": _stats(totals),
             "clocks": {k: _stats(v) for k, v in by_clock.items() if v},
         }

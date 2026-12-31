@@ -328,7 +328,16 @@ async def generate_controller(
     t0 = time.perf_counter()
     model_name = llm.spec["model"]
     use_chat = llm.spec.get("api") == "chat" or not model_name.startswith("gpt-")
-    effort = effort or (llm.spec.get("extra") or {}).get("reasoning_effort", "low")
+    spec_effort = str((llm.spec.get("extra") or {}).get("reasoning_effort") or "").strip()
+    # Preserve explicit caller or model-config reasoning effort across attempts; only fall back
+    # when neither specifies one (`none` on fast chat models to avoid multi-minute CoT cutoffs,
+    # `low` on Responses API models).
+    if effort:
+        eff_final = str(effort).strip()
+    elif spec_effort:
+        eff_final = spec_effort
+    else:
+        eff_final = "none" if use_chat else "low"
 
     if use_chat:
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
@@ -336,12 +345,11 @@ async def generate_controller(
             content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + img}})
         url = llm.spec["base_url"].rstrip("/") + "/chat/completions"
         extra = dict(llm.spec.get("extra") or {})
-        if effort:
-            extra["reasoning_effort"] = effort
+        extra["reasoning_effort"] = eff_final
         body = {
             "model": model_name,
             "stream": True,
-            "max_tokens": 4096,
+            "max_completion_tokens": 8192,
             "messages": [
                 {"role": "system", "content": CONTROLLER_SYSTEM},
                 {"role": "user", "content": content},
@@ -356,8 +364,8 @@ async def generate_controller(
         body = {
             "model": model_name,
             "stream": True,
-            "max_output_tokens": 4096,
-            "reasoning": {"effort": effort},
+            "max_output_tokens": 8192,
+            "reasoning": {"effort": eff_final},
             "instructions": CONTROLLER_SYSTEM,
             "input": [{"role": "user", "content": content}],
         }
@@ -365,13 +373,22 @@ async def generate_controller(
     last_err = ""
     for attempt in range(2):
         raw = ""
+        truncated = False
+        failed_reason = ""
+        saw_terminal = False
+        cur_event = ""
+        t_att = time.perf_counter()
+        if attempt == 1 and use_chat:
+            # Never downgrade an explicitly configured reasoning effort across retries.
+            body["reasoning_effort"] = eff_final
+            body["max_completion_tokens"] = 8192
         try:
             async with llm.http.stream(
                 "POST",
                 url,
                 json=body,
                 headers={"Authorization": f"Bearer {llm.key}"},
-                timeout=40.0,
+                timeout=45.0,
             ) as r:
                 if r.status_code != 200:
                     last_err = f"HTTP {r.status_code}: {(await r.aread())[:160]!r}"
@@ -379,13 +396,60 @@ async def generate_controller(
                         break
                     continue
                 async for line in r.aiter_lines():
-                    if not line.startswith("data: ") or line == "data: [DONE]":
+                    if not line:
+                        cur_event = ""
                         continue
-                    e = json.loads(line[6:])
+                    if line.startswith("event:"):
+                        cur_event = line[6:].strip().lower()
+                        if cur_event == "error":
+                            failed_reason = failed_reason or "sse_error_event"
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[6:] if line.startswith("data: ") else line[5:]
+                    if data_str == "[DONE]":
+                        saw_terminal = True
+                        continue
+                    e = json.loads(data_str)
+                    et = str(e.get("type") or "").lower()
+                    if cur_event == "error" or e.get("error") or et in ("error", "response.failed", "response.cancelled"):
+                        if et in ("response.failed", "response.cancelled"):
+                            saw_terminal = True
+                        failed_reason = str((e.get("response") or {}).get("error") or e.get("error") or e.get("message") or et or cur_event)[:160]
+                        continue
                     if use_chat:
-                        raw += ((e.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
-                    elif e.get("type") == "response.output_text.delta":
+                        ch0 = (e.get("choices") or [{}])[0]
+                        delta = ch0.get("delta") or {}
+                        if delta.get("reasoning_content") and not raw.strip() and (time.perf_counter() - t_att) > 22.0:
+                            failed_reason = "reasoning_timeout"
+                            break
+                        raw += delta.get("content") or ""
+                        fr = ch0.get("finish_reason")
+                        if fr is not None:
+                            saw_terminal = True
+                            if fr == "length":
+                                truncated = True
+                            elif fr not in ("stop", "tool_calls"):
+                                failed_reason = f"finish_reason={fr}"
+                    elif et == "response.output_text.delta":
                         raw += e.get("delta") or ""
+                    elif et == "response.completed":
+                        saw_terminal = True
+                    elif et == "response.incomplete":
+                        saw_terminal = True
+                        truncated = True
+            if failed_reason == "reasoning_timeout":
+                last_err = f"controller reasoning timed out ({(time.perf_counter() - t0)*1000:.0f} ms)"
+                continue
+            if failed_reason:
+                last_err = f"controller generation failed ({failed_reason})"
+                continue
+            if truncated:
+                last_err = f"controller output truncated at token limit ({(time.perf_counter() - t0)*1000:.0f} ms)"
+                continue
+            if not saw_terminal:
+                last_err = f"controller stream ended prematurely without completion marker ({(time.perf_counter() - t0)*1000:.0f} ms)"
+                continue
             code = extract_python_code(raw.strip())
             if not code:
                 last_err = f"no `def control(io):` in reply ({(time.perf_counter() - t0)*1000:.0f} ms)"

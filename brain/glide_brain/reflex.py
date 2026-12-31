@@ -108,6 +108,10 @@ class Reflex:
         self.lock = asyncio.Lock()
         self.last_seen: tuple[float, dict] | None = None
         self.fails = 0
+        self._origin_gen: int = getattr(front, "_gen", 0)
+        self._origin_lease = getattr(front, "_active_lease", None)
+        arb = getattr(front, "arbiter", None)
+        self._origin_epoch: int | None = self._origin_lease[1] if self._origin_lease is not None else (arb.epoch if arb is not None else None)
 
     def rules(self, act: dict) -> None:
         self.do, self.moving = str(act.get("do") or self.do)[:900], bool(act.get("moving"))
@@ -160,8 +164,12 @@ class Reflex:
 
     async def _let_go(self) -> None:
         if self.held:
+            keys = self.held
             self.held = []
-            await self.hands.act({"op": "hold", "keys": []})
+            if not self._preempted(self._origin_gen, self._origin_lease, self._origin_epoch):
+                await self.hands.act({"op": "hold", "keys": []})
+            else:
+                self.log(f"reflex: skipped release of {keys} after preemption")
 
     async def _look(self, n: int, t0: float, shot: dict, before: dict | None, grid: bytes | None, rect) -> None:
         late = sum(self.ms) / len(self.ms) / 1000 if self.ms else 0.9
@@ -200,6 +208,8 @@ class Reflex:
                     self.log(f"reflex: HTTP {r.status_code}: {(await r.aread())[:160]!r}")
                     return
                 async for line in r.aiter_lines():
+                    if self._preempted(self._origin_gen, self._origin_lease, self._origin_epoch):
+                        return
                     if not line.startswith("data: ") or line == "data: [DONE]":
                         continue
                     choice = (json.loads(line[6:]).get("choices") or [{}])[0]
@@ -208,6 +218,8 @@ class Reflex:
                         one, buf = buf.split("\n", 1)
                         out.append(one)
                         holds = await self._do(one, n, t0, shot, grid, rect) or holds
+            if self._preempted(self._origin_gen, self._origin_lease, self._origin_epoch):
+                return
             out.append(buf)
             holds = await self._do(buf, n, t0, shot, grid, rect) or holds
             self.fails = 0
@@ -224,6 +236,23 @@ class Reflex:
             if self.stuck <= 1:
                 self.last_seen = (t0, shot)
 
+    def _preempted(self, gen0: int, lease0, epoch0: int | None) -> bool:
+        if getattr(self.front, "_gen", 0) != gen0:
+            return True
+        if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+            return True
+        arbiter = getattr(self.front, "arbiter", None)
+        if arbiter is not None:
+            if lease0 is not None:
+                if not arbiter.valid(lease0[0], lease0[1]):
+                    return True
+            else:
+                if arbiter.owner != "idle":
+                    return True
+                if epoch0 is not None and arbiter.epoch != epoch0:
+                    return True
+        return False
+
     async def _do(self, line: str, n: int, t0: float, shot: dict, grid: bytes | None, rect) -> list[str] | None:
         parsed = _parse_reflex_line(line)
         if not parsed or n < self.applied or parsed[0] in ("none", "stuck"):
@@ -232,11 +261,14 @@ class Reflex:
         if kind not in self.use:
             self.kept_off[kind] += 1
             return None
+        gen0 = self._origin_gen
+        lease0 = self._origin_lease
+        epoch0 = self._origin_epoch
         async with self.lock:
             gate = getattr(self.front, "_audio_gate", None)
             while gate is not None and not gate.is_set():
                 await gate.wait()
-            if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+            if self._preempted(gen0, lease0, epoch0):
                 return None
             if n < self.applied:
                 return None
@@ -277,7 +309,7 @@ class Reflex:
                     return None
                 while gate is not None and not gate.is_set():
                     await gate.wait()
-                if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                if self._preempted(gen0, lease0, epoch0):
                     return None
                 await self.hands.act({"op": "click", "x": at[0], "y": at[1], "quick": True})
             elif kind == "move":
@@ -432,16 +464,37 @@ class Repeat:
         pid = {"expect_pid": self.front.work_pid} if self.front.work_pid else {}
         looks_like, off, due = None, 0, time.perf_counter()
         gate = getattr(self.front, "_audio_gate", None)
+        arbiter = getattr(self.front, "arbiter", None)
+        gen0 = getattr(self, "_origin_gen", getattr(self.front, "_gen", 0))
+        lease0 = getattr(self, "_origin_lease", getattr(self.front, "_active_lease", None))
+        epoch0 = getattr(self, "_origin_epoch", lease0[1] if lease0 is not None else (arbiter.epoch if arbiter is not None else None))
+
+        def _preempted() -> bool:
+            if getattr(self.front, "_gen", 0) != gen0:
+                return True
+            if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                return True
+            if arbiter is not None:
+                if lease0 is not None:
+                    if not arbiter.valid(lease0[0], lease0[1]):
+                        return True
+                else:
+                    if arbiter.owner != "idle":
+                        return True
+                    if epoch0 is not None and arbiter.epoch != epoch0:
+                        return True
+            return False
+
         while not self.times or self.acts < self.times:
             while gate is not None and not gate.is_set():
                 await gate.wait()
-            if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+            if _preempted():
                 return
             if self.at:
                 now = await self.front._patch({"x": self.at[0], "y": self.at[1]})
                 while gate is not None and not gate.is_set():
                     await gate.wait()
-                if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                if _preempted():
                     return
                 if looks_like and now and self.front._moved(looks_like, now, 40) > len(now) * 0.6:
                     off += 1
@@ -452,7 +505,7 @@ class Repeat:
                     off = 0
                     while gate is not None and not gate.is_set():
                         await gate.wait()
-                    if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                    if _preempted():
                         return
                     r = await self.hands.act({"op": "click", "x": self.at[0], "y": self.at[1], "quick": self.acts > 0})
                     if self.acts == 1:
@@ -460,7 +513,7 @@ class Repeat:
             else:
                 while gate is not None and not gate.is_set():
                     await gate.wait()
-                if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                if _preempted():
                     return
                 r = await self.hands.act({"op": "key", "combo": self.act["do"]["combo"], **pid})
             if not off:

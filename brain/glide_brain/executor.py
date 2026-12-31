@@ -27,27 +27,67 @@ class ActionExecutorMixin:
         return f if len(f) == 4 and f[2] > 80 and f[3] > 60 else None
 
     def _point(self, a: dict) -> dict:
-        """Convert screenshot pixels to screen points."""
+        """Convert screenshot pixels to screen points, keeping right/bottom endpoints inside half-open display bounds."""
         s = self.shot
         if not s or "x" not in a or "y" not in a:
             return a
-        k = s["pt_per_px"]
-        return {**a, "x": s["origin_x"] + float(a["x"]) * k, "y": s["origin_y"] + float(a["y"]) * k}
+        k = float(s["pt_per_px"])
+        ox = float(s["origin_x"])
+        oy = float(s["origin_y"])
+        px = ox + float(a["x"]) * k
+        py = oy + float(a["y"]) * k
+        w_pt = float(s["width"]) * k if s.get("width") else 0.0
+        h_pt = float(s["height"]) * k if s.get("height") else 0.0
+        if s.get("disp_origin_x") is not None and s.get("display_w"):
+            d_ox = float(s["disp_origin_x"])
+            d_w = float(s["display_w"])
+            px = max(d_ox, min(d_ox + max(0.0, d_w - 0.5), px))
+        elif w_pt > 0 and ox + w_pt - 0.5 < px <= ox + w_pt + 0.5:
+            px = ox + max(0.0, w_pt - 0.5)
+        elif s.get("display_w") and w_pt > 0 and abs(w_pt - float(s["display_w"])) < 2.0:
+            px = max(ox, min(ox + max(0.0, w_pt - 0.5), px))
+        if s.get("disp_origin_y") is not None and s.get("display_h"):
+            d_oy = float(s["disp_origin_y"])
+            d_h = float(s["display_h"])
+            py = max(d_oy, min(d_oy + max(0.0, d_h - 0.5), py))
+        elif h_pt > 0 and oy + h_pt - 0.5 < py <= oy + h_pt + 0.5:
+            py = oy + max(0.0, h_pt - 0.5)
+        elif s.get("display_h") and h_pt > 0 and abs(h_pt - float(s["display_h"])) < 2.0:
+            py = max(oy, min(oy + max(0.0, h_pt - 0.5), py))
+        return {**a, "x": px, "y": py}
 
     def _told_at(self, act: dict) -> str:
         if self.shot and places.scaled(self.precise.spec):
             return f"{act['x'] * 1000 / self.shot['width']:.0f}, {act['y'] * 1000 / self.shot['height']:.0f}"
         return f"{act['x']}, {act['y']}"
 
-    async def _grid(self, cols: int = 96, rect: list[float] | None = None) -> bytes | None:
+    async def _grid_with_meta(
+        self, cols: int = 96, rect: list[float] | None = None
+    ) -> tuple[bytes, int, int, tuple[float, float, float, float] | None] | None:
         try:
             r = await asyncio.wait_for(
                 self.hands.call("/grid", {"cols": cols, **({"rect": rect} if rect else {})}),
                 2.0,
             )
-            return base64.b64decode(r["grid"]) if r.get("grid") else None
+            if not r.get("grid"):
+                return None
+            raw = base64.b64decode(r["grid"])
+            g_cols = int(r.get("cols") or r.get("w") or cols)
+            g_rows = int(r.get("rows") or r.get("h") or 0)
+            area: tuple[float, float, float, float] | None = None
+            if all(r.get(k) is not None for k in ("x", "y", "area_w", "area_h")):
+                area = (float(r["x"]), float(r["y"]), float(r["area_w"]), float(r["area_h"]))
+            return raw, g_cols, g_rows, area
         except Exception:  # noqa: BLE001
             return None
+
+    async def _grid_with_dims(self, cols: int = 96, rect: list[float] | None = None) -> tuple[bytes, int, int] | None:
+        res = await self._grid_with_meta(cols, rect)
+        return (res[0], res[1], res[2]) if res is not None else None
+
+    async def _grid(self, cols: int = 96, rect: list[float] | None = None) -> bytes | None:
+        res = await self._grid_with_dims(cols, rect)
+        return res[0] if res is not None else None
 
     @staticmethod
     def _moved(a: bytes | None, b: bytes | None, level: int = 10) -> int:
@@ -360,7 +400,14 @@ class ActionExecutorMixin:
             return f"submit '{t[:12]}{'...' if len(t) > 12 else ''}'"
         return f"execute '{name[:12] or op.get('combo') or 'action'}' (irreversible)"
 
-    async def _perform(self, op: dict, irreversible: bool = False) -> tuple[bool, str, bool]:
+    async def _perform(
+        self,
+        op: dict,
+        irreversible: bool = False,
+        *,
+        origin_gen: int | None = None,
+        origin_lease: tuple[str, int] | None = None,
+    ) -> tuple[bool, str, bool]:
         """Run one desktop action with minimal latency, strict speech-gate enforcement, and verification."""
         self._last_act_field_token = None
         self._last_act_focus_lost = False
@@ -374,11 +421,57 @@ class ActionExecutorMixin:
         self._last_act_value_sha256: str | None = None
         self._last_act_obs_before_val: str | None = None
         self._last_act_may_have_mutated = False
-        gen0 = getattr(self, "_gen", 0)
+        orig_ctx = getattr(self, "_perform_origin", None)
+        self._perform_origin = None
+        origin_turn = None
+        if origin_gen is None and isinstance(orig_ctx, tuple):
+            if len(orig_ctx) >= 3:
+                origin_gen, origin_lease, origin_turn = orig_ctx[0], orig_ctx[1], orig_ctx[2]
+            else:
+                origin_gen, origin_lease = orig_ctx
+        gen0 = getattr(self, "_gen", 0) if origin_gen is None else origin_gen
+        arbiter = getattr(self, "arbiter", None)
+        lease0 = getattr(self, "_active_lease", None) if origin_lease is None else origin_lease
+        if getattr(self, "_gen", 0) != gen0:
+            return False, "Stopped", False
+        if origin_turn is not None and getattr(self, "turn", None) != origin_turn:
+            return False, "Stopped", False
+        temp_lease: tuple[str, int] | None = None
+        if arbiter is not None and lease0 is None:
+            ep = arbiter.acquire("s1_fast")
+            if ep is None:
+                return False, "Stopped", False
+            lease0 = ("s1_fast", ep)
+            temp_lease = lease0
+        epoch0 = lease0[1] if lease0 is not None else (arbiter.epoch if arbiter is not None else None)
+
+        def _preempted() -> bool:
+            if getattr(self, "_gen", 0) != gen0:
+                return True
+            if origin_turn is not None and getattr(self, "turn", None) != origin_turn:
+                return True
+            if getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False):
+                return True
+            if arbiter is not None:
+                if lease0 is not None:
+                    if not arbiter.valid(lease0[0], lease0[1]):
+                        return True
+                else:
+                    return True
+            return False
+
+        try:
+            return await self._perform_leased(op, irreversible, gen0, lease0, _preempted)
+        finally:
+            if temp_lease is not None and arbiter is not None:
+                arbiter.release(temp_lease[0], epoch=temp_lease[1])
+
+    async def _perform_leased(self, op: dict, irreversible: bool, gen0: int, lease0, _preempted) -> tuple[bool, str, bool]:
+
         gate = getattr(self, "_audio_gate", None)
         if gate is not None and not gate.is_set():
             await gate.wait()
-        if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
+        if _preempted():
             return False, "Stopped", False
         # Target the exact window PID the planner just observed (falling back to work_pid)
         # so mid-action focus races are blocked without stale-PID lockouts after user app switches.
@@ -398,25 +491,27 @@ class ActionExecutorMixin:
                 await self.hands.status("acting", f"About to {risky} - press Esc twice to cancel", self.steps + [label])
                 end_t = time.perf_counter() + confirm_s
                 while time.perf_counter() < end_t:
-                    if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
+                    if _preempted():
                         return False, "Stopped", False
                     if gate is not None and not gate.is_set():
                         rem = max(0.0, end_t - time.perf_counter())
                         while not gate.is_set():
                             await gate.wait()
-                        if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
+                        if _preempted():
                             return False, "Stopped", False
                         # Preserve full remaining confirmation time after speech pause resumes!
                         end_t = time.perf_counter() + rem
                         continue
                     await asyncio.sleep(min(0.05, max(0.005, end_t - time.perf_counter())))
-        # Re-enforce speech gate & generation lock immediately before physical actuation!
+        # Re-enforce speech gate, generation lock, and arbiter lease immediately before physical actuation!
         while gate is not None and not gate.is_set():
             await gate.wait()
-        if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
+        if _preempted():
             return False, "Stopped", False
         # Always display the actual accepted action label — never stale overheard ASR caption text!
         await self.hands.status("acting", label, self.steps + [label])
+        if _preempted():
+            return False, "Stopped", False
         if not self.t_first_action:
             self.t_first_action = time.perf_counter()
             self.log(f"realtime: first action {(self.t_first_action - self.t_stop) * 1000:.0f} ms after speech end")
@@ -427,14 +522,10 @@ class ActionExecutorMixin:
         look = await self._look_of(op["path"][0]) if grabbing else None
         if look:
             look = (*look, await self._spot(op["path"][-1], look[1]), await self._spot(op["path"][0], 24))
-        # Final gate, generation, stop, and redirect check AFTER all awaits right before native dispatch!
+        # Final gate, generation, lease, stop, and redirect check AFTER all awaits right before native dispatch!
         while gate is not None and not gate.is_set():
             await gate.wait()
-        if (
-            getattr(self, "_gen", 0) != gen0
-            or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False))
-            or getattr(self, "_audio_redirect", False)
-        ):
+        if _preempted() or getattr(self, "_audio_redirect", False):
             return False, "Stopped", False
         last_target = getattr(self, "_last_type_target", None)
         act_op = {k: v for k, v in op.items() if k != "name_hint"}
@@ -594,6 +685,10 @@ class ActionExecutorMixin:
         self._last_act_may_have_mutated = False
         self._last_act_pending_satisfied = None
         r = await self.hands.act(act_op)
+        # Never let a delayed receipt from a preempted/cancelled Task A mutate Task B's held drag,
+        # step log, obs, or focus state!
+        if _preempted():
+            return False, "Stopped", False
         self._last_act_field_token = r.get("field_token") if isinstance(r.get("field_token"), int) else None
         if op["op"] == "type":
             self._last_act_pending_satisfied = (
@@ -716,13 +811,19 @@ class ActionExecutorMixin:
         if grabbing and r.get("held"):
             start, end = op["path"][0], op["path"][-1]
             if await self._followed(start, end, look):
-                await self.hands.act({"op": "release"})
+                if not _preempted():
+                    await self.hands.act({"op": "release"})
             else:
-                self.held = {"at": list(end)}
+                if not _preempted():
+                    self.held = {"at": list(end)}
         elif self.held and r.get("held"):
-            self.held["at"] = list(op["path"][-1])
+            if not _preempted():
+                self.held["at"] = list(op["path"][-1])
         else:
-            self.held = None
+            if not _preempted():
+                self.held = None
+        if _preempted():
+            return False, "Stopped", False
         self.t_last_act = time.perf_counter()
         self.last_point = self._landing(op)
         ok = bool(r.get("ok"))
@@ -733,6 +834,8 @@ class ActionExecutorMixin:
                 self.obs = {**self.obs, "pid": self.work_pid, "app": op.get("app") or self.obs.get("app")}
         elif ok and op["op"] in ("press", "click", "double", "right"):
             await self._follow_front()
+            if _preempted():
+                return False, "Stopped", False
         self.steps.append(label + ("" if ok else f" (failed: {r.get('error')})"))
         if not ok:
             err_msg = str(r.get("error") or "")
@@ -754,6 +857,8 @@ class ActionExecutorMixin:
             changed, after_grid = await self._late(before, rect, pointed)
             self.faint = (not changed) and pointed
         note, dead = await self._effect(op, r, before, rect, after=after_grid)
+        if _preempted():
+            return False, "Stopped", False
         self.faint = self.faint and not dead
         if self.faint:
             note = "Minimal visual change (possibly hover only); verify whether it took effect"
@@ -764,12 +869,16 @@ class ActionExecutorMixin:
                 'or {"type": "release"} when in place',
                 False,
             )
+        if _preempted():
+            return False, "Stopped", False
         self.notes.append(f"{label}: {note}")
         self.no_use = label if dead else ""
         return True, note, dead
 
     async def _drive_act(self, act: dict) -> tuple[str, str, bool]:
         """Dispatch one structured driver action and return `(label, note, had_no_effect)`."""
+        exec_gen = getattr(self, "_gen", 0)
+        exec_lease = getattr(self, "_active_lease", None)
         if act.get("type") == "drag" and self.held and len(act.get("path") or []) > 1:
             act = {"type": "carry", "now": act["path"][0], "to": act["path"][-1]}
         kind, eid = act.get("type"), act.get("id")
@@ -842,17 +951,41 @@ class ActionExecutorMixin:
             self.steps.append(f"Shell {cmd[:32]}")
             return f"shell {cmd[:40]}", f"exit={res['exit_code']}:\n{res['output'][:1500]}", not res["ok"]
         if kind == "draw":
-            paths, why = self._strokes({"strokes": act.get("strokes") or []})
+            # Normalize split ellipse forms like {"ellipse": [cx, cy], "rx": ..., "ry": ...}
+            norm_strokes = []
+            for st in act.get("strokes") or []:
+                if isinstance(st, dict) and isinstance(st.get("ellipse"), list) and len(st["ellipse"]) == 2 and "rx" in st and "ry" in st:
+                    st = {**st, "ellipse": [st["ellipse"][0], st["ellipse"][1], st["rx"], st["ry"]]}
+                norm_strokes.append(st)
+            paths, why = self._strokes({"strokes": norm_strokes})
             if not paths:
                 return "Draw", "not drawn: " + why, True
             gen0 = getattr(self, "_gen", 0)
+            arbiter = getattr(self, "arbiter", None)
+            lease0 = getattr(self, "_active_lease", None)
+            epoch0 = arbiter.epoch if arbiter is not None else None
             gate = getattr(self, "_audio_gate", None)
+
+            def _draw_preempted() -> bool:
+                if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
+                    return True
+                if arbiter is not None:
+                    if lease0 is not None:
+                        if not arbiter.valid(lease0[0], lease0[1]):
+                            return True
+                    else:
+                        if arbiter.owner != "idle":
+                            return True
+                        if epoch0 is not None and arbiter.epoch != epoch0:
+                            return True
+                return False
+
             blank = False
             drawn = 0
             for path in paths:
                 while gate is not None and not gate.is_set():
                     await gate.wait()
-                if getattr(self, "_gen", 0) != gen0 or getattr(self, "_audio_stopped", False):
+                if _draw_preempted():
                     if drawn:
                         self.steps.append(f"Draw {drawn} strokes (stopped)")
                     return "Draw", "Stopped", True
@@ -945,18 +1078,25 @@ class ActionExecutorMixin:
                     eid = best_eid
                     at = None
                 else:
-                    ok_f, note_f, dead_f = await self._perform(
-                        {
-                            "op": "click",
-                            "x": at["x"],
-                            "y": at["y"],
-                            "expect_input_at_point": True,
-                            "name_hint": f"field ({self._told_at(act)})",
-                        },
-                        False,
-                    )
-                    if dead_f or not ok_f:
+                    self._perform_origin = (exec_gen, exec_lease)
+                    try:
+                        ok_f, note_f, dead_f = await self._perform(
+                            {
+                                "op": "click",
+                                "x": at["x"],
+                                "y": at["y"],
+                                "expect_input_at_point": True,
+                                "name_hint": f"field ({self._told_at(act)})",
+                            },
+                            False,
+                        )
+                    finally:
+                        self._perform_origin = None
+                    if dead_f or not ok_f or getattr(self, "_gen", 0) != exec_gen:
                         return f"Click ({self._told_at(act)})", note_f, True
+                    arb_chk = getattr(self, "arbiter", None)
+                    if arb_chk is not None and exec_lease is not None and not arb_chk.valid(*exec_lease):
+                        return f"Click ({self._told_at(act)})", "Stopped", True
                     at = None
             op = {
                 "op": "type",
@@ -1016,5 +1156,9 @@ class ActionExecutorMixin:
             op = {"op": "capture_window", "app": str(act.get("app") or "")}
         else:
             return str(kind), "unknown action type", True
-        ok, note, dead = await self._perform(op, _strict_bool(act.get("irreversible"), False))
+        self._perform_origin = (exec_gen, exec_lease)
+        try:
+            ok, note, dead = await self._perform(op, _strict_bool(act.get("irreversible"), False))
+        finally:
+            self._perform_origin = None
         return describe(op, self.obs), note, dead or not ok

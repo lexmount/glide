@@ -121,6 +121,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { self?.overlay.setLevel(CGFloat(level)) }
         }
         mic.onInfo = { [weak self] s in self?.toBrain(["type": "log", "text": s]) }
+        mic.onFailure = { [weak self] msg in
+            guard let self else { return }
+            self.listening = false
+            self.talking = false
+            self.status.button?.title = "◉"
+            self.listenItem.state = .off
+            self.overlay.setListening(false)
+            self.overlay.setTalking(false)
+            self.overlay.show(state: "error", text: msg, steps: [])
+            self.toBrain(["type": "listen", "on": false])
+        }
+        mic.onBargeIn = { [weak self] in
+            self?.toBrain(["type": "barge_in"])
+        }
         startPermissions()
     }
 
@@ -133,6 +147,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func startBrain() {
+        // Reset speaker playback generations so a restarted Python frontend starting from gen 1/2
+        // is never suppressed by an earlier session's higher activeGen.
+        mic.resetGenerations()
         // A packaged app (scripts/package.sh) brings its own Python and brain;
         // one built with `make app` runs the brain from the repository.
         let p = Process()
@@ -259,8 +276,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if type == .keyDown && e.getIntegerValueField(.keyboardEventKeycode) == 53 { return }  // Esc has its own meaning
         if type == .leftMouseDown && overlay.covers(e.location) { return }  // Glide's own buttons: no takeover
         // The window server sends synthetic pointer moves when windows change under the
-        // cursor; suppress ONLY move/drag noise during actions, never genuine user clicks or keys!
-        let isExplicitClickOrKey = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown].contains(type)
+        // cursor; suppress ONLY move/drag noise during actions, never genuine user clicks, keys, or scrolls!
+        let isExplicitClickOrKey = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel].contains(type)
         if !isExplicitClickOrKey && (Input.acting || Date().timeIntervalSince(Input.lastActAt) < 0.6) { lastMouse = e.location; return }
         if type == .mouseMoved {
             let dx = e.getDoubleValueField(.mouseEventDeltaX), dy = e.getDoubleValueField(.mouseEventDeltaY)
@@ -271,6 +288,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if moved < 180 { return }  // casual trackpad rest/nudge is not a takeover
             moved = 0
         } else {
+            abortGen += 1
+            abortStamp = Date()
             Input.abort = true  // explicit click/key/scroll/drag immediately yields active automation
             Input.release()
             _ = Input.hold([])
@@ -337,7 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func endTalk(cancelled: Bool = false) {
         guard talking else { return }
         talking = false
-        if !listening { mic.stop() }
+        if !listening { mic.stopSync() }
         toBrain(["type": cancelled ? "ptt_cancel" : "ptt_up"])
         overlay.setTalking(false)
         if cancelled { overlay.show(state: "idle", text: "", steps: []) }
@@ -390,7 +409,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func keyDown(_ e: NSEvent) {
         guard e.keyCode == 53 else { return }  // esc
         if Date().timeIntervalSince(lastEsc) < 1.0 {
+            abortGen += 1
             abortStamp = Date()
+            mic.flush()
             Input.abort = true
             Input.release()
             _ = Input.hold([])
@@ -448,9 +469,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let frontOnly = b["front_only"] as? Bool == true
             let width = b["max_width"] as? Int ?? 1280
             let quality = CGFloat(b["quality"] as? Double ?? 0.7)
+            let ruler = b["ruler"] as? Bool == true
             async let shot: [String: Any]? = wantShot
                 ? (try? await withTimeout(3) {
-                    frontOnly ? try await Shot.front(maxWidth: width, quality: quality, mark: mark) : try await Shot.display(maxWidth: width, mark: mark)
+                    frontOnly
+                        ? try await Shot.front(maxWidth: width, quality: quality, mark: mark, ruler: ruler)
+                        : try await Shot.display(maxWidth: width, mark: mark, ruler: ruler)
                 }) : nil
             var out = await onAX { self.ax.observe(budget: budget) }
             out["apps"] = NSWorkspace.shared.runningApplications
@@ -470,18 +494,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "/apps":
             return ["apps": Input.installedApps(), "own_pid": Int(getpid())]
         case "/screenshot":
+            let ruler = b["ruler"] as? Bool == true
             if let f = b["rect"] as? [Double], f.count == 4 {
                 let r = CGRect(x: f[0], y: f[1], width: f[2], height: f[3])
                 let m = b["mark"] as? [Double] ?? []
                 let mark: CGPoint? = m.count == 2 ? CGPoint(x: m[0], y: m[1]) : nil
                 let w = b["max_width"] as? Int ?? 1280
-                do { return try await withTimeout(3) { try await Shot.region(r, maxWidth: w, mark: mark) } } catch { return ["error": "\(error)"] }
+                do { return try await withTimeout(3) { try await Shot.region(r, maxWidth: w, mark: mark, ruler: ruler) } } catch { return ["error": "\(error)"] }
             }
-            do { return try await Shot.display() } catch { return ["error": "\(error)"] }
+            let m = b["mark"] as? [Double] ?? []
+            let mark: CGPoint? = m.count == 2 ? CGPoint(x: m[0], y: m[1]) : nil
+            let w = b["max_width"] as? Int ?? 1280
+            do { return try await Shot.display(maxWidth: w, mark: mark, ruler: ruler) } catch { return ["error": "\(error)"] }
+        case "/audio/play":
+            guard let b64 = b["pcm_f32"] as? String, let pcm = Data(base64Encoded: b64) else {
+                return ["error": "missing pcm_f32"]
+            }
+            let rate = b["sample_rate"] as? Double ?? 24000
+            let gen = b["gen"] as? Int ?? 0
+            mic.play(pcmFloat32: pcm, sampleRate: rate, gen: gen)
+            return ["ok": true]
+        case "/audio/flush":
+            let gen = b["gen"] as? Int
+            mic.flush(gen: gen)
+            return ["ok": true]
+        case "/audio/speaking":
+            let active = b["active"] as? Bool == true
+            mic.setExternalSpeaking(active)
+            return ["ok": true]
         case "/act":
+            let reqAbortGen = abortGen
             await actGate.acquire()
             defer { Task { await self.actGate.release() } }
-            return await act(b)
+            if Task.isCancelled {
+                return ["ok": false, "error": "aborted"]
+            }
+            return await act(b, expectedAbortGen: reqAbortGen)
         case "/status":
             let steps = b["steps"] as? [String]
             await MainActor.run { overlay.show(state: b["state"] as? String ?? "idle", text: b["text"] as? String, steps: steps) }
@@ -503,7 +551,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             toBrain(["type": "task", "text": b["text"] as? String ?? ""])
             return ["ok": true]
         case "/stop":  // like Esc twice
+            abortGen += 1
             abortStamp = Date()
+            mic.flush()
             clearLastTyped()
             lastSelectedFocusRef = nil
             lastRejectedFocusRef = nil
@@ -514,7 +564,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             toBrain(["type": "stop"])
             return ["ok": true]
         case "/abort":  // native abort triggered by brain halt/interrupt without re-emitting stop
+            abortGen += 1
             abortStamp = Date()
+            mic.flush()
             clearLastTyped()
             lastSelectedFocusRef = nil
             lastRejectedFocusRef = nil
@@ -524,6 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = Input.hold([])
             return ["ok": true]
         case "/reset":  // forget the conversation: a fresh session for the next task (benchmarks)
+            mic.resetGenerations()
             clearLastTyped()
             lastSelectedFocusRef = nil
             lastRejectedFocusRef = nil
@@ -539,6 +592,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private var abortGen: Int = 0
     private var abortStamp = Date.distantPast
     private var lastTypedFocusRef: AXUIElement? = nil
     private var lastTypedTargetRef: AXUIElement? = nil
@@ -642,10 +696,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func act(_ b: [String: Any]) async -> [String: Any] {
+    func act(_ b: [String: Any], expectedAbortGen: Int? = nil) async -> [String: Any] {
         let op = b["op"] as? String ?? ""
         let id = b["id"] as? Int
-        if op != "release", Date().timeIntervalSince(abortStamp) < 0.25 {
+        if Task.isCancelled {
+            return ["ok": false, "error": "aborted"]
+        }
+        if let eg = expectedAbortGen, eg != abortGen {
+            return ["ok": false, "error": "aborted"]
+        }
+        if op != "release" && Date().timeIntervalSince(abortStamp) < 0.45 {
             return ["ok": false, "error": "aborted"]
         }
         func pt() -> CGPoint? {
@@ -918,6 +978,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 clickedInput = targetState.0
             }
             if let p {
+                if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
+                    return ["ok": false, "error": "aborted"]
+                }
                 let covered = await MainActor.run { overlay.covers(p) }
                 if covered { await MainActor.run { overlay.setVisible(false) } }
                 Input.click(p, right: op == "right", count: op == "double" ? 2 : 1, quick: b["quick"] as? Bool == true)
@@ -925,15 +988,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     try? await Task.sleep(nanoseconds: 80_000_000)
                     await MainActor.run { overlay.setVisible(true) }
                 }
+                if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
+                    return ["ok": false, "error": "aborted"]
+                }
                 if clickedInput && op != "right" {
                     let targetId = id ?? expectTargetId
                     if expectTargetId != nil, let targetId {
                         usleep(40_000)
+                        if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
+                            return ["ok": false, "error": "aborted"]
+                        }
                         let landedOnTarget = await onAX { () -> Bool in
                             if let expected = verifiedTargetRef {
                                 guard let cur = self.ax.elem(targetId)?.ref, CFEqual(expected, cur) else { return false }
                             }
                             return self.ax.isFocused(targetId, expectPid: (b["expect_pid"] as? Int).map { pid_t($0) })
+                        }
+                        if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
+                            return ["ok": false, "error": "aborted"]
                         }
                         lastSelectedFocusRef = verifiedTargetRef
                         lastRejectedFocusRef = nil
@@ -950,9 +1022,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else if id == nil && expectTargetId == nil && op != "right" {
                     let expectAtPoint = b["expect_input_at_point"] as? Bool == true
                     usleep(40_000)
+                    if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
+                        return ["ok": false, "error": "aborted"]
+                    }
                     let postState: (AXUIElement?, CGRect?) = await onAX {
                         guard let f = self.ax.focusedElement() else { return (nil, nil) }
                         return (f, self.ax.frame(f))
+                    }
+                    if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
+                        return ["ok": false, "error": "aborted"]
                     }
                     if let pf = postState.0, let pfr = postState.1 {
                         if pfr.contains(p) {
@@ -1012,10 +1090,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let before = check ? (try? await withTimeout(2) { try await Shot.region(box, maxWidth: 600) })?["image"] as? String : nil
             let hold = b["hold"] as? Bool == true
             Input.drag(path, stepUs: useconds_t(b["step_us"] as? Int ?? 3_000), hold: hold)
+            if covered { await MainActor.run { overlay.setVisible(true) } }
+            if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
+                return ["ok": false, "error": "aborted"]
+            }
             lastSelectedFocusRef = nil
             lastRejectedFocusRef = nil
             lastClickFocusUnverified = false
-            if covered { await MainActor.run { overlay.setVisible(true) } }
             if hold, Input.held != nil {
                 let mine = Input.heldCount
                 // Never leave the button down if nobody comes back for it.
@@ -1162,6 +1243,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         return ["ok": false, "error": "keyboard focus left target field before Enter"]
                     }
                 }
+                if Task.isCancelled || Input.abort || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
+                    return ["ok": false, "error": "aborted"]
+                }
                 err = Input.key("return")
                 if err == nil {
                     if let tok = fieldToken(lastTypedTargetRef ?? lastTypedFocusRef ?? lastSelectedFocusRef ?? earlyFocusRef) {
@@ -1279,6 +1363,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if !unresToksRefoc.isEmpty, let tok = fieldToken(initialTargetRef), unresToksRefoc.contains(tok) {
                     return ["ok": false, "error": "target field does not yet match all required edits before Enter"]
                 }
+                if Task.isCancelled || Input.abort || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
+                    return ["ok": false, "error": "aborted"]
+                }
                 err = Input.key("return")
                 if err == nil {
                     if let tok = fieldToken(initialTargetRef ?? lastTypedTargetRef ?? lastTypedFocusRef) {
@@ -1363,7 +1450,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let secureBefore = preState.secure
             let beforeText: String? = preState.beforeText
             let checkOwnership: () -> Bool = {
-                self.syncAX {
+                if Task.isCancelled || Input.abort || (expectedAbortGen != nil && expectedAbortGen != self.abortGen) {
+                    return false
+                }
+                let okAX = self.syncAX {
                     if let id {
                         guard let tref = targetRefBefore, let cur = self.ax.elem(id)?.ref, CFEqual(tref, cur) else { return false }
                         return self.ax.isFocused(id, expectPid: expPidBefore)
@@ -1371,6 +1461,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let fb = focusBefore else { return false }
                     return self.ax.isFocused(nil, expectedRef: fb, expectPid: expPidBefore, requireExpectedRef: true)
                 }
+                return okAX && !Task.isCancelled && !Input.abort && (expectedAbortGen == nil || expectedAbortGen == self.abortGen)
+            }
+            let checkOwnershipFast: () -> Bool = {
+                if Task.isCancelled || Input.abort || (expectedAbortGen != nil && expectedAbortGen != self.abortGen) {
+                    return false
+                }
+                let okAX = self.syncAX {
+                    if let id {
+                        guard let tref = targetRefBefore, let cur = self.ax.elem(id)?.ref, CFEqual(tref, cur) else { return false }
+                        return self.ax.isFocusedFast(id, expectPid: expPidBefore)
+                    }
+                    guard let fb = focusBefore else { return false }
+                    return self.ax.isFocusedFast(nil, expectedRef: fb, expectPid: expPidBefore, requireExpectedRef: true)
+                }
+                return okAX && !Task.isCancelled && !Input.abort && (expectedAbortGen == nil || expectedAbortGen == self.abortGen)
             }
             var secureClearedEmpty = false
             if replace {
@@ -1424,17 +1529,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if Input.abort { return ["ok": false, "error": "aborted"] }
             if !(replace && want.isEmpty) {
+                Input.lastPasteError = nil
                 let entered: Bool
-                if b["keys"] as? Bool == true && !want.contains("\n") && !want.contains("\r") {
-                    entered = Input.typeKeys(want, beforePaste: checkOwnership)
+                let pasteAborted: () -> Bool = {
+                    Task.isCancelled || Input.abort || (expectedAbortGen != nil && expectedAbortGen != self.abortGen)
+                }
+                let usedKeys = (b["keys"] as? Bool == true && !want.contains("\n") && !want.contains("\r"))
+                let expPidInt = expPidBefore.map { Int($0) } ?? 0
+                if usedKeys {
+                    entered = Input.typeKeys(want, beforePaste: checkOwnership, isAborted: pasteAborted, expectPid: expPidInt, fastFocusCheck: checkOwnershipFast)
                 } else {
-                    entered = Input.paste(want, beforePaste: checkOwnership)
+                    entered = Input.paste(want, beforePaste: checkOwnership, isAborted: pasteAborted, expectPid: expPidInt, fastFocusCheck: checkOwnershipFast)
                 }
                 if !entered {
+                    let pasteErr = Input.lastPasteError
+                    Input.lastPasteError = nil
+                    if pasteAborted() || pasteErr == "aborted" {
+                        return ["ok": false, "error": "aborted"]
+                    }
                     clearLastTyped()
                     let live = await onAX { self.ax.focusedElement() }
                     lockFailedFocus(intended: targetRefBefore ?? focusBefore, liveFocus: live, explicit: targetRefBefore != nil)
-                    var fail: [String: Any] = ["ok": false, "error": "keyboard focus left target field before typing", "secure": secureBefore]
+                    let errText = (pasteErr != nil && pasteErr != "focus") ? pasteErr! : "keyboard focus left target field before typing"
+                    var fail: [String: Any] = ["ok": false, "error": errText, "secure": secureBefore]
                     if let tok = fieldToken(targetRefBefore ?? focusBefore) { fail["field_token"] = tok }
                     return fail
                 }
@@ -1741,6 +1858,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if let now, now.count > 400 { fail["truncated"] = true }
                     return fail
                 }
+                if Task.isCancelled || Input.abort || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
+                    return ["ok": false, "error": "aborted"]
+                }
                 err = Input.key("return")
             }
             if err == nil {
@@ -1961,6 +2081,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         break
                     }
                 }
+                // Revalidate cancellation/abort AFTER every asynchronous AX lookup so takeover,
+                // explicit /abort, or Swift Task.cancel() during focus verification never fires Input.key!
+                if Task.isCancelled || Input.abort || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
+                    err = "aborted"
+                    break
+                }
                 err = Input.key(combo)
                 if err == nil { executedCount += 1 }
             }
@@ -2103,7 +2229,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let w = CGFloat(b["width"] as? Double ?? Double(b["width"] as? Int ?? 512))
             let h = CGFloat(b["height"] as? Double ?? Double(b["height"] as? Int ?? 512))
             let expectPid = b["expect_pid"] as? Int ?? 0
-            err = Input.pasteImage(svg: svg, pngBase64: png, width: w, height: h, expectPid: expectPid)
+            err = Input.pasteImage(
+                svg: svg,
+                pngBase64: png,
+                width: w,
+                height: h,
+                expectPid: expectPid,
+                beforePaste: { !Task.isCancelled && !Input.abort && (expectedAbortGen == nil || expectedAbortGen == self.abortGen) }
+            )
             if err == nil {
                 lastSelectedFocusRef = nil
                 lastRejectedFocusRef = nil
@@ -2129,6 +2262,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 clearLastTyped()
             }
+        }
+        if err == nil && (Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen)) {
+            return ["ok": false, "error": "aborted"]
         }
         return err == nil ? ["ok": true] : ["ok": false, "error": err!]
     }

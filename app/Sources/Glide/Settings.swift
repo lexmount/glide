@@ -33,8 +33,9 @@ struct Setup {
     }
 
     static let titles = [
-        "deepseek": "DeepSeek V4.1 Flash (Default, Fast)",
-        "openai": "OpenAI Realtime + DeepSeek",
+        "deepseek": "Glide v3 Fast (S1 Stream + S2 Shared-KV DeepSeek)",
+        "openai": "Glide v3 Realtime (S1 GPT-Realtime + S2 DeepSeek)",
+        "minicpm": "Glide v3 Omni (S1 MiniCPM-o 5.5 + S2 DeepSeek)",
         "volcano": "Volcano Engine (Doubao Seed)",
         "mixed": "Realtime Voice + Doubao Seed",
     ]

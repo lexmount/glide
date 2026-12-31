@@ -12,8 +12,8 @@ func draw() {
     NSGradient(starting: NSColor(red: 0.97, green: 0.98, blue: 1, alpha: 1), ending: NSColor(red: 0.89, green: 0.92, blue: 0.99, alpha: 1))!
         .draw(in: NSRect(origin: .zero, size: size), angle: -90)
     let ink = NSColor(red: 0.13, green: 0.15, blue: 0.25, alpha: 1), blue = NSColor(red: 0.35, green: 0.40, blue: 0.93, alpha: 1)
-    text("把 Glide 拖到右边", .systemFont(ofSize: 25, weight: .bold), ink, centre: 320, top: 34)
-    text("Drag Glide to the right", .systemFont(ofSize: 14, weight: .medium), ink.withAlphaComponent(0.6), centre: 320, top: 70)
+    text("Drag Glide to Applications", .systemFont(ofSize: 25, weight: .bold), ink, centre: 320, top: 34)
+    text("Install by dragging the app icon into the folder on the right", .systemFont(ofSize: 13.5, weight: .medium), ink.withAlphaComponent(0.62), centre: 320, top: 70)
 
     // where to: a dashed frame around Applications
     let spot = NSBezierPath(roundedRect: NSRect(x: 400, y: size.height - 290, width: 160, height: 160), xRadius: 22, yRadius: 22)
@@ -26,8 +26,7 @@ func draw() {
     arrow.lineWidth = 7; arrow.lineCapStyle = .round; arrow.lineJoinStyle = .round
     arrow.stroke()
 
-    text("不要在这里双击打开，拖过去后到“应用程序”里打开", .systemFont(ofSize: 13.5, weight: .semibold), NSColor(red: 0.80, green: 0.22, blue: 0.20, alpha: 1), centre: 320, top: 322)
-    text("Don’t open it here. Open it from Applications.", .systemFont(ofSize: 12), ink.withAlphaComponent(0.6), centre: 320, top: 344)
+    text("Do not open from this disk image — launch Glide from Applications.", .systemFont(ofSize: 13, weight: .semibold), NSColor(red: 0.80, green: 0.22, blue: 0.20, alpha: 1), centre: 320, top: 332)
 }
 
 let image = NSImage(size: size)

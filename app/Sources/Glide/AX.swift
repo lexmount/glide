@@ -407,14 +407,73 @@ final class AXReader {
             guard let e = elem(id) else { return false }
             if lastPid != 0 && front.processIdentifier != lastPid { return false }
             if CFEqual(cur, e.ref) { return true }
+            var matchedParent = false
             for _ in 0..<5 {
                 guard let up = attr(cur, kAXParentAttribute) else { break }
                 cur = up as! AXUIElement
-                if CFEqual(cur, e.ref) { return true }
+                if CFEqual(cur, e.ref) {
+                    matchedParent = true
+                    break
+                }
             }
-            return false
+            if !matchedParent { return false }
+            // Re-verify foreground PID & focused element after blocking parent-walk IPC.
+            guard let front2 = NSWorkspace.shared.frontmostApplication else { return false }
+            if let expectPid, front2.processIdentifier != expectPid { return false }
+            if lastPid != 0 && front2.processIdentifier != lastPid { return false }
+            let app2 = AXUIElementCreateApplication(front2.processIdentifier)
+            AXUIElementSetMessagingTimeout(app2, 0.5)
+            guard let f2 = attr(app2, kAXFocusedUIElementAttribute) else { return false }
+            return CFEqual(f2 as! AXUIElement, f as! AXUIElement)
+        }
+        if let expectedRef {
+            guard CFEqual(cur, expectedRef) else { return false }
         }
         guard Self.inputRoles.contains(str(cur, kAXRoleAttribute)) else { return false }
+        // Re-verify foreground PID & focused element AFTER blocking role IPC so focus/app
+        // switches occurring during the IPC window can never pass with stale ownership!
+        guard let front2 = NSWorkspace.shared.frontmostApplication else { return false }
+        if let expectPid, front2.processIdentifier != expectPid { return false }
+        let app2 = AXUIElementCreateApplication(front2.processIdentifier)
+        AXUIElementSetMessagingTimeout(app2, 0.5)
+        guard let f2 = attr(app2, kAXFocusedUIElementAttribute) else { return false }
+        let cur2 = f2 as! AXUIElement
+        if let expectedRef { return CFEqual(cur2, expectedRef) }
+        return CFEqual(cur2, cur) && !requireExpectedRef
+    }
+
+    /// Low-latency focused-element check (no role IPC) for re-verifying field ownership
+    /// immediately after clipboard checks right before V-down.
+    func isFocusedFast(_ id: Int?, expectedRef: AXUIElement? = nil, expectPid: pid_t? = nil, requireExpectedRef: Bool = false) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        if let expectPid, front.processIdentifier != expectPid { return false }
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        guard let f = attr(app, kAXFocusedUIElementAttribute) else { return false }
+        var cur = f as! AXUIElement
+        if let id {
+            guard let e = elem(id) else { return false }
+            if lastPid != 0 && front.processIdentifier != lastPid { return false }
+            if CFEqual(cur, e.ref) { return true }
+            var matchedParent = false
+            for _ in 0..<5 {
+                guard let up = attr(cur, kAXParentAttribute) else { break }
+                cur = up as! AXUIElement
+                if CFEqual(cur, e.ref) {
+                    matchedParent = true
+                    break
+                }
+            }
+            if !matchedParent { return false }
+            // Re-verify foreground PID & focused element after blocking parent-walk IPC.
+            guard let front2 = NSWorkspace.shared.frontmostApplication else { return false }
+            if let expectPid, front2.processIdentifier != expectPid { return false }
+            if lastPid != 0 && front2.processIdentifier != lastPid { return false }
+            let app2 = AXUIElementCreateApplication(front2.processIdentifier)
+            AXUIElementSetMessagingTimeout(app2, 0.2)
+            guard let f2 = attr(app2, kAXFocusedUIElementAttribute) else { return false }
+            return CFEqual(f2 as! AXUIElement, f as! AXUIElement)
+        }
         if let expectedRef { return CFEqual(cur, expectedRef) }
         return !requireExpectedRef
     }

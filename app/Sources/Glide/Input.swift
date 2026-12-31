@@ -56,13 +56,14 @@ enum Input {
     /// `quick` jumps directly there for sub-second real-time targets.
     static func click(_ p: CGPoint, right: Bool = false, count: Int = 1, quick: Bool = false) {
         if !quick { glide(to: p) }
-        if abort { return }
+        if abort || Task.isCancelled { return }
         onRipple?(p, right)
         let (down, up, btn): (CGEventType, CGEventType, CGMouseButton) =
             right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: btn)?.glidePost()
         usleep(quick ? 5_000 : 12_000)
-        for i in 1...max(1, count) where !abort {
+        if abort || Task.isCancelled { return }
+        for i in 1...max(1, count) where !abort && !Task.isCancelled {
             let d = CGEvent(mouseEventSource: src, mouseType: down, mouseCursorPosition: p, mouseButton: btn)
             d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
             d?.glidePost()
@@ -94,21 +95,22 @@ enum Input {
         let path = (held.map { [$0] } ?? []) + given
         guard let first = path.first else { return }
         if held == nil { glide(to: first) }
-        if abort { return }
+        if abort || Task.isCancelled { return }
         var length: CGFloat = 0
         for (a, b) in zip(path, path.dropFirst()) { length += hypot(b.x - a.x, b.y - a.y) }
         onTravel?(path, max(0.08, Double(length / stepPt) * (Double(stepUs) / 1_000_000 + 0.0004)) + 0.06, true)
         if held == nil {
             CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
             usleep(40_000)
+            if abort || Task.isCancelled { return }
             CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: first, mouseButton: .left)?.glidePost()
             usleep(60_000)  // a drag source needs a moment before the motion counts
         }
         var last = first
-        for p in path.dropFirst() where !abort {
+        for p in path.dropFirst() where !abort && !Task.isCancelled {
             let d = hypot(p.x - last.x, p.y - last.y)
             let n = max(1, Int(d / stepPt))
-            for i in 1...n where !abort {
+            for i in 1...n where !abort && !Task.isCancelled {
                 let t = CGFloat(i) / CGFloat(n)
                 let q = CGPoint(x: last.x + (p.x - last.x) * t, y: last.y + (p.y - last.y) * t)
                 CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: q, mouseButton: .left)?.glidePost()
@@ -118,14 +120,15 @@ enum Input {
         }
         usleep(40_000)
         held = last
-        if !hold || abort { release() }
+        if !hold || abort || Task.isCancelled { release() }
     }
 
     static func scroll(_ p: CGPoint, dy: Int) {
         glide(to: p)
-        if abort { return }
+        if abort || Task.isCancelled { return }
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.glidePost()
         usleep(20_000)
+        if abort || Task.isCancelled { return }
         CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: Int32(dy), wheel2: 0, wheel3: 0)?
             .glidePost()
     }
@@ -148,7 +151,7 @@ enum Input {
     ]
 
     /// "cmd+shift+k", "return", "cmd+v".
-    static func key(_ combo: String) -> String? {
+    static func key(_ combo: String, beforeMainKey: (() -> String?)? = nil) -> String? {
         var flags = CGEventFlags()
         var code: Int? = nil
         let asciiSpace = CharacterSet(charactersIn: " \t")
@@ -170,7 +173,10 @@ enum Input {
         if flags.contains(.maskCommand) && (c == kVK_ANSI_Q) { return "refused: cmd+q" }
         // The app switcher lands wherever the user last was: use open_app.
         if flags.contains(.maskCommand) && c == kVK_Tab { return "refused: cmd+tab, use open_app to switch apps" }
-        chord(c, flags)
+        if abort || Task.isCancelled { return "aborted" }
+        if let chordErr = chord(c, flags, beforeMainKey: beforeMainKey) {
+            return chordErr
+        }
         usleep(15_000)
         return nil
     }
@@ -210,7 +216,8 @@ enum Input {
     /// One key with its modifiers, pressed and let go the way fingers do. A key
     /// event that only carries modifier flags leaves the system believing they
     /// are still held, and the next click becomes a cmd-click.
-    static func chord(_ code: Int, _ flags: CGEventFlags) {
+    @discardableResult
+    static func chord(_ code: Int, _ flags: CGEventFlags, beforeMainKey: (() -> String?)? = nil) -> String? {
         let mods = [(kVK_Command, CGEventFlags.maskCommand), (kVK_Shift, .maskShift), (kVK_Control, .maskControl), (kVK_Option, .maskAlternate)]
             .filter { flags.contains($0.1) }
         func post(_ k: Int, _ down: Bool, _ f: CGEventFlags) {
@@ -219,10 +226,23 @@ enum Input {
             e?.glidePost()
         }
         var held = CGEventFlags()
-        for (k, f) in mods { held.insert(f); post(k, true, held) }
+        var pressedMods: [(Int, CGEventFlags)] = []
+        func releaseMods() {
+            for (pk, pf) in pressedMods.reversed() { held.remove(pf); post(pk, false, held) }
+        }
+        for (k, f) in mods {
+            if abort || Task.isCancelled { releaseMods(); return "aborted" }
+            held.insert(f)
+            post(k, true, held)
+            pressedMods.append((k, f))
+        }
+        if abort || Task.isCancelled { releaseMods(); return "aborted" }
+        if let err = beforeMainKey?() { releaseMods(); return err }
+        if abort || Task.isCancelled { releaseMods(); return "aborted" }
         post(code, true, flags)
         post(code, false, flags)
-        for (k, f) in mods.reversed() { held.remove(f); post(k, false, held) }
+        releaseMods()
+        return nil
     }
 
     /// US-layout key for an ASCII character: (key code, needs shift).
@@ -260,7 +280,13 @@ enum Input {
     /// (Calculator, games, terminals in some modes). Other characters are pasted
     /// with the same `beforePaste` ownership verification.
     @discardableResult
-    static func typeKeys(_ text: String, beforePaste: (() -> Bool)? = nil) -> Bool {
+    static func typeKeys(
+        _ text: String,
+        beforePaste: (() -> Bool)? = nil,
+        isAborted: (() -> Bool)? = nil,
+        expectPid: Int = 0,
+        fastFocusCheck: (() -> Bool)? = nil
+    ) -> Bool {
         // With a Chinese or Japanese input method on, letters would go into its
         // candidate window: type on the plain keyboard, then put theirs back.
         let theirs = onMain { () -> TISInputSource? in
@@ -272,21 +298,26 @@ enum Input {
         }
         if theirs != nil { usleep(150_000) }
         defer { if let theirs { usleep(150_000); onMain { _ = TISSelectInputSource(theirs) } } }
-        for ch in text where !abort {
+        for ch in text {
+            if abort || Task.isCancelled || (isAborted?() ?? false) { return false }
             guard let (code, shift) = charKeys[ch] else {
-                if !paste(String(ch), beforePaste: beforePaste) { return false }
+                if !paste(String(ch), beforePaste: beforePaste, isAborted: isAborted, expectPid: expectPid, fastFocusCheck: fastFocusCheck) { return false }
                 usleep(120_000)
+                if abort || Task.isCancelled || (isAborted?() ?? false) { return false }
                 continue
             }
             if let check = beforePaste, !check() { return false }
+            if abort || Task.isCancelled || (isAborted?() ?? false) { return false }
             chord(code, shift ? .maskShift : [])
             usleep(25_000)
+            if abort || Task.isCancelled || (isAborted?() ?? false) { return false }
         }
-        return !abort
+        return !abort && !Task.isCancelled && !(isAborted?() ?? false)
     }
 
     private static let pasteLock = NSLock()
     private static var savedClipboard: (items: [[NSPasteboard.PasteboardType: Data]], mine: Int)?
+    nonisolated(unsafe) static var lastPasteError: String? = nil
 
     /// Types any text (Chinese included, whatever the input method) by
     /// pasting it, then restores the user's clipboard asynchronously so text
@@ -294,9 +325,22 @@ enum Input {
     /// the original user clipboard (including an originally empty clipboard)
     /// and serialize write+cmd+v under `pasteLock`.
     @discardableResult
-    static func paste(_ text: String, beforePaste: (() -> Bool)? = nil) -> Bool {
+    static func paste(
+        _ text: String,
+        beforePaste: (() -> Bool)? = nil,
+        isAborted: (() -> Bool)? = nil,
+        expectPid: Int = 0,
+        fastFocusCheck: (() -> Bool)? = nil
+    ) -> Bool {
         guard !text.isEmpty else { return true }
         pasteLock.lock()
+        lastPasteError = nil
+        let abortedNow: () -> Bool = { abort || Task.isCancelled || (isAborted?() ?? false) }
+        if abortedNow() {
+            lastPasteError = "aborted"
+            pasteLock.unlock()
+            return false
+        }
         let pb = NSPasteboard.general
         let saved: [[NSPasteboard.PasteboardType: Data]]
         if let prev = savedClipboard, pb.changeCount == prev.mine {
@@ -309,20 +353,64 @@ enum Input {
             }
         }
         pb.clearContents()
-        pb.setString(text, forType: .string)
+        guard pb.setString(text, forType: .string) else {
+            lastPasteError = "failed to write text to pasteboard"
+            pasteLock.unlock()
+            return false
+        }
         let mine = pb.changeCount
+        let isOwned: () -> Bool = {
+            guard pb.changeCount == mine,
+                  let items = pb.pasteboardItems, items.count == 1,
+                  Set(items[0].types) == [.string],
+                  items[0].string(forType: .string) == text
+            else { return false }
+            return true
+        }
+        guard isOwned() else {
+            lastPasteError = abortedNow() ? "aborted" : "clipboard modified externally before paste"
+            pasteLock.unlock()
+            return false
+        }
         savedClipboard = (saved, mine)
         usleep(20_000)
-        let allowed = !abort && (beforePaste?() ?? true)
-        if allowed { _ = key("cmd+v") }
-        usleep(35_000)
+        let fastPidOk: () -> Bool = {
+            guard expectPid != 0 else { return true }
+            guard let f = NSWorkspace.shared.frontmostApplication else { return false }
+            return Int(f.processIdentifier) == expectPid || f.processIdentifier == getpid()
+        }
+        let preMainKey: () -> String? = {
+            if abortedNow() { return "aborted" }
+            if !isOwned() { return abortedNow() ? "aborted" : "clipboard modified externally before paste" }
+            if !(beforePaste?() ?? true) { return abortedNow() ? "aborted" : "focus" }
+            // Re-verify clipboard ownership AFTER the blocking Accessibility IPC (`beforePaste`),
+            // then re-verify foreground PID, focused field, clipboard changeCount, and cached PID right before V-down!
+            if !isOwned() { return abortedNow() ? "aborted" : "clipboard modified externally before paste" }
+            if !fastPidOk() { return abortedNow() ? "aborted" : "focus" }
+            if let fchk = fastFocusCheck, !fchk() { return abortedNow() ? "aborted" : "focus" }
+            if pb.changeCount != mine { return abortedNow() ? "aborted" : "clipboard modified externally before paste" }
+            if !fastPidOk() { return abortedNow() ? "aborted" : "focus" }
+            return abortedNow() ? "aborted" : nil
+        }
+        var allowed = false
+        if let preErr = preMainKey() {
+            lastPasteError = preErr
+        } else if let kerr = key("cmd+v", beforeMainKey: preMainKey) {
+            lastPasteError = kerr
+        } else {
+            allowed = true
+            usleep(35_000)
+        }
         pasteLock.unlock()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.22) {
             pasteLock.lock()
             defer { pasteLock.unlock() }
             guard let curSaved = savedClipboard, curSaved.mine == mine else { return }
             let cur = NSPasteboard.general
-            guard cur.changeCount == mine else {
+            guard cur.changeCount == mine,
+                  let items = cur.pasteboardItems, items.count == 1,
+                  Set(items[0].types) == [.string],
+                  items[0].string(forType: .string) == text else {
                 savedClipboard = nil
                 return
             }
@@ -342,7 +430,14 @@ enum Input {
     /// Renders an SVG document (or base64 PNG) natively via AppKit into a crisp
     /// white-backed retina PNG + TIFF, atomically verifies target PID & clipboard
     /// ownership before pasting with cmd+v, and restores the user's clipboard asynchronously.
-    static func pasteImage(svg: String? = nil, pngBase64: String? = nil, width: CGFloat = 512, height: CGFloat = 512, expectPid: Int = 0) -> String? {
+    static func pasteImage(
+        svg: String? = nil,
+        pngBase64: String? = nil,
+        width: CGFloat = 512,
+        height: CGFloat = 512,
+        expectPid: Int = 0,
+        beforePaste: (() -> Bool)? = nil
+    ) -> String? {
         let rawImage: NSImage?
         if let svg = svg?.trimmingCharacters(in: .whitespacesAndNewlines), !svg.isEmpty {
             guard let data = svg.data(using: .utf8), let img = NSImage(data: data) else {
@@ -389,11 +484,20 @@ enum Input {
         if abort { return "aborted before paste" }
 
         pasteLock.lock()
+        if abort || Task.isCancelled || !(beforePaste?() ?? true) {
+            pasteLock.unlock()
+            return "aborted"
+        }
         // Re-verify foreground PID after rasterization (also rejecting nil frontmostApplication).
         if expectPid != 0 {
-            guard let f = NSWorkspace.shared.frontmostApplication,
+            let f0 = NSWorkspace.shared.frontmostApplication
+            if abort || Task.isCancelled || !(beforePaste?() ?? true) {
+                pasteLock.unlock()
+                return "aborted"
+            }
+            guard let f = f0,
                   Int(f.processIdentifier) == expectPid || f.processIdentifier == getpid() else {
-                let name = NSWorkspace.shared.frontmostApplication?.localizedName ?? "unknown app"
+                let name = f0?.localizedName ?? "unknown app"
                 pasteLock.unlock()
                 return "refused: focus changed to \(name) before paste"
             }
@@ -418,24 +522,47 @@ enum Input {
             return "failed to write image to pasteboard"
         }
         let mine = pb.changeCount
+        let isAborted: () -> Bool = { abort || Task.isCancelled || !(beforePaste?() ?? true) }
+        let isOwned: () -> Bool = {
+            guard pb.changeCount == mine,
+                  let items = pb.pasteboardItems, items.count == 1,
+                  Set(items[0].types) == [.png, .tiff],
+                  items[0].data(forType: .png) == out.png,
+                  items[0].data(forType: .tiff) == out.tiff
+            else { return false }
+            return true
+        }
+        guard isOwned() else {
+            let errOut = isAborted() ? "aborted" : "clipboard modified externally before paste"
+            pasteLock.unlock()
+            return errOut
+        }
         savedClipboard = (saved, mine)
         usleep(35_000)
-        var pasteErr: String? = nil
-        if abort {
-            pasteErr = "aborted before paste"
-        } else if pb.changeCount != mine {
-            pasteErr = "clipboard modified externally before paste"
-        } else if expectPid != 0 {
-            if let f = NSWorkspace.shared.frontmostApplication,
-               Int(f.processIdentifier) == expectPid || f.processIdentifier == getpid() {
-                pasteErr = key("cmd+v")
-                usleep(80_000)
-            } else {
-                pasteErr = "refused: focus changed before paste"
+        let checkFront: () -> String? = {
+            if isAborted() { return "aborted" }
+            if expectPid != 0 {
+                let frontApp = NSWorkspace.shared.frontmostApplication
+                if isAborted() { return "aborted" }
+                guard let f = frontApp,
+                      Int(f.processIdentifier) == expectPid || f.processIdentifier == getpid() else {
+                    return "refused: focus changed before paste"
+                }
             }
-        } else {
-            pasteErr = key("cmd+v")
-            usleep(80_000)
+            return nil
+        }
+        let preMainKey: () -> String? = {
+            if isAborted() { return "aborted" }
+            if !isOwned() { return isAborted() ? "aborted" : "clipboard modified externally before paste" }
+            if let ferr = checkFront() { return ferr }
+            if !isOwned() { return isAborted() ? "aborted" : "clipboard modified externally before paste" }
+            if let ferr = checkFront() { return ferr }
+            return isAborted() ? "aborted" : nil
+        }
+        var pasteErr: String? = preMainKey()
+        if pasteErr == nil {
+            pasteErr = key("cmd+v", beforeMainKey: preMainKey)
+            if pasteErr == nil { usleep(80_000) }
         }
         pasteLock.unlock()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.45) {
@@ -443,7 +570,11 @@ enum Input {
             defer { pasteLock.unlock() }
             guard let curSaved = savedClipboard, curSaved.mine == mine else { return }
             let cur = NSPasteboard.general
-            guard cur.changeCount == mine else {
+            guard cur.changeCount == mine,
+                  let items = cur.pasteboardItems, items.count == 1,
+                  Set(items[0].types) == [.png, .tiff],
+                  items[0].data(forType: .png) == out.png,
+                  items[0].data(forType: .tiff) == out.tiff else {
                 savedClipboard = nil
                 return
             }
@@ -550,11 +681,36 @@ enum Input {
 
     static func appURL(_ name: String) -> URL? {
         let fm = FileManager.default
-        for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities",
-                    NSHomeDirectory() + "/Applications"] {
+        let targetLow = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !targetLow.isEmpty else { return nil }
+        let searchDirs = [
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            NSHomeDirectory() + "/Applications",
+        ]
+        for dir in searchDirs {
             let u = URL(fileURLWithPath: dir).appendingPathComponent(name + ".app")
             if fm.fileExists(atPath: u.path) { return u }
         }
+        // Fast localized display-name match (works even if Spotlight indexing is off).
+        var partialMatch: URL? = nil
+        for dir in searchDirs {
+            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for it in items where it.hasSuffix(".app") {
+                let path = (dir as NSString).appendingPathComponent(it)
+                let base = String(it.dropLast(4)).lowercased()
+                let disp = fm.displayName(atPath: path).lowercased()
+                let dispBase = disp.hasSuffix(".app") ? String(disp.dropLast(4)) : disp
+                if base == targetLow || dispBase == targetLow {
+                    return URL(fileURLWithPath: path)
+                }
+                if partialMatch == nil && (base.contains(targetLow) || dispBase.contains(targetLow)) {
+                    partialMatch = URL(fileURLWithPath: path)
+                }
+            }
+        }
+        if let partialMatch { return partialMatch }
         // Resolve localized display names via Spotlight metadata when bundle filename differs.
         let q = "kMDItemContentType == 'com.apple.application-bundle' && kMDItemDisplayName == '\(name.replacingOccurrences(of: "'", with: ""))*'cd"
         let p = Process()

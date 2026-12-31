@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import json
+import math
 import sys
 import tempfile
 import time
@@ -40,7 +41,9 @@ class VisionController:
         audio_feed_path: str | None = None,
         agent_names: tuple[str, ...] = (),
         task_context: str = "",
+        lease: tuple[str, int] | None = None,
         user_uid: int | None = None,
+        start_armed: bool = True,
         log=print,
     ) -> None:
         validate_controller_ast(code)
@@ -53,6 +56,7 @@ class VisionController:
         self.audio_feed_path = audio_feed_path
         self.agent_names = tuple(str(n).strip().lower() for n in agent_names if str(n).strip())
         self.task_context = task_context or goal[:500]
+        self._lease = lease
         self._owns_frames = shared_frames_path is None
         self._tmpdir = tempfile.TemporaryDirectory(prefix="glide-ctrl-")
         self.code_path = Path(self._tmpdir.name) / "ctrl.py"
@@ -73,13 +77,24 @@ class VisionController:
         self.exit_code: int | None = None
         self.held_keys: set[str] = set()
         self.mouse_down = False
+        self._down_frame: int = 0
+        self._down_t: float = 0.0
+        self._down_observed: float = 0.0
         self._pt_per_px: float = 1.0
+        self._pt_per_px_y: float = 1.0
+        self._origin_x: float = 0.0
+        self._origin_y: float = 0.0
+        self._transform: tuple[float, float, float, float] | None = None
+        self._frame_transforms: collections.OrderedDict[int, tuple[float, float, float, float]] = collections.OrderedDict()
         self._cursor_xy: tuple[float, float] = (0.0, 0.0)
         self._mac_drag_pts: list[list[float]] = []
         self.off_limits: dict[tuple, list[float]] = {}
         self.kept_off: collections.Counter = collections.Counter()
         self.act: dict[str, Any] = {"type": "controller", "do": self.do}
         self._stop = asyncio.Event()
+        self._armed = asyncio.Event()
+        if start_armed:
+            self._armed.set()
         self._vlm_sem = asyncio.Semaphore(6)
         self._vlm_tasks: set[asyncio.Task] = set()
         self._audio_prewarm_task: asyncio.Task | None = None
@@ -100,6 +115,92 @@ class VisionController:
                 return str(name)
         return None
 
+    def stop(self) -> None:
+        """Immediately halt the controller subprocess and frame pump (<1 ms, synchronous)."""
+        self._stop.set()
+        if self._pump_task and not self._pump_task.done():
+            self._pump_task.cancel()
+        if self._audio_prewarm_task and not self._audio_prewarm_task.done():
+            self._audio_prewarm_task.cancel()
+        for t in list(self._vlm_tasks):
+            if not t.done():
+                t.cancel()
+        if self.process and self.process.returncode is None:
+            try:
+                self.process.terminate()
+            except Exception:
+                try:
+                    self.process.kill()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _fresh_ts(ts: Any, now: float, max_age: float, max_future: float = 1.0) -> bool:
+        """Fail-closed timestamp validator rejecting missing, non-finite (NaN/inf), non-positive, stale, or future values."""
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            return False
+        v = float(ts)
+        if not math.isfinite(v) or v <= 0.0:
+            return False
+        age = now - v
+        return -max_future <= age <= max_age
+
+    def _to_screen(self, x: float, y: float, frame_seq: int | None = None) -> tuple[float, float] | None:
+        """Map controller frame pixels into global screen points using the observed frame's bound transform.
+
+        Fails closed (returns None) when a macOS frame-pump frame_seq has been evicted from
+        `_frame_transforms` so an action targeting an old display can NEVER fall back to a new display.
+        """
+        if isinstance(frame_seq, int) and frame_seq > 0:
+            tf = self._frame_transforms.get(frame_seq)
+            if tf is None and self._frame_transforms:
+                return None
+        else:
+            tf = None
+        if tf is None:
+            tf = self._transform
+        if tf is not None:
+            ox, oy, sx, sy = tf
+            return (ox + float(x) * sx, oy + float(y) * sy)
+        return (self._origin_x + float(x) * self._pt_per_px, self._origin_y + float(y) * self._pt_per_px)
+
+    def arm(self) -> None:
+        """Allow worker actuation once pre-launch validation and start_click succeed."""
+        self._armed.set()
+
+    def _can_act(self) -> bool:
+        if self._stop.is_set():
+            return False
+        if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+            return False
+        arbiter = getattr(self.front, "arbiter", None)
+        if self._lease is not None and arbiter is not None and not arbiter.valid(*self._lease):
+            return False
+        return True
+
+    def _actuation_allowed(self) -> bool:
+        return self._armed.is_set() and self._can_act()
+
+    def _set_transform_from_shot(
+        self, shot: dict, src_w: int, src_h: int, dst_w: int, dst_h: int, *, frame_seq: int | None = None
+    ) -> None:
+        """Atomically compute `(origin_x, origin_y, sx, sy)` and bind it to `frame_seq`."""
+        ox = float(shot.get("origin_x") if shot.get("origin_x") is not None else self._origin_x)
+        oy = float(shot.get("origin_y") if shot.get("origin_y") is not None else self._origin_y)
+        base_k = float(shot.get("pt_per_px") or self._pt_per_px or 1.0)
+        disp_w = float(shot.get("display_w") or (src_w * base_k))
+        disp_h = float(shot.get("display_h") or (src_h * base_k))
+        sx = disp_w / float(max(1, dst_w))
+        sy = disp_h / float(max(1, dst_h))
+        tf = (ox, oy, sx, sy)
+        self._origin_x, self._origin_y = ox, oy
+        self._pt_per_px, self._pt_per_px_y = sx, sy
+        self._transform = tf
+        if isinstance(frame_seq, int) and frame_seq > 0:
+            self._frame_transforms[frame_seq] = tf
+            while len(self._frame_transforms) > 64:
+                self._frame_transforms.popitem(last=False)
+
     async def _ensure_frame_stream(self) -> None:
         if not self._owns_frames and Path(self.frames_path).is_file():
             self._screen_reader = SharedFrameReader(self.frames_path)
@@ -110,28 +211,36 @@ class VisionController:
         import numpy as np
 
         shot = await self.hands.call("/screenshot", {"max_width": 1280, "quality": 0.7})
-        self._pt_per_px = float(shot.get("pt_per_px") or 1.0)
         raw = base64.b64decode(shot["image"])
         bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise RuntimeError("initial screenshot decode failed")
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         h, w = rgb.shape[:2]
         self._local_writer = SharedFrameWriter(self.frames_path, w, h)
-        self._local_writer.write(rgb, time.time())
+        seq0 = self._local_writer.write(rgb, time.time())
+        self._set_transform_from_shot(shot, w, h, w, h, frame_seq=seq0)
         self._screen_reader = SharedFrameReader(self.frames_path)
 
         async def pump() -> None:
             while not self._stop.is_set():
+                t0 = time.monotonic()
                 try:
                     s = await self.hands.call("/screenshot", {"max_width": w, "quality": 0.6})
                     if s.get("image"):
                         arr = cv2.imdecode(np.frombuffer(base64.b64decode(s["image"]), np.uint8), cv2.IMREAD_COLOR)
-                        if arr is not None:
-                            if arr.shape[1] != w or arr.shape[0] != h:
-                                arr = cv2.resize(arr, (w, h))
-                            self._local_writer.write(cv2.cvtColor(arr, cv2.COLOR_BGR2RGB), time.time())
+                        if arr is not None and arr.size > 0:
+                            src_h, src_w = arr.shape[:2]
+                            out_arr = cv2.resize(arr, (w, h)) if (src_w != w or src_h != h) else arr
+                            # Bind transform BEFORE publishing seq so worker NEVER sees a frame without its transform!
+                            next_seq = self._local_writer.seq + 1
+                            self._set_transform_from_shot(s, src_w, src_h, w, h, frame_seq=next_seq)
+                            self._local_writer.write(cv2.cvtColor(out_arr, cv2.COLOR_BGR2RGB), time.time())
                 except Exception:
                     pass
-                await asyncio.sleep(0.05)
+                # Adaptive ~30+ FPS pacing instead of unconditional 50 ms post-capture sleep.
+                rem = 0.030 - (time.monotonic() - t0)
+                await asyncio.sleep(max(0.004, rem))
 
         self._pump_task = asyncio.create_task(pump())
 
@@ -161,7 +270,7 @@ class VisionController:
         if self.user_uid is not None:
             kwargs.update(user=self.user_uid, group=self.user_uid, extra_groups=[])
 
-        self.process = await asyncio.create_subprocess_exec(
+        proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -170,6 +279,20 @@ class VisionController:
             env={"PATH": "/usr/bin:/bin", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
             **kwargs,
         )
+        # Re-check stop/lease immediately after spawn so takeover during subprocess startup
+        # never leaves an orphaned worker running!
+        if self._stop.is_set() or not self._can_act():
+            try:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            await self._cleanup()
+            return
+        self.process = proc
         t_out = asyncio.create_task(self._read_stdout())
         t_err = asyncio.create_task(self._read_stderr())
         if self.audio_feed_path and getattr(self.front, "semantic_gate", None) is not None:
@@ -245,32 +368,43 @@ class VisionController:
                 frame = cmd.get("frame")
                 sent = cmd.get("sent")
                 observed = cmd.get("observed")
-                # Drop actions that sat stale in the pipe, or clicks/keypresses after an abrupt scene cut
-                # (never drop mid-drag moves or intentional multi-step actuator sequences after io.sleep()).
-                if self._screen_reader and op in ("move", "down", "key_down"):
-                    ref_t = sent if isinstance(sent, float) else observed
-                    max_age = 1.5 if (op == "move" and self.mouse_down) else STALE_S
-                    if isinstance(ref_t, float) and (time.monotonic() - ref_t) > max_age:
-                        self.gone += 1
-                        continue
-                    if op in ("down", "key_down") and not self.mouse_down and isinstance(frame, int) and frame > 0:
-                        if not self._screen_reader.same_scene(frame):
-                            self.gone += 1
-                            continue
-                # Respect parent speech gate & stop state before dispatching any actuator command!
+                # Respect parent speech gate, stop state, and arbiter lease FIRST (before freshness check)
+                # so an action held behind the speech gate is re-validated against the live scene afterward!
                 if op in ("move", "down", "up", "key_down", "key_up", "type", "scroll"):
                     gate = getattr(self.front, "_audio_gate", None)
                     while gate is not None and not gate.is_set():
                         await gate.wait()
-                    if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                    if not self._actuation_allowed():
+                        if op == "up" and self.mouse_down:
+                            self.mouse_down = False
+                            self._mac_drag_pts = []
                         continue
+                # Drop actions that sat stale in the pipe (or behind the speech gate), or clicks/keypresses
+                # after an abrupt scene cut (never drop mid-drag moves or release of an already-held X11 button).
+                if self._screen_reader and op in ("move", "down", "key_down", "scroll", "type"):
+                    now_m_chk = time.monotonic()
+                    max_age = 1.5 if (op == "move" and self.mouse_down) else STALE_S
+                    if not self._fresh_ts(sent, now_m_chk, max_age):
+                        self.gone += 1
+                        continue
+                    if not self._fresh_ts(observed, now_m_chk, max_age + 0.35):
+                        self.gone += 1
+                        continue
+                    if (op == "down" and not self.mouse_down) or op in ("key_down", "type"):
+                        if not isinstance(frame, int) or frame <= 0 or not self._screen_reader.same_scene(frame):
+                            self.gone += 1
+                            continue
                 try:
                     if op == "move":
                         x, y = float(cmd["x"]), float(cmd["y"])
                         if x11_in is not None:
                             x11_in.move(x, y)
                         else:
-                            px, py = x * self._pt_per_px, y * self._pt_per_px
+                            mapped = self._to_screen(x, y, frame_seq=frame if isinstance(frame, int) else None)
+                            if mapped is None:
+                                self.gone += 1
+                                continue
+                            px, py = mapped
                             self._cursor_xy = (px, py)
                             if self.mouse_down:
                                 self._mac_drag_pts.append([px, py])
@@ -294,7 +428,14 @@ class VisionController:
                                 self.mouse_down = True
                         else:
                             if cmd.get("x") is not None and cmd.get("y") is not None:
-                                self._cursor_xy = (float(cmd["x"]) * self._pt_per_px, float(cmd["y"]) * self._pt_per_px)
+                                mapped = self._to_screen(
+                                    float(cmd["x"]), float(cmd["y"]),
+                                    frame_seq=frame if isinstance(frame, int) else None,
+                                )
+                                if mapped is None:
+                                    self.gone += 1
+                                    continue
+                                self._cursor_xy = mapped
                             cx, cy = self._cursor_xy
                             if hit := self._is_off_limits(cx, cy):
                                 self.kept_off[hit] += 1
@@ -303,6 +444,9 @@ class VisionController:
                                 await self.hands.act({"op": "right", "x": cx, "y": cy, "quick": True})
                             else:
                                 self.mouse_down = True
+                                self._down_frame = int(frame) if isinstance(frame, int) else 0
+                                self._down_t = float(sent) if isinstance(sent, (int, float)) and math.isfinite(float(sent)) and float(sent) > 0.0 else 0.0
+                                self._down_observed = float(observed) if isinstance(observed, (int, float)) and math.isfinite(float(observed)) and float(observed) > 0.0 else 0.0
                                 self._mac_drag_pts = [[cx, cy]]
                         self.acts += 1
                         self.last_act_t = time.perf_counter()
@@ -320,15 +464,43 @@ class VisionController:
                             if btn == 1 and self.mouse_down:
                                 self.mouse_down = False
                                 if cmd.get("x") is not None and cmd.get("y") is not None:
-                                    px, py = float(cmd["x"]) * self._pt_per_px, float(cmd["y"]) * self._pt_per_px
+                                    up_seq = frame if isinstance(frame, int) and frame > 0 else self._down_frame
+                                    mapped = self._to_screen(float(cmd["x"]), float(cmd["y"]), frame_seq=up_seq)
+                                    if mapped is None:
+                                        self._mac_drag_pts = []
+                                        self.gone += 1
+                                        continue
+                                    px, py = mapped
                                     self._cursor_xy = (px, py)
                                     self._mac_drag_pts.append([px, py])
                                 pts = self._mac_drag_pts
                                 self._mac_drag_pts = []
-                                if len(pts) >= 2 and (abs(pts[-1][0] - pts[0][0]) + abs(pts[-1][1] - pts[0][1])) >= 4.0:
+                                is_drag = len(pts) >= 2 and (abs(pts[-1][0] - pts[0][0]) + abs(pts[-1][1] - pts[0][1])) >= 4.0
+                                # On macOS the physical click or drag fires on `up`: fail closed if either
+                                # `down` OR `up` timestamps (finite, positive, non-future, fresh) or scene are invalid!
+                                if self._screen_reader is not None:
+                                    now_up = time.monotonic()
+                                    age_lim = 1.5 if is_drag else STALE_S
+                                    if (
+                                        not self._fresh_ts(sent, now_up, age_lim)
+                                        or not self._fresh_ts(observed, now_up, age_lim + 0.35)
+                                        or not self._fresh_ts(self._down_t, now_up, age_lim)
+                                        or not self._fresh_ts(self._down_observed, now_up, age_lim + 0.35)
+                                    ):
+                                        self.gone += 1
+                                        continue
+                                    if self._down_frame <= 0 or not self._screen_reader.same_scene(self._down_frame):
+                                        self.gone += 1
+                                        continue
+                                if not self._actuation_allowed():
+                                    continue
+                                if is_drag:
                                     await self.hands.act({"op": "drag", "path": pts})
                                 else:
                                     cx, cy = self._cursor_xy
+                                    if hit := self._is_off_limits(cx, cy):
+                                        self.kept_off[hit] += 1
+                                        continue
                                     await self.hands.act({"op": "click", "x": cx, "y": cy, "quick": True})
                     elif op == "key_down":
                         k = str(cmd["key"])
@@ -374,8 +546,14 @@ class VisionController:
                         if x11_in is not None:
                             x11_in.scroll(dy, float(cmd["x"]), float(cmd["y"]))
                         else:
-                            px = float(cmd["x"]) * self._pt_per_px
-                            py = float(cmd["y"]) * self._pt_per_px
+                            mapped = self._to_screen(
+                                float(cmd["x"]), float(cmd["y"]),
+                                frame_seq=frame if isinstance(frame, int) else None,
+                            )
+                            if mapped is None:
+                                self.gone += 1
+                                continue
+                            px, py = mapped
                             await self.hands.act({"op": "scroll", "x": px, "y": py, "dy": dy})
                         self.acts += 1
                 except Exception as exc:
@@ -483,23 +661,31 @@ class VisionController:
             self._audio_prewarm_task.cancel()
             await asyncio.gather(self._audio_prewarm_task, return_exceptions=True)
             self._audio_prewarm_task = None
+        # Re-check lease ownership BEFORE EVERY individual release call so a mid-cleanup
+        # ownership transfer during `hold([])` can NEVER send `release` into a replacement drag!
+        arbiter = getattr(self.front, "arbiter", None)
+
+        def _still_owns() -> bool:
+            return arbiter is None or (self._lease is not None and arbiter.valid(*self._lease))
+
         x11_in = getattr(self.hands, "input", None)
-        if x11_in is not None:
-            try:
-                x11_in.release_all()
-            except Exception:
-                pass
-        else:
-            if self.held_keys:
+        if _still_owns():
+            if x11_in is not None:
                 try:
-                    await self.hands.act({"op": "hold", "keys": []})
+                    x11_in.release_all()
                 except Exception:
                     pass
-            if self.mouse_down:
-                try:
-                    await self.hands.act({"op": "release"})
-                except Exception:
-                    pass
+            else:
+                if self.held_keys and _still_owns():
+                    try:
+                        await self.hands.act({"op": "hold", "keys": []})
+                    except Exception:
+                        pass
+                if self.mouse_down and _still_owns():
+                    try:
+                        await self.hands.act({"op": "release"})
+                    except Exception:
+                        pass
         self.held_keys.clear()
         self.mouse_down = False
         if self._screen_reader:

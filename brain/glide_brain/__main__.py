@@ -119,10 +119,14 @@ async def serve() -> None:
         front = make_front(cfg, hands, log, lexicon, caption=lambda: caption)
         front._on_halt = _reset_listener_on_halt
         front.start()
-    log(
-        f"brain ready: models {cfg['models']}, planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, "
-        f"precise {cfg['precise']['model']}, asr {cfg['asr']['resource']}"
-    )
+    native_audio = bool(front and getattr(front, "native_audio_input", False))
+    if native_audio:
+        log(f"brain ready: models {cfg['models']}, native full-duplex omni {cfg['realtime']['model']} (no external ASR/TTS)")
+    else:
+        log(
+            f"brain ready: models {cfg['models']}, planner {cfg['planner']['model']}, vision {cfg['vision']['model']}, "
+            f"precise {cfg['precise']['model']}, asr {cfg['asr']['resource']}"
+        )
 
     def busy() -> bool:
         return bool(running and not running.done())
@@ -648,6 +652,16 @@ async def serve() -> None:
 
     async def listen_on() -> None:
         nonlocal listener, front, t_listen
+        if native_audio and front is not None:
+            if front.listening:
+                return
+            if hasattr(front, "on_listen_on"):
+                front.on_listen_on()
+            else:
+                front.listening = True
+            t_listen = time.perf_counter()
+            log(f"always listening: on (native omni {cfg['realtime']['model']})")
+            return
         if listener:
             return
         try:
@@ -686,7 +700,8 @@ async def serve() -> None:
         while wait and front:
             await asyncio.sleep(min(5, wait / 4))
             is_busy = front.task_open or front.set_aside or front.speaking or (front.exec_task and not front.exec_task.done())
-            if listener and not is_busy and time.perf_counter() - max(t_listen, front.t_served) > wait:
+            active_listen = front.listening if native_audio else bool(listener)
+            if active_listen and not is_busy and time.perf_counter() - max(t_listen, front.t_served) > wait:
                 log(f"always listening: idle {wait:.0f} s, pausing")
                 try:
                     await hands.call("/listen", {"on": False})
@@ -704,7 +719,9 @@ async def serve() -> None:
         kind = msg.get("type")
         if kind == "audio":
             pcm = base64.b64decode(msg["pcm"])
-            if utt:
+            if native_audio and front is not None:
+                front.feed(pcm)
+            elif utt:
                 utt.feed(pcm)
             elif listener:
                 tts_muted = bool(front and front.speaking and not cfg["realtime"].get("barge_in", False))
@@ -725,6 +742,18 @@ async def serve() -> None:
                         front.feed(pcm)
         elif kind == "ptt_down" and no_voice:
             await hands.status("error", no_voice, [])
+        elif kind == "ptt_down" and native_audio and front is not None:
+            try:
+                front.key_down(by_click=bool(msg.get("click")))
+            except TypeError:
+                front.key_down()
+        elif kind == "ptt_up" and native_audio and front is not None:
+            asyncio.create_task(front.key_up())
+        elif kind == "ptt_cancel" and native_audio and front is not None:
+            if hasattr(front, "ptt_cancel"):
+                front.ptt_cancel()
+        elif kind == "barge_in" and front is not None:
+            front.hush()
         elif kind == "ptt_down":
             if utt:
                 utt.cancel()
@@ -769,6 +798,12 @@ async def serve() -> None:
                 await hands.status("error", no_voice, [])
             elif msg.get("on"):
                 await listen_on()
+            elif native_audio and front is not None:
+                if hasattr(front, "on_listen_off"):
+                    front.on_listen_off()
+                else:
+                    front.listening = False
+                log("always listening: off (native omni)")
             elif listener:
                 unresolved_verbal = bool(
                     getattr(listener, "_verbal_interrupted", False)
@@ -902,42 +937,66 @@ async def check() -> None:
         if f["state"] != "on":
             print(f"WARN {f['name']}: {'off, ' if f['state'] == 'off' else ''}{f['note']}")
     line("tasks" not in off, "Tasks", config.why_off(cfg, "tasks"))
-    for role in config.ROLES:
-        spec = cfg[role]
-        if not spec["model"] or not config.secret(spec["key"]):
-            continue
-        try:
-            llm = LLM(spec)
-            await llm.json([{"role": "user", "content": 'Reply ONLY JSON: {"ok": true}'}], max_tokens=50)
-            line(True, f"{role} {spec['model']}", f"{llm.last_ms:.0f} ms")
-        except Exception as exc:  # noqa: BLE001
-            line(False, f"{role} {spec['model']}", str(exc)[:160])
-    rt = cfg["realtime"]
-    if rt.get("enabled") and rt.get("model"):
-        import websockets
+    from .minicpm_realtime import MiniCPMTransport, is_minicpm_realtime, resolve_minicpm_cert
 
+    native_mcpm = is_minicpm_realtime(cfg.get("realtime"))
+    if native_mcpm:
+        rt = cfg["realtime"]
         t0 = time.perf_counter()
         try:
-            async with websockets.connect(
-                f"{rt['url']}?model={rt['model']}",
-                proxy=None,
-                open_timeout=10,
-                additional_headers={"Authorization": "Bearer " + (config.secret(rt["key"]) or "")},
-            ) as ws:
-                ev = json.loads(await asyncio.wait_for(ws.recv(), 10))
-            line(
-                ev.get("type") == "session.created",
-                f"realtime {rt['model']}",
-                f"{(time.perf_counter() - t0) * 1000:.0f} ms" if ev.get("type") == "session.created" else str(ev)[:120],
+            tr = MiniCPMTransport(
+                url=str(rt["url"]),
+                model=str(rt["model"]),
+                api_key=config.secret(rt["key"]) or "",
+                ca_cert=resolve_minicpm_cert(rt),
+                generate_audio=False,
+                fc_duplex=True,
+                tools=[],
+                timeout=20.0,
+                busy_retries=1,
             )
+            ev = await tr.open()
+            await tr.close()
+            line(True, f"native omni {rt['model']}", f"{(time.perf_counter() - t0) * 1000:.0f} ms (session {ev.get('session_id', '')})")
         except Exception as exc:  # noqa: BLE001
-            line(False, f"realtime {rt['model']}", f"{type(exc).__name__}: {exc}"[:160])
-    if "voice" not in off:
-        u = Utterance(cfg, None, lambda t: None)
-        u.start()
-        u.feed(b"\x00\x00" * 16000)
-        await u.finish()
-        line(u.error is None, "Speech recognition", u.error or "connected")
+            line(False, f"native omni {rt['model']}", f"{type(exc).__name__}: {exc}"[:160])
+    else:
+        for role in config.ROLES:
+            spec = cfg[role]
+            if not spec["model"] or not config.secret(spec["key"]):
+                continue
+            try:
+                llm = LLM(spec)
+                await llm.json([{"role": "user", "content": 'Reply ONLY JSON: {"ok": true}'}], max_tokens=50)
+                line(True, f"{role} {spec['model']}", f"{llm.last_ms:.0f} ms")
+            except Exception as exc:  # noqa: BLE001
+                line(False, f"{role} {spec['model']}", str(exc)[:160])
+        rt = cfg["realtime"]
+        if rt.get("enabled") and rt.get("model"):
+            import websockets
+
+            t0 = time.perf_counter()
+            try:
+                async with websockets.connect(
+                    f"{rt['url']}?model={rt['model']}",
+                    proxy=None,
+                    open_timeout=10,
+                    additional_headers={"Authorization": "Bearer " + (config.secret(rt["key"]) or "")},
+                ) as ws:
+                    ev = json.loads(await asyncio.wait_for(ws.recv(), 10))
+                line(
+                    ev.get("type") == "session.created",
+                    f"realtime {rt['model']}",
+                    f"{(time.perf_counter() - t0) * 1000:.0f} ms" if ev.get("type") == "session.created" else str(ev)[:120],
+                )
+            except Exception as exc:  # noqa: BLE001
+                line(False, f"realtime {rt['model']}", f"{type(exc).__name__}: {exc}"[:160])
+        if "voice" not in off:
+            u = Utterance(cfg, None, lambda t: None)
+            u.start()
+            u.feed(b"\x00\x00" * 16000)
+            await u.finish()
+            line(u.error is None, "Speech recognition", u.error or "connected")
     try:
         h = await Hands().call("/health")
         miss = [
@@ -975,9 +1034,13 @@ async def run_headless(argv: list[str]) -> None:
     p.add_argument("--continuous", action="store_true", help="Multi-round continuous session")
     args = p.parse_args(argv)
 
+    from .minicpm_realtime import is_minicpm_realtime
+
     cfg = config.load_file(args.config, args.models or None) if args.config else config.load(args.models or None)
     cfg["continuous"] = bool(args.continuous)
-    cfg["realtime"]["model"] = ""
+    native_mcpm = is_minicpm_realtime(cfg.get("realtime"))
+    if not native_mcpm:
+        cfg["realtime"]["model"] = ""
     cfg["realtime"]["speak"] = False
     cfg["realtime"]["stream"] = False
     cfg["realtime"]["verify"] = not args.no_verify
@@ -1008,30 +1071,42 @@ async def run_headless(argv: list[str]) -> None:
     front.t_stop = t0
     front.t_task = t0
     front.task_open = True
-    log(
-        f"headless run: backend={type(hands).__name__}, precise={cfg['precise']['model']}, "
-        f"reflex={cfg['reflex']['model'] or 'off'}, system2={cfg['system2'].get('model') or 'precise'}, "
-        f"shell={cfg['system2']['allow_shell']}, audio_feed={args.audio_feed or 'off'}"
-    )
+    if native_mcpm:
+        log(
+            f"headless run: backend={type(hands).__name__}, native_omni={cfg['realtime']['model']}, "
+            f"controller={cfg['system2']['allow_controller']}, audio_feed={args.audio_feed or 'off'}"
+        )
+    else:
+        log(
+            f"headless run: backend={type(hands).__name__}, precise={cfg['precise']['model']}, "
+            f"reflex={cfg['reflex']['model'] or 'off'}, system2={cfg['system2'].get('model') or 'precise'}, "
+            f"shell={cfg['system2']['allow_shell']}, audio_feed={args.audio_feed or 'off'}"
+        )
     finished, seen_done, error = "", False, ""
     try:
-        obs = await front._observe_safely()
-        front.obs, front.shot = obs, obs.get("screenshot")
-        front.before = f"{obs.get('app') or '-'} | {obs.get('window') or '-'}"
-        finished, seen_done = await asyncio.wait_for(
-            front._drive(args.task, 0),
-            timeout=max(5.0, float(args.minutes) * 60.0),
-        )
-        if seen_done and cfg["realtime"].get("verify") and not front.continuous:
-            rem_s = max(5.0, float(args.minutes) * 60.0 - (time.perf_counter() - t0))
-            ver_res = await asyncio.wait_for(
-                front._verify_check(args.task, list(front.steps), finished),
-                timeout=min(45.0, rem_s),
+        if native_mcpm and hasattr(front, "run_headless_task"):
+            finished, seen_done = await asyncio.wait_for(
+                front.run_headless_task(args.task, minutes=float(args.minutes), max_looks=int(args.max_looks)),
+                timeout=max(5.0, float(args.minutes) * 60.0),
             )
-            if ver_res and ver_res.get("agree") is False and ver_res.get("say"):
-                front.notes.append(f"(Verification found incomplete result: {ver_res['say']})")
+        else:
+            obs = await front._observe_safely()
+            front.obs, front.shot = obs, obs.get("screenshot")
+            front.before = f"{obs.get('app') or '-'} | {obs.get('window') or '-'}"
+            finished, seen_done = await asyncio.wait_for(
+                front._drive(args.task, 0),
+                timeout=max(5.0, float(args.minutes) * 60.0),
+            )
+            if seen_done and cfg["realtime"].get("verify") and not front.continuous:
                 rem_s = max(5.0, float(args.minutes) * 60.0 - (time.perf_counter() - t0))
-                finished, seen_done = await asyncio.wait_for(front._drive(args.task, 0), timeout=rem_s)
+                ver_res = await asyncio.wait_for(
+                    front._verify_check(args.task, list(front.steps), finished),
+                    timeout=min(45.0, rem_s),
+                )
+                if ver_res and ver_res.get("agree") is False and ver_res.get("say"):
+                    front.notes.append(f"(Verification found incomplete result: {ver_res['say']})")
+                    rem_s = max(5.0, float(args.minutes) * 60.0 - (time.perf_counter() - t0))
+                    finished, seen_done = await asyncio.wait_for(front._drive(args.task, 0), timeout=rem_s)
     except (TimeoutError, asyncio.TimeoutError):
         finished, error = "timeout", f"timeout after {args.minutes:.1f} min"
         log(f"headless run: {error}")

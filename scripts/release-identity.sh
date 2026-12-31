@@ -17,5 +17,5 @@ KC="${GLIDE_RELEASE_KEYCHAIN:-$HOME/Library/Keychains/glide-release.keychain-db}
 PASS="$HOME/.config/glide/signing/keychain.pass"
 [ -f "$KC" ] && [ -f "$PASS" ] || exit 1
 security unlock-keychain -p "$(cat "$PASS")" "$KC"
-ID="$(security find-certificate -c "Developer ID Application" -Z "$KC" 2>/dev/null | awk '/SHA-1/{print $3; exit}')"
+ID="$(security find-certificate -c "Developer ID Application" -Z "$KC" 2>/dev/null | awk 'index($0, "SHA-1") > 0 {print $3; exit}')"
 [ -n "$ID" ] && echo "$ID $KC"

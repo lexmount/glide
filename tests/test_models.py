@@ -52,11 +52,13 @@ class Settings(unittest.TestCase):
             roles = [cfg[r] for r in config.ROLES] + ([cfg["realtime"]] if cfg["realtime"]["model"] else [])
             self.assertEqual({r["key"] for r in roles}, keys, name)
             self.assertLessEqual(keys, set(conf["keys"]))
-        cfg, _ = self.load()
-        self.assertEqual(cfg["realtime"]["url"], "wss://api.openai.com/v1/realtime")
+        cfg, conf = self.load(example, {"models": "minicpm"})
+        self.assertEqual(cfg["realtime"]["key"], "MINICPMO_API_KEY")
+        self.assertIn("MINICPMO_API_KEY", conf["keys"])
+        self.assertEqual(cfg["realtime"]["url"], "wss://14.17.59.249:18455/v1/realtime")
 
     def test_a_gateway_for_all(self):
-        cfg, _ = self.load('[providers.openai]\nbase_url = "https://gw/v1"\n')
+        cfg, _ = self.load('models = "openai"\n[providers.openai]\nbase_url = "https://gw/v1"\n')
         self.assertEqual({cfg[r]["base_url"] for r in config.ROLES}, {"https://gw/v1"})
         self.assertEqual((cfg["realtime"]["url"], cfg["reflex"]["key"]), ("wss://gw/v1/realtime", "OPENAI_API_KEY"))
 

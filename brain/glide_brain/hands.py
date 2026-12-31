@@ -25,12 +25,39 @@ class Hands:
             pass
 
     async def observe(self, screenshot: bool = False, mark: list[float] | None = None, ax_ms: int = 2500,
-                      front_only: bool = False, max_width: int = 1280, quality: float = 0.7) -> dict:
+                      front_only: bool = False, max_width: int = 1280, quality: float = 0.7,
+                      ruler: bool = False) -> dict:
         body: dict = {"screenshot": screenshot, "ax_ms": ax_ms, "front_only": front_only, "max_width": max_width,
                       "quality": quality}
         if mark:
             body["mark"] = mark
+        if ruler:
+            body["ruler"] = True
         return await self.call("/observe", body)
+
+    async def play_audio(self, pcm_f32_b64: str, sample_rate: float = 24000.0, gen: int = 0) -> None:
+        """Stream one mono float32 audio chunk to the host's echo-gated playback engine."""
+        if not pcm_f32_b64:
+            return
+        try:
+            await self.call("/audio/play", {"pcm_f32": pcm_f32_b64, "sample_rate": float(sample_rate), "gen": int(gen)})
+        except (httpx.HTTPError, ValueError):
+            pass
+
+    async def flush_audio(self, gen: int | None = None) -> None:
+        """Immediately stop and discard queued speaker playback (barge-in / stop)."""
+        body = {"gen": int(gen)} if gen is not None else {}
+        try:
+            await self.call("/audio/flush", body)
+        except (httpx.HTTPError, ValueError):
+            pass
+
+    async def set_speaking(self, active: bool) -> None:
+        """Inform host acoustic echo gate when external speech playback starts or stops."""
+        try:
+            await self.call("/audio/speaking", {"active": bool(active)})
+        except (httpx.HTTPError, ValueError):
+            pass
 
     async def act(self, op: dict) -> dict:
         return await self.call("/act", op)

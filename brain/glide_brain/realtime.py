@@ -14,6 +14,7 @@ from __future__ import annotations
 import array
 import asyncio
 import base64
+from collections import deque
 import json
 import os
 import time
@@ -24,12 +25,13 @@ import websockets
 from . import code_brain, config, places
 from .agent import describe, fmt_obs, intent
 from .audio_dsp import AudioFeedReader
+from .belief import ActionArbiter, BeliefState, SharedKVWindow
 from .clock import ActionTiming, SessionClock, TelemetryLog
 from .controller import VisionController
 from .executor import ActionExecutorMixin
 from .hands import Hands
 from .line import RECONNECTING, Line
-from .llm import LLM
+from .llm import LLM, _uses_responses_api
 from .memory import HistoryStore
 from .reflex import Reflex, Repeat
 from .semantic_gate import SemanticGate, _strict_bool
@@ -164,6 +166,10 @@ class RealtimeFront(ActionExecutorMixin):
         )
         self.code_brain = LLM(s2_spec)
         self.clock = SessionClock()
+        self.belief = BeliefState()
+        self.arbiter = ActionArbiter(self.belief)
+        self._kv_window: SharedKVWindow | None = None
+        self._streamed_first: tuple[int, dict, asyncio.Task] | None = None
         self.telemetry = TelemetryLog(Path(out_dir) / "telemetry.jsonl" if out_dir else None)
         self.history_store = HistoryStore(Path(out_dir) / "history" if out_dir else None)
         feed_p = audio_feed_path or cfg.get("audio_feed") or os.environ.get("GLIDE_AUDIO_FEED")
@@ -191,6 +197,9 @@ class RealtimeFront(ActionExecutorMixin):
         self._listen_epoch = 0
         self._native_speech_epoch = -1
         self._route_task: asyncio.Task | None = None
+        self._routing_gen: int | None = None
+        self._pending_speech_classify: int = 0
+        self._yield_lineage: dict[int, int] = {}
         self._user_resume_task: asyncio.Task | None = None
         self._fresh_obs: tuple[int, dict] | None = None
         self._warm_tasks: list[asyncio.Task] = []
@@ -200,6 +209,9 @@ class RealtimeFront(ActionExecutorMixin):
         self._late_check_seq = 0
         self._late_check_pending: set[int] = set()
         self._resp_turns: dict[str, int] = {}
+        self._resp_gens: dict[str, int] = {}
+        self._pending_asks: deque[tuple[int, int]] = deque()
+        self._active_resp_owner: tuple[int, int] | None = None
         self._user_takeover_times: list[tuple[float, str]] = []
         self._deliberate_user_input = False
         self.request = ""
@@ -222,6 +234,7 @@ class RealtimeFront(ActionExecutorMixin):
         self.t_first_action = 0.0
         self.turn = 0
         self.asked_turn = -1
+        self.asked_gen = -1
         self.t_ask = 0.0
         self.ask_n = 0
         self.retry_turn = -1
@@ -279,6 +292,11 @@ class RealtimeFront(ActionExecutorMixin):
         self.t_active = 0.0
         self.voice: asyncio.subprocess.Process | None = None
         self.speaking = False
+        self._speak_seq = 0
+        self._speaking_lock = asyncio.Lock()
+        self._speaking_reported = False
+        self._active_lease: tuple[str, int] | None = None
+        self._recent_clicks: list[tuple[str, str, float, float]] = []
         self.last_said = ""
         self.last_said_at = 0.0
         self._last_drive_failed = False
@@ -354,11 +372,17 @@ class RealtimeFront(ActionExecutorMixin):
         self._gen += 1
         self._fresh_obs = None
         self.turn += 1
+        self._active_lease = None
+        self.arbiter.preempt("interrupt")
+        if self._streamed_first is not None:
+            self._streamed_first[2].cancel()
+            self._streamed_first = None
         self.hush()
         cur = asyncio.current_task()
         if self._route_task and not self._route_task.done() and self._route_task is not cur:
             self._route_task.cancel()
         self._route_task = None
+        self._routing_gen = None
         if self._user_resume_task and not self._user_resume_task.done() and self._user_resume_task is not cur:
             self._user_resume_task.cancel()
         self._user_resume_task = None
@@ -451,6 +475,13 @@ class RealtimeFront(ActionExecutorMixin):
                         self.task_open
                         and time.perf_counter() - self.t_active < 120
                         and not (self.exec_task and not self.exec_task.done())
+                        and not (self.respond_task and not self.respond_task.done())
+                        and not (self._route_task and not self._route_task.done())
+                        and self._routing_gen != self._gen
+                        and self._pending_speech_classify == 0
+                        and not getattr(self, "_speech_frozen", False)
+                        and not getattr(self, "talking", False)
+                        and not bool(getattr(self, "_pending_timeout_tokens", None))
                     ):
                         asyncio.create_task(self._resume_task())
                     sender = asyncio.create_task(self._send_loop(ws))
@@ -567,6 +598,7 @@ Core operating principles:
                 continue
             is_final = bool(ev.get("final"))
             onset_t = ev.get("t")
+            poll_gen = self._gen
             self._audio_feed_busy = getattr(self, "_audio_feed_busy", 0) + 1
             self._audio_gate.clear()
             try:
@@ -580,6 +612,10 @@ Core operating principles:
             finally:
                 self._audio_feed_busy = max(0, getattr(self, "_audio_feed_busy", 1) - 1)
                 self._try_release_audio_gate()
+            # Discard stale classification from a superseded/cancelled task so it NEVER poisons
+            # the replacement task's `_audio_stopped` or history state!
+            if self._gen != poll_gen or self.closed:
+                return None
             cls = turn_v.interruption_kind
             if is_final:
                 self.history_store.add(
@@ -657,16 +693,19 @@ Core operating principles:
         into: dict | None = None,
     ) -> list[dict]:
         """One visual-planning look (single unified capture — zero duplicate screenshots)."""
+        think_gen = self._gen
         if self._audio_stopped and not self.continuous:
             return [{"type": "done", "outcome": "stopped", "say": "Stopped"}]
         while not self._audio_gate.is_set():
             await self._audio_gate.wait()
-        if self._audio_stopped and not self.continuous:
+        if self._gen != think_gen or (self._audio_stopped and not self.continuous):
             return [{"type": "done", "outcome": "stopped", "say": "Stopped"}]
         self.looks += 1
         self.seen_news = self.news
         # Capture ONCE at full planning resolution (1280px) instead of taking a 768px shot + a second 1280px shot.
         obs = dict(obs) if obs else await self._observe_safely(shot_px=int(self.rt.get("plan_shot_px", 1280)), quality=0.65)
+        if self._gen != think_gen or self.closed:
+            return [{"type": "done", "outcome": "stopped", "say": "Stopped"}]
         if obs.get("observe_failed"):
             self._consec_obs_fails = getattr(self, "_consec_obs_fails", 0) + 1
             if self._consec_obs_fails >= 2:
@@ -676,6 +715,8 @@ Core operating principles:
         self._consec_obs_fails = 0
         shot = obs.get("screenshot")
         aud_res = await self._poll_audio()
+        if self._gen != think_gen or self.closed:
+            return [{"type": "done", "outcome": "stopped", "say": "Stopped"}]
         if (aud_res == "stop" or self._audio_stopped) and not self.continuous:
             return [{"type": "done", "outcome": "stopped", "say": "Stopped"}]
         now_m = time.monotonic()
@@ -714,6 +755,7 @@ Core operating principles:
                 extra_blocks.append(ledger)
         extra_text = ("\n" + "\n".join(extra_blocks) + "\n") if extra_blocks else ""
         scaled, again = places.scaled(self.precise.spec), self._in_a_rut()
+        spatial_rut = self._in_spatial_rut(obs)
         past = "".join(f"- {p['request']} -> {'; '.join(p['steps'][-6:])} -> {p['result']}\n" for p in self.past[-3:])
         text = (
             (f"Recent completed tasks (for follow-up context):\n{past}" if past else "")
@@ -725,6 +767,11 @@ Core operating principles:
             + ("\n".join(self.notes[-24:]) or "(none)")
             + (f"\n(The last action repeated {again} times with the same outcome; change strategy if not making progress.)" if again else "")
             + (
+                "\n(You clicked near the same coordinates 3+ times in a row on this window without advancing; carefully re-check the exact button coordinates or inspect slightly above/below.)"
+                if spatial_rut
+                else ""
+            )
+            + (
                 f"\nIn-flight actions completing shortly: {json.dumps([places.as_told(x, self.shot, self.precise.spec) for x in coming], ensure_ascii=False)[:600]}\nProvide the subsequent actions."
                 if coming
                 else ""
@@ -732,7 +779,7 @@ Core operating principles:
             + (
                 f"\nActive local controller/reflex: {self.hands_free.do}\nReport: {self.hands_free.report()}\nIt is still running."
                 + (
-                    ' If the controller is running normally without errors, reply [{"type": "wait", "ms": 4000}] to preserve state (do not replace during audio/listening/transition/first 18s with 0 actions, and do not kill it with a single key/click); only send {"type": "controller", "replace": true, "goal": "specific bug, live coordinates, and fix"} if stuck >20s on an active screen or firing erroneous bursts.\n'
+                    ' If the controller is running normally without errors, reply {"actions": [{"type": "wait", "ms": 4000}]} to preserve state (do not replace during audio/listening/transition/first 18s with 0 actions, and do not kill it with a single key/click); only send {"actions": [{"type": "controller", "replace": true, "goal": "specific bug, live coordinates, and fix"}]} if stuck >20s on an active screen or firing erroneous bursts.\n'
                     if isinstance(self.hands_free, VisionController)
                     else "\n"
                 )
@@ -756,25 +803,63 @@ Core operating principles:
             )
             + fmt_obs(obs, shot, limit_chars=int(self.rt.get("element_chars", 5000)), scaled=scaled)
         )
+        self.belief.update_screen(str(obs.get("app") or ""), str(obs.get("window") or ""))
         parting, self.parting = self.parting if shot else None, None
-        hard = self.think or (self.precise.spec.get("think_extra") and (again or self._repeats() > 2))
+        hard = self.think or (self.precise.spec.get("think_extra") and (again or spatial_rut or self._repeats() > 2))
         self.think = False  # one-shot deeper thinking so a single turn never slows all remaining turns
         act_kwargs: dict = {"before": parting[1]["image"] if parting else None}
         if extra_images:
             act_kwargs["extra_images"] = extra_images
         if hard:
             act_kwargs.update(max_tokens=2600, effort=self.rt.get("think_effort", "low"), late_s=6.5)
+
+        prompt_sys = self._drive_prompt()
+        prompt_user = places.reword(text, self.precise.spec, places.CARRY)
+        img_main = shot["image"] if shot else None
+        real_llm_act = isinstance(self.precise, LLM) and getattr(self.precise.act, "__func__", None) is LLM.act
+
+        # Opt-in Append-Only Shared KV-Cache (disabled by default; strictly reset across tasks).
+        use_kv = (
+            real_llm_act
+            and into is None
+            and bool(self.rt.get("shared_kv", False))
+            and not _uses_responses_api(self.precise.spec)
+            and not self.continuous
+        )
+        # Keep image order consistent with prompt text: when a parting frame is described ("image 1 is
+        # last frame before reflex stopped, image 2 is current screen"), keep [before, img_main];
+        # otherwise keep img_main first so SharedKVWindow ALWAYS preserves the current screen.
+        before_img = act_kwargs.get("before")
+        if before_img and img_main:
+            kv_imgs = [before_img, img_main]
+        else:
+            kv_imgs = [x for x in (img_main, before_img, *(extra_images or ())) if x]
+        if use_kv:
+            if self._kv_window is None or self._kv_window.system_prompt != prompt_sys:
+                self._kv_window = SharedKVWindow(prompt_sys)
+            max_kv_imgs = max(1, int(getattr(self._kv_window, "max_live_images", 2)))
+            if before_img and img_main and max_kv_imgs >= 2 and extra_images:
+                prompt_user += "\n(Note: extra onset attachments omitted to keep before + current screen.)"
+            elif len(kv_imgs) > max_kv_imgs and extra_images:
+                kept_extra = max(0, max_kv_imgs - (1 if img_main else 0) - (1 if before_img else 0))
+                prompt_user += f"\n(Note: only the current screen and the {kept_extra} most recent attachment(s) are attached.)"
+            act_kwargs["messages_override"] = self._kv_window.build_messages(prompt_user, kv_imgs)
+
         r = await self.line.during(
             self.precise.spec["base_url"],
             self.precise.act(
-                self._drive_prompt(),
-                places.reword(text, self.precise.spec, places.CARRY),
-                shot["image"] if shot else None,
+                prompt_sys,
+                prompt_user,
+                img_main,
                 **act_kwargs,
             ),
             self.precise.stuck,
             patient_s=14 if hard else 9,
         )
+        if self._gen != think_gen or self.closed:
+            return [{"type": "done", "outcome": "stopped", "say": "Stopped"}]
+        if use_kv and self._kv_window is not None and isinstance(r, dict) and not self._audio_stopped:
+            self._kv_window.commit_turn(prompt_user, kv_imgs, r)
         if into is None:
             self.obs, self.shot = obs, shot
         else:
@@ -822,6 +907,18 @@ Core operating principles:
         last, n = self.notes[-1] if self.notes else "", self._repeats()
         return n if n > 1 and any(x in last for x in ("Minimal visual change", "screen did not change", "no effect", "Button still held")) else 0
 
+    def _in_spatial_rut(self, obs: dict) -> bool:
+        """True if the last 3 non-wait actions clicked within 16 px of each other on the same window."""
+        if len(self._recent_clicks) < 3:
+            return False
+        app = str((obs or {}).get("app") or "")
+        win = str((obs or {}).get("window") or "")
+        tail = self._recent_clicks[-3:]
+        if any(a != app or w != win for a, w, _, _ in tail):
+            return False
+        x0, y0 = tail[0][2], tail[0][3]
+        return all(abs(x - x0) <= 16.0 and abs(y - y0) <= 16.0 for _, _, x, y in tail[1:])
+
     def _repeats(self) -> int:
         n = 0
         while n < len(self.notes) and self.notes[-1 - n] == self.notes[-1]:
@@ -833,9 +930,10 @@ Core operating principles:
         if self.stirs:
             return await self._think(goal, obs=initial_obs)
         rect = self._win_rect()
-        look = asyncio.create_task(self._think(goal, obs=initial_obs))
-        at_look = await self._grid(240, rect)
+        look: asyncio.Task | None = None
         try:
+            look = asyncio.create_task(self._think(goal, obs=initial_obs))
+            at_look = await self._grid(240, rect)
             t0, last, changed, first = time.perf_counter(), at_look, 0.0, 0.0
             moves = grids = 0
             while at_look and time.perf_counter() - t0 < 2.2:
@@ -860,7 +958,8 @@ Core operating principles:
             self.stirs = grids >= 4 and moves >= grids * 0.5
             return await look
         except asyncio.CancelledError:
-            look.cancel()
+            if look is not None:
+                look.cancel()
             raise
 
     def _answered_late(self, after: float) -> None:
@@ -978,7 +1077,14 @@ Core operating principles:
         out = str(act.get("outcome") or "").lower().strip()
         return out not in ("answered", "already_done", "stopped")
 
-    async def _drive(self, goal: str, turn0: int, first: list[dict] | None = None) -> tuple[str, bool]:
+    async def _drive(
+        self,
+        goal: str,
+        turn0: int,
+        first: list[dict] | None = None,
+        *,
+        expected_epoch: int | None = None,
+    ) -> tuple[str, bool]:
         dead: list[str] = []
         ahead, self.ahead = self.ahead, None
         idle, seen, t0, then, doubt = 0, {}, time.perf_counter(), first, ""
@@ -989,6 +1095,24 @@ Core operating principles:
         self._audio_stopped = False
         self._audio_redirect = False
         gen0 = self._gen
+        prev_steps = list(self.belief.steps_done) if self.steps else []
+        if expected_epoch is None:
+            expected_epoch = getattr(self, "_expected_drive_epoch", None)
+            self._expected_drive_epoch = None
+        if expected_epoch is not None:
+            if not self.arbiter.valid("s2_planner", expected_epoch):
+                return "Stopped", False
+            drive_epoch = expected_epoch
+        else:
+            drive_epoch = self.belief.start_task(goal, owner="s2_planner")
+            if prev_steps:
+                self.belief.steps_done = prev_steps
+            self.arbiter.acquire("s2_planner", epoch=drive_epoch, force=True)
+        self._active_lease = ("s2_planner", drive_epoch)
+        self._recent_clicks.clear()
+        if self._kv_window is not None:
+            self._kv_window.reset()
+        self._streamed_first = None
         watch: asyncio.Task | None = None
         if self.audio_feed:
             watch = asyncio.create_task(self._audio_watch_loop())
@@ -1001,10 +1125,13 @@ Core operating principles:
             ahead = None
         try:
           for look in range(int(self.rt.get("max_looks", 1500))):
-            if self._gen != gen0 or (turn0 and self.turn != turn0):
+            if self._gen != gen0 or (turn0 and self.turn != turn0) or not self.arbiter.valid("s2_planner", drive_epoch):
                 return "Stopped", False
-            if await self._poll_audio() == "stop" or self._audio_stopped:
-                if self.held:
+            aud_top = await self._poll_audio()
+            if self._gen != gen0 or (turn0 and self.turn != turn0) or not self.arbiter.valid("s2_planner", drive_epoch):
+                return "Stopped", False
+            if aud_top == "stop" or self._audio_stopped:
+                if self.held and self.arbiter.valid("s2_planner", drive_epoch):
                     await self.hands.act({"op": "release"})
                     self.held = None
                 if not self.continuous:
@@ -1128,8 +1255,10 @@ Core operating principles:
                     return "Stopped", False
                 kind = act.get("type")
                 aud = await self._poll_audio()
+                if self._gen != gen0 or (turn0 and self.turn != turn0) or not self.arbiter.valid("s2_planner", drive_epoch):
+                    return "Stopped", False
                 if aud == "stop" or self._audio_stopped:
-                    if self.held:
+                    if self.held and self.arbiter.valid("s2_planner", drive_epoch):
                         await self.hands.act({"op": "release"})
                         self.held = None
                     if not self.continuous:
@@ -1145,14 +1274,16 @@ Core operating principles:
                     self.notes.append("(Previous action changed the screen; inspect updated state before continuing)")
                     break
                 if kind in ("reflex", "repeat"):
-                    did, then = await self._reflex(goal, act)
+                    did, then = await self._reflex(goal, act, origin_gen=gen0, origin_lease=("s2_planner", drive_epoch))
                     if did:
                         idle = 0
                     break
                 if kind == "controller":
                     if n > 0 and changed_in_batch:
                         await asyncio.sleep(0.45)
-                    did, then = await self._run_controller(goal, act)
+                        if self._gen != gen0 or not self.arbiter.valid("s2_planner", drive_epoch):
+                            return "Stopped", False
+                    did, then = await self._run_controller(goal, act, origin_gen=gen0, origin_lease=("s2_planner", drive_epoch))
                     if did:
                         idle = 0
                     break
@@ -1230,7 +1361,23 @@ Core operating principles:
                     if kind in ("solve", "recall"):
                         idle = max(0.0, idle - 0.5)
                 t_act_start = self.clock.now()
+                if not self.arbiter.valid("s2_planner", drive_epoch):
+                    return "Stopped", False
                 label, note, bad = await self._drive_act(act)
+                # Abort immediately if superseded/cancelled during `_drive_act` so an obsolete Task A
+                # NEVER pollutes Task B's `self.unmet`, `self.belief`, `self.notes`, or `_recent_clicks`!
+                if self._gen != gen0 or (turn0 and self.turn != turn0) or not self.arbiter.valid("s2_planner", drive_epoch):
+                    return "Stopped", False
+                if kind == "click" and act.get("x") is not None and act.get("y") is not None:
+                    self._recent_clicks.append(
+                        (str((self.obs or {}).get("app") or ""), str((self.obs or {}).get("window") or ""), float(act["x"]), float(act["y"]))
+                    )
+                    if len(self._recent_clicks) > 6:
+                        self._recent_clicks = self._recent_clicks[-6:]
+                elif kind != "wait":
+                    self._recent_clicks.clear()
+                if not bad and label and kind != "wait":
+                    self.belief.record_step(label)
                 self.telemetry.record_action(
                     ActionTiming(
                         turn=self.looks,
@@ -1397,18 +1544,36 @@ Core operating principles:
                 self.next_look = None
           return "Step limit reached without completion", False
         finally:
+            if self._streamed_first is not None:
+                self._streamed_first[2].cancel()
+                self._streamed_first = None
+            if self._active_lease == ("s2_planner", drive_epoch):
+                self._active_lease = None
+            self.arbiter.release("s2_planner", epoch=drive_epoch)
             if watch is not None:
                 watch.cancel()
                 await asyncio.gather(watch, return_exceptions=True)
                 if self._audio_watch_task is watch:
                     self._audio_watch_task = None
 
-    async def _reflex(self, goal: str, act: dict) -> tuple[bool, list[dict] | None]:
+    async def _reflex(
+        self,
+        goal: str,
+        act: dict,
+        *,
+        origin_gen: int | None = None,
+        origin_lease: tuple[str, int] | None = None,
+    ) -> tuple[bool, list[dict] | None]:
         kind, then = act.get("type"), None
         if kind == "reflex" and not self.cfg["reflex"].get("model"):
             self.notes.append("reflex: disabled in current config; act directly")
             return False, None
         hand = (Repeat if kind == "repeat" else Reflex)(self, self.cfg["reflex"], lambda m: self.log("realtime: " + m))
+        if origin_gen is not None:
+            hand._origin_gen = origin_gen
+        if origin_lease is not None:
+            hand._origin_lease = origin_lease
+            hand._origin_epoch = origin_lease[1]
         try:
             if not act.get("do"):
                 raise ValueError("missing do field")
@@ -1488,7 +1653,54 @@ Core operating principles:
             self.notes.append(f"Reflex ({hand.do[:160]}): {hand.report()}. Stopped ({why}).")
         return hand.acts > 0, then
 
-    async def _run_controller(self, goal: str, act: dict) -> tuple[bool, list[dict] | None]:
+    def _controller_click_region(self, sx: float, sy: float) -> tuple[list[float], float, float, float, float]:
+        """Compute an explicit global sample rect for validating controller `start_click` at `(sx, sy)`."""
+        disp_known = False
+        d_ox, d_oy, d_w, d_h = 0.0, 0.0, 1280.0, 800.0
+        shot_box: tuple[float, float, float, float] | None = None
+        if self.shot:
+            k_pt = float(self.shot.get("pt_per_px") or 1.0)
+            s_ox = float(self.shot.get("origin_x") or 0.0)
+            s_oy = float(self.shot.get("origin_y") or 0.0)
+            s_w = float(self.shot.get("width") or 1280) * k_pt
+            s_h = float(self.shot.get("height") or 720) * k_pt
+            shot_box = (s_ox, s_oy, max(1.0, s_w), max(1.0, s_h))
+            has_disp_sz = self.shot.get("display_w") is not None and self.shot.get("display_h") is not None
+            d_w = float(self.shot.get("display_w") or s_w)
+            d_h = float(self.shot.get("display_h") or s_h)
+            if self.shot.get("disp_origin_x") is not None and self.shot.get("disp_origin_y") is not None:
+                d_ox = float(self.shot["disp_origin_x"])
+                d_oy = float(self.shot["disp_origin_y"])
+                disp_known = True
+            elif (not has_disp_sz) or (abs(s_w - d_w) < 2.0 and abs(s_h - d_h) < 2.0):
+                d_ox, d_oy = s_ox, s_oy
+                disp_known = True
+        win_rect = self._win_rect()
+        if win_rect and len(win_rect) == 4 and win_rect[2] > 0 and win_rect[3] > 0:
+            wx1, wy1 = float(win_rect[0]), float(win_rect[1])
+            wx2, wy2 = wx1 + float(win_rect[2]), wy1 + float(win_rect[3])
+            if disp_known:
+                wx1 = max(d_ox, wx1)
+                wy1 = max(d_oy, wy1)
+                wx2 = min(d_ox + d_w, wx2)
+                wy2 = min(d_oy + d_h, wy2)
+            if wx2 > wx1 and wy2 > wy1 and wx1 <= sx <= wx2 and wy1 <= sy <= wy2:
+                return [wx1, wy1, wx2 - wx1, wy2 - wy1], wx1, wy1, max(1.0, wx2 - wx1), max(1.0, wy2 - wy1)
+        if disp_known and d_ox <= sx <= d_ox + d_w and d_oy <= sy <= d_oy + d_h:
+            return [d_ox, d_oy, d_w, d_h], d_ox, d_oy, max(1.0, d_w), max(1.0, d_h)
+        if shot_box is not None and shot_box[0] <= sx <= shot_box[0] + shot_box[2] and shot_box[1] <= sy <= shot_box[1] + shot_box[3]:
+            return [shot_box[0], shot_box[1], shot_box[2], shot_box[3]], shot_box[0], shot_box[1], shot_box[2], shot_box[3]
+        rect = [sx - 160.0, sy - 160.0, 320.0, 320.0]
+        return rect, rect[0], rect[1], rect[2], rect[3]
+
+    async def _run_controller(
+        self,
+        goal: str,
+        act: dict,
+        *,
+        origin_gen: int | None = None,
+        origin_lease: tuple[str, int] | None = None,
+    ) -> tuple[bool, list[dict] | None]:
         """Run a sandboxed 30-60 Hz visual/audio reactive controller while Precise supervises."""
         if not self.system2_cfg.get("allow_controller", True):
             self.notes.append("controller: disabled in current config; use reflex or direct actions")
@@ -1560,16 +1772,22 @@ Core operating principles:
                     try:
                         s = await asyncio.wait_for(self.hands.call("/screenshot", {"max_width": 1280, "quality": 0.75}), 4)
                         if s.get("image"):
-                            b64_frames.append(s["image"])
+                            img_b64 = s["image"]
                             try:
                                 import cv2
                                 import numpy as np
 
-                                arr = cv2.imdecode(np.frombuffer(base64.b64decode(s["image"]), np.uint8), cv2.IMREAD_COLOR)
+                                arr = cv2.imdecode(np.frombuffer(base64.b64decode(img_b64), np.uint8), cv2.IMREAD_COLOR)
                                 if arr is not None:
-                                    rgb_frames.append(cv2.cvtColor(arr, cv2.COLOR_BGR2RGB))
+                                    rgb = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
+                                    rgb_frames.append(rgb)
+                                    ruled = code_brain.annotate_ruler(rgb)
+                                    ok_r, buf_r = cv2.imencode(".jpg", cv2.cvtColor(ruled, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 68])
+                                    if ok_r:
+                                        img_b64 = base64.b64encode(buf_r.tobytes()).decode("ascii")
                             except Exception:
                                 pass
+                            b64_frames.append(img_b64)
                     except Exception:
                         pass
                     if i == 0:
@@ -1585,8 +1803,60 @@ Core operating principles:
 
         total_acts = 0
         then: list[dict] | None = None
-        from .controller_worker import has_actuator_calls
+        from .controller_worker import has_actuator_calls, validate_controller_ast
 
+        # Reject malformed or API-hallucinated inline controller stubs from fast planner so
+        # `code_brain.generate_controller` always synthesizes against the real `io` API.
+        if explicit_code:
+            ast_err: str | None = None
+            try:
+                validate_controller_ast(explicit_code)
+            except (SyntaxError, ValueError) as exc:
+                ast_err = str(exc)
+            if ast_err is not None or not has_actuator_calls(explicit_code) or (
+                "io.frame(" not in explicit_code and "io.audio(" not in explicit_code and "io.recent_notes(" not in explicit_code
+            ):
+                self.log(f"realtime: discarding invalid inline controller stub ({ast_err or 'missing io loop'}); delegating to code_brain")
+                explicit_code = ""
+
+        prev_lease = self._active_lease if origin_lease is None else origin_lease
+        gen0 = self._gen if origin_gen is None else origin_gen
+        start_epoch = prev_lease[1] if prev_lease is not None else self.arbiter.epoch
+        if (
+            self._gen != gen0
+            or (self._audio_stopped and not self.continuous)
+            or (prev_lease is not None and not self.arbiter.valid(*prev_lease))
+            or (prev_lease is None and self.arbiter.epoch != start_epoch)
+        ):
+            return False, None
+        # Capture pre-synthesis baseline grid & foreground PID BEFORE controller code generation
+        # so any target/panel replacement occurring during synthesis is detected before `start_click`!
+        pre_synth_click: tuple[
+            float, float, list[float], tuple[bytes, int, int, tuple[float, float, float, float] | None] | None, int, tuple[float, float, float, float]
+        ] | None = None
+        init_sc = act.get("start_click")
+        if isinstance(init_sc, (list, tuple)) and len(init_sc) == 2:
+            try:
+                psx, psy = float(init_sc[0]), float(init_sc[1])
+                if self.shot and places.scaled(self.precise.spec):
+                    pt = places.to_pixels({"type": "click", "x": psx, "y": psy}, self.shot)
+                    psx, psy = float(pt["x"]), float(pt["y"])
+                pt_sc = self._point({"x": psx, "y": psy})
+                psx, psy = float(pt_sc["x"]), float(pt_sc["y"])
+                p_rect, p_rx, p_ry, p_rw, p_rh = self._controller_click_region(psx, psy)
+                p_grid = await self._grid_with_meta(48, p_rect)
+                p_pid = int((self.obs or {}).get("pid") or self.work_pid or 0)
+                if p_pid == 0:
+                    try:
+                        front_pre = await asyncio.wait_for(self.hands.call("/front"), 1.0)
+                        if isinstance(front_pre, dict) and front_pre.get("pid"):
+                            p_pid = int(front_pre["pid"])
+                    except Exception:
+                        p_pid = 0
+                pre_synth_click = (psx, psy, p_rect, p_grid, p_pid, (p_rx, p_ry, p_rw, p_rh))
+            except Exception:
+                pre_synth_click = None
+        start_click_done = False
         for repair_try in range(3):
             code = explicit_code if (repair_try == 0 and explicit_code) else ""
             if not code:
@@ -1594,15 +1864,14 @@ Core operating principles:
                 wait_live = bool(repair_try == 0 and not has_start_click and not act.get("replace"))
                 b64_frames, diag, aud_sum = await _capture_context(wait_live=wait_live)
                 await self.hands.status("thinking", "Synthesizing real-time vision controller...", self.steps)
-                effort = (self.system2_cfg.get("extra") or {}).get("reasoning_effort", "low")
+                effort = str((self.system2_cfg.get("extra") or {}).get("reasoning_effort") or "").strip()
                 use_prior = bool(repair_try > 0 or act.get("replace"))
                 gen_goal = ctrl_goal
                 if repair_try == 0 and has_start_click:
                     gen_goal = (
                         ctrl_goal
                         + "\nNOTE: The system will automatically click Start right after your controller launches. "
-                        "Do NOT click Start inside control(io), begin monitoring audio immediately from t=0, "
-                        "and do NOT advance level via io.ask_vlm during the first 14 seconds."
+                        "Do NOT click Start inside control(io); begin observing frames and audio immediately."
                     )
                 code, status = await code_brain.generate_controller(
                     self.code_brain,
@@ -1614,6 +1883,16 @@ Core operating principles:
                     prior_code=self.last_ctrl_code if use_prior else "",
                     effort=effort,
                 )
+                # Verify originating task ownership AFTER synthesis awaits so a cancelled Task A
+                # can NEVER steal Task B's desktop lease!
+                if (
+                    self._gen != gen0
+                    or (self._audio_stopped and not self.continuous)
+                    or (prev_lease is not None and not self.arbiter.valid(*prev_lease))
+                    or (prev_lease is None and self.arbiter.epoch != start_epoch)
+                ):
+                    self.log("realtime: discarded stale controller synthesis after task preempt/replacement")
+                    return total_acts > 0, None
                 self.log(f"realtime: code_brain controller gen (try {repair_try + 1}) -> {status}")
                 if not code:
                     self.notes.append(f"controller synthesis failed ({status}); use reflex or direct actions")
@@ -1635,6 +1914,20 @@ Core operating principles:
                         (cdir / f"ctrl_{self._ctrl_seq:03d}.py").write_text(f"# goal: {ctrl_goal}\n\n{code}\n", encoding="utf-8")
                     except Exception:
                         pass
+            # Enforce exact originating epoch on controller acquisition (NEVER steal a newer epoch!).
+            if (
+                self._gen != gen0
+                or (self._audio_stopped and not self.continuous)
+                or (prev_lease is not None and not self.arbiter.valid(*prev_lease))
+                or self.arbiter.epoch != start_epoch
+            ):
+                return total_acts > 0, None
+            ctrl_epoch = self.arbiter.acquire("s0_controller", epoch=start_epoch, force=True)
+            if ctrl_epoch is None:
+                return total_acts > 0, None
+            ctrl_lease = ("s0_controller", ctrl_epoch)
+            start_click = act.get("start_click") if not start_click_done else None
+            has_start_click_try = isinstance(start_click, (list, tuple)) and len(start_click) == 2
             try:
                 ctrl = VisionController(
                     self,
@@ -1643,13 +1936,20 @@ Core operating principles:
                     shared_frames_path=getattr(self.hands, "shared_frames_path", None),
                     audio_feed_path=str(self.audio_feed.path) if self.audio_feed and self.audio_feed.refresh_enabled() else None,
                     task_context=(self.request + "\n" + ctrl_goal)[:500],
+                    lease=ctrl_lease,
+                    start_armed=(not has_start_click_try),
                     log=lambda m: self.log("realtime: " + m),
                 )
             except Exception as exc:
+                self.arbiter.release("s0_controller", epoch=ctrl_epoch)
                 self.last_ctrl_feedback = f"AST validation error: {exc}"
                 if repair_try == 0 and not explicit_code:
+                    if prev_lease is not None and self._gen == gen0 and self.arbiter.epoch == start_epoch:
+                        self.arbiter.acquire(prev_lease[0], epoch=prev_lease[1], force=True)
                     continue
                 self.notes.append(f"controller validation failed ({exc}); use reflex or rewrite")
+                if prev_lease is not None and self._gen == gen0 and self.arbiter.epoch == start_epoch:
+                    self.arbiter.acquire(prev_lease[0], epoch=prev_lease[1], force=True)
                 return total_acts > 0, None
             # Capability-based default-deny across the entire screen (no arbitrary y cutoff):
             # protect every interactive control unless explicitly listed in allow_controls.
@@ -1668,25 +1968,151 @@ Core operating principles:
             why = "controller finished"
             crashed_fast = False
             try:
-                start_click = act.get("start_click") if repair_try == 0 else None
-                if isinstance(start_click, (list, tuple)) and len(start_click) == 2:
+                if has_start_click_try:
                     try:
-                        await asyncio.sleep(0.25)
-                        sx, sy = float(start_click[0]), float(start_click[1])
-                        if self.shot and places.scaled(self.precise.spec):
-                            pt = places.to_pixels({"type": "click", "x": sx, "y": sy}, self.shot)
-                            sx, sy = float(pt["x"]), float(pt["y"])
-                        pt_sc = self._point({"x": sx, "y": sy})
-                        sx, sy = float(pt_sc["x"]), float(pt_sc["y"])
-                        if hit := ctrl._is_off_limits(sx, sy):
-                            self.log(f"realtime: start_click blocked by off_limits ({hit})")
+                        if pre_synth_click is not None:
+                            sx, sy, sample_rect, pre_res, expected_pid, (rx, ry, rw, rh) = pre_synth_click
                         else:
-                            await self.hands.act({"op": "click", "x": sx, "y": sy})
-                            self.steps.append(f"Click Start ({sx:.0f},{sy:.0f}) with zero-latency controller")
+                            sx, sy = float(start_click[0]), float(start_click[1])
+                            if self.shot and places.scaled(self.precise.spec):
+                                pt = places.to_pixels({"type": "click", "x": sx, "y": sy}, self.shot)
+                                sx, sy = float(pt["x"]), float(pt["y"])
+                            pt_sc = self._point({"x": sx, "y": sy})
+                            sx, sy = float(pt_sc["x"]), float(pt_sc["y"])
+                            sample_rect, rx, ry, rw, rh = self._controller_click_region(sx, sy)
+                            pre_res = await self._grid_with_meta(48, sample_rect)
+                            expected_pid = int((self.obs or {}).get("pid") or self.work_pid or 0)
+                            if expected_pid == 0:
+                                try:
+                                    front_pre = await asyncio.wait_for(self.hands.call("/front"), 1.0)
+                                    if isinstance(front_pre, dict) and front_pre.get("pid"):
+                                        expected_pid = int(front_pre["pid"])
+                                except Exception:
+                                    expected_pid = 0
+                        await asyncio.sleep(0.25)
+                        while not self._audio_gate.is_set():
+                            await self._audio_gate.wait()
+                        aud_now = await self._poll_audio()
+                        now_res = await self._grid_with_meta(48, sample_rect)
+                        # Require a valid non-zero baseline PID matching live `/front` PID (fail CLOSED if
+                        # baseline or live PID is missing, zero, mismatched, or `/front` times out!).
+                        pid_ok = False
+                        if expected_pid != 0:
+                            try:
+                                front_now = await asyncio.wait_for(self.hands.call("/front"), 1.0)
+                                if isinstance(front_now, dict) and int(front_now.get("pid") or 0) == expected_pid:
+                                    pid_ok = True
+                            except Exception:
+                                pid_ok = False
+                        # Fail closed on PID switch, out-of-region target, display switch, missing/mismatched/
+                        # row-truncated grids, global scene cut, OR localized target replacement (including during synthesis)!
+                        scene_ok = False
+                        if pid_ok and pre_res is not None and now_res is not None:
+                            pre_grid, pre_cols, pre_rows, pre_rect = pre_res
+                            now_grid, now_cols, now_rows, now_rect = now_res
+                            rect_match = True
+                            if pre_rect is not None and now_rect is not None:
+                                rect_match = all(abs(a - b) < 2.0 for a, b in zip(pre_rect, now_rect))
+                                if rect_match:
+                                    rx, ry, rw, rh = pre_rect[0], pre_rect[1], max(1.0, pre_rect[2]), max(1.0, pre_rect[3])
+                            elif pre_rect is not None or now_rect is not None:
+                                ar = pre_rect or now_rect
+                                rx, ry, rw, rh = ar[0], ar[1], max(1.0, ar[2]), max(1.0, ar[3])
+                            target_in_region = rect_match and (rx <= sx <= rx + rw) and (ry <= sy <= ry + rh)
+                            cols = 48
+                            exp_rows_round = max(1, round(cols * rh / max(1.0, rw)))
+                            exp_rows_trunc = max(4, int(cols * rh / max(1.0, rw)))
+                            valid_row_counts = {exp_rows_round, exp_rows_trunc}
+                            if not target_in_region:
+                                dims_valid = False
+                            elif pre_rows > 0 or now_rows > 0:
+                                declared_rows = pre_rows if pre_rows > 0 else now_rows
+                                rows = declared_rows
+                                dims_valid = (
+                                    pre_cols == cols
+                                    and now_cols == cols
+                                    and (pre_rows <= 0 or pre_rows == declared_rows)
+                                    and (now_rows <= 0 or now_rows == declared_rows)
+                                    and declared_rows in valid_row_counts
+                                    and len(pre_grid) == cols * declared_rows
+                                    and len(now_grid) == cols * declared_rows
+                                )
+                            else:
+                                rows = exp_rows_round
+                                dims_valid = (
+                                    pre_cols == cols
+                                    and now_cols == cols
+                                    and len(pre_grid) == len(now_grid)
+                                    and (len(pre_grid) // cols) in valid_row_counts
+                                    and len(pre_grid) == cols * (len(pre_grid) // cols)
+                                )
+                                if dims_valid:
+                                    rows = len(pre_grid) // cols
+                            if dims_valid:
+                                global_ok = (self._moved(pre_grid, now_grid, 24) / max(1, len(pre_grid))) < 0.25
+                                gx = max(0, min(cols - 1, int(round((sx - rx) / max(1.0, rw) * (cols - 1)))))
+                                gy = max(0, min(rows - 1, int(round((sy - ry) / max(1.0, rh) * (rows - 1)))))
+                                loc_diff = 0
+                                loc_tot = 0
+                                for yy in range(max(0, gy - 2), min(rows, gy + 3)):
+                                    base = yy * cols
+                                    for xx in range(max(0, gx - 2), min(cols, gx + 3)):
+                                        loc_tot += 1
+                                        if abs(pre_grid[base + xx] - now_grid[base + xx]) > 24:
+                                            loc_diff += 1
+                                local_ok = loc_tot > 0 and (loc_diff / loc_tot) < 0.25
+                                scene_ok = global_ok and local_ok
+                        can_start_click = (
+                            self._audio_gate.is_set()
+                            and not ctrl._stop.is_set()
+                            and not work.done()
+                            and self._gen == gen0
+                            and aud_now not in ("stop", "redirect")
+                            and not self._audio_redirect
+                            and not (self._audio_stopped and not self.continuous)
+                            and self.arbiter.valid(*ctrl_lease)
+                            and scene_ok
+                        )
+                        if can_start_click:
+                            if hit := ctrl._is_off_limits(sx, sy):
+                                self.log(f"realtime: start_click blocked by off_limits ({hit}); stopping controller")
+                                ctrl.stop()
+                                work.cancel()
+                                return total_acts > 0, None
+                            elif (
+                                self._audio_gate.is_set()
+                                and not ctrl._stop.is_set()
+                                and not self._audio_redirect
+                                and self._gen == gen0
+                                and self.arbiter.valid(*ctrl_lease)
+                            ):
+                                r_start = await self.hands.act({"op": "click", "x": sx, "y": sy})
+                                if not isinstance(r_start, dict) or not r_start.get("ok"):
+                                    self.log(f"realtime: start_click rejected ({r_start}); stopping controller")
+                                    ctrl.stop()
+                                    work.cancel()
+                                    return total_acts > 0, None
+                                start_click_done = True
+                                self.steps.append(f"Click Start ({sx:.0f},{sy:.0f}) with zero-latency controller")
+                                ctrl.arm()
+                            else:
+                                ctrl.stop()
+                                work.cancel()
+                                return total_acts > 0, None
+                        else:
+                            self.log("realtime: aborted controller because start_click validation failed (replaced, gated, stale, redirected, or preempted)")
+                            ctrl.stop()
+                            work.cancel()
+                            return total_acts > 0, None
                     except asyncio.CancelledError:
+                        ctrl.stop()
+                        work.cancel()
                         raise
                     except Exception as exc:
-                        self.log(f"realtime: start_click failed: {exc}")
+                        self.log(f"realtime: start_click failed ({exc}); stopping controller")
+                        ctrl.stop()
+                        work.cancel()
+                        return total_acts > 0, None
                 while not work.done():
                     until = time.perf_counter() + float(self.cfg["reflex"].get("check_s", 4))
                     while not work.done() and not self.recheck and time.perf_counter() < until:
@@ -1711,7 +2137,7 @@ Core operating principles:
                     wants_replace = bool(nxt.get("replace")) or bool(nxt.get("code")) or str(nxt.get("goal") or "").lstrip().upper().startswith("REPLACE")
                     if nxt.get("type") == "controller" and not wants_replace:
                         continue
-                    if acts and all(x.get("type") == "wait" for x in acts):
+                    if not acts or all(x.get("type") == "wait" for x in acts):
                         continue
                     why = "switched strategy"
                     if acts:
@@ -1740,16 +2166,27 @@ Core operating principles:
                     and (time.perf_counter() - t_start) < 6.0
                 )
             if crashed_fast:
+                # Restore originating planner lease BEFORE repair re-synthesis so post-synthesis
+                # ownership verification succeeds cleanly without dropping ownership!
+                if self._gen != gen0 or not self.arbiter.valid(*ctrl_lease):
+                    return total_acts > 0, None
+                if prev_lease is not None:
+                    self.arbiter.acquire(prev_lease[0], epoch=prev_lease[1], force=True)
                 self.log("realtime: controller crashed quickly, auto-regenerating with traceback")
                 continue
             break
+        if prev_lease is not None and self._gen == gen0 and self.arbiter.epoch == start_epoch and not (self._audio_stopped and not self.continuous):
+            self.arbiter.acquire(prev_lease[0], epoch=prev_lease[1], force=True)
         return total_acts > 0, then
 
     # -- helpers --------------------------------------------------------
 
     async def _follow_front(self) -> None:
+        gen0 = self._gen
         try:
             r = await asyncio.wait_for(self.hands.call("/front"), 1.5)
+            if self._gen != gen0 or self.closed:
+                return
             if r.get("pid") and r.get("pid") != self.own_pid:
                 self.work_pid = int(r["pid"])
         except Exception:  # noqa: BLE001
@@ -1781,15 +2218,32 @@ Core operating principles:
         self.done_n = self.ask_n
         self.response_active = False
         self.ask_after_done = False
+        self._pending_asks.clear()
+        self._resp_turns.clear()
+        self._resp_gens.clear()
+        self._active_resp_owner = None
 
     async def _resume_task(self) -> None:
-        gen0 = self._gen
+        gen0, turn0 = self._gen, self.turn
         await asyncio.sleep(0.2)
-        if not self.task_open or self._audio_stopped or self._gen != gen0:
+        def _speech_pending() -> bool:
+            return (
+                self._pending_speech_classify > 0
+                or getattr(self, "_speech_frozen", False)
+                or getattr(self, "talking", False)
+                or bool(getattr(self, "_pending_timeout_tokens", None))
+                or (self.respond_task is not None and not self.respond_task.done())
+            )
+
+        if not self.task_open or self._audio_stopped or self._gen != gen0 or self.turn != turn0 or self.closed or _speech_pending():
             return
         done = "; ".join(self.steps) or "none yet"
-        self.log(f"realtime: resuming {self.request!r} after reconnect ({len(self.steps)} step(s) done)")
-        await self.hands.status("thinking", "Reconnected, continuing...", self.steps)
+        req_snap = self.request
+        steps_snap = list(self.steps)
+        self.log(f"realtime: resuming {req_snap!r} after reconnect ({len(steps_snap)} step(s) done)")
+        await self.hands.status("thinking", "Reconnected, continuing...", steps_snap)
+        if not self.task_open or self._audio_stopped or self._gen != gen0 or self.turn != turn0 or self.closed or _speech_pending():
+            return
         self._emit_ws(
             _ev(
                 "conversation.item.create",
@@ -1799,20 +2253,35 @@ Core operating principles:
                     "content": [
                         {
                             "type": "input_text",
-                            "text": f"(Connection restored. Request: {self.request}. Done: {done}. Inspect latest screen and continue.)",
+                            "text": f"(Connection restored. Request: {req_snap}. Done: {done}. Inspect latest screen and continue.)",
                         }
                     ],
                 },
             )
         )
-        await self._observe()
-        if not self.task_open or self._audio_stopped or self._gen != gen0:
+        await self._observe(expected_gen=gen0, expected_turn=turn0)
+        if not self.task_open or self._audio_stopped or self._gen != gen0 or self.turn != turn0 or self.closed or _speech_pending():
             return
         self._ask()
+
+    def _is_same_task_yield(self, gen0: int) -> bool:
+        """True if current generation is `gen0` or a `user_input` yield descended from `gen0` (never a newer task)."""
+        if self._gen == gen0:
+            return True
+        cur_root = self._yield_lineage.get(self._gen)
+        if cur_root is None:
+            return False
+        orig_root = self._yield_lineage.get(gen0, gen0)
+        return cur_root == orig_root
 
     def user_input(self, kind: str) -> None:
         """Yield immediately when the user touches mouse or keyboard; halt ONLY on deliberate manual takeover."""
         if not self.task_open or not self.t_first_action:
+            return
+        if self._routing_gen == self._gen:
+            return
+        # Never let casual pointer drift interrupt a pending spoken STOP/intent classification!
+        if kind == "move" and (self._pending_speech_classify > 0 or getattr(self, "_speech_frozen", False)):
             return
         if time.perf_counter() - self.t_task < 1.5:
             return
@@ -1837,10 +2306,15 @@ Core operating principles:
             return
         self.yielding = True
         self.log(f"realtime: user input ({kind}), yielding")
+        prev_gen = self._gen
+        root_gen = self._yield_lineage.get(prev_gen, prev_gen)
         self.turn += 1
         self._preclassified, self._preclassified_text, self._turn_final = None, "", None
         self.untold = None
         self.interrupt()
+        self._yield_lineage[self._gen] = root_gen
+        if len(self._yield_lineage) > 64:
+            self._yield_lineage = {self._gen: root_gen}
         self._audio_gate.set()
         self.yielding = True
         asyncio.create_task(self.hands.status("listening", "Yielding to your input...", self.steps))
@@ -1887,21 +2361,35 @@ Core operating principles:
         return True
 
     async def _resume_after_user(self, turn: int, since: float) -> None:
+        gen0 = self._gen
         try:
-            while time.perf_counter() < self.user_quiet_at:
-                if self.turn != turn:
+            # Wait for BOTH user quiet window AND any active/pending spoken STOP classification
+            # (including an ongoing partial utterance waiting for its timeout!) so scroll/click/key
+            # yields never resume Task A before a spoken STOP finishes classifying!
+            while (
+                time.perf_counter() < self.user_quiet_at
+                or self._pending_speech_classify > 0
+                or getattr(self, "_speech_frozen", False)
+                or getattr(self, "talking", False)
+                or int(getattr(self, "_partial_speech_gen", -1)) >= 0
+                or bool(getattr(self, "_pending_timeout_tokens", None))
+                or (self.respond_task is not None and not self.respond_task.done())
+            ):
+                if self.turn != turn or self._gen != gen0 or not self.task_open or self._audio_stopped or self.closed:
                     return
                 if self._deliberate_user_input and time.perf_counter() - since > 20:
                     self.task_open = False
                     await self.hands.status("stopped", "Paused for manual control", self.steps)
                     return
                 await asyncio.sleep(0.15)
-            if self.turn != turn or not self.task_open:
+            if self.turn != turn or self._gen != gen0 or not self.task_open or self._audio_stopped or self.closed:
                 return
             self._deliberate_user_input = False
             self.log("realtime: user is done, carrying on")
             self.notes.append("(User finished manual input; inspect latest screen and continue.)")
             await self.hands.status("thinking", "Continuing...", self.steps)
+            if self.turn != turn or self._gen != gen0 or not self.task_open or self.closed:
+                return
             self._emit_ws(
                 _ev(
                     "conversation.item.create",
@@ -1912,7 +2400,9 @@ Core operating principles:
                     },
                 )
             )
-            await self._observe()
+            await self._observe(expected_gen=gen0, expected_turn=turn)
+            if self.turn != turn or self._gen != gen0 or not self.task_open or self.closed:
+                return
             await self._go_on()
         except asyncio.CancelledError:
             raise
@@ -1963,6 +2453,10 @@ Core operating principles:
         self._user_takeover_times.clear()
         self._pending_onset_images.clear()
         self.history_store.entries.clear()
+        self._recent_clicks.clear()
+        if self._kv_window is not None:
+            self._kv_window.reset()
+        self.belief.finish("reset")
         if self.audio_feed is not None:
             try:
                 self.audio_feed.clear()
@@ -1994,7 +2488,15 @@ Core operating principles:
         self.t_served = time.perf_counter()
         if my_gen != self._gen:
             return
-        r = await self.hands.act(op)
+        s1_epoch = self.arbiter.acquire("s1_fast")
+        if s1_epoch is None:
+            return
+        try:
+            if my_gen != self._gen or not self.arbiter.valid("s1_fast", s1_epoch):
+                return
+            r = await self.hands.act(op)
+        finally:
+            self.arbiter.release("s1_fast", epoch=s1_epoch)
         ok = bool(r.get("ok"))
         self.t_last_act = time.perf_counter()
         if ok and op.get("op") == "open" and r.get("pid"):
@@ -2102,19 +2604,61 @@ Core operating principles:
 
         asyncio.create_task(check())
 
+    def _retire_active_task(self) -> None:
+        """Retire superseded task state so neither pointer drift nor reconnect can revive it."""
+        self.task_open = False
+        self.request = ""
+        self.steps = []
+        self.notes = []
+        self.set_aside = None
+        self.t_first_action = 0.0
+        self.t_task = 0.0
+        self._routing_gen = None
+        self._yield_lineage.clear()
+        if hasattr(self, "_clear_midtask_queue"):
+            self._clear_midtask_queue()
+
     def submit(self, text: str) -> None:
         """Submit a typed or push-to-talk request through generation-locked semantic routing -> vision driver."""
         self.log(f"realtime: submit {text!r}")
         if why := config.why_off(self.cfg, "tasks"):
             asyncio.create_task(self.hands.status("error", why, []))
             return
-        self._gen += 1
+        # Immediately interrupt and retire any superseded Task A so neither user pointer drift,
+        # reconnect resume, nor a late WebSocket response can ever revive Task A while B routes!
+        self.interrupt()
+        self._retire_active_task()
         gen = self._gen
-        if self._route_task and not self._route_task.done():
-            self._route_task.cancel()
+        self._routing_gen = gen
         self._route_task = asyncio.create_task(self._route_and_submit(text, time.perf_counter(), gen))
 
     async def _route_and_submit(
+        self,
+        text: str,
+        t: float,
+        gen: int | None = None,
+        *,
+        expected_listen_epoch: int | None = None,
+        expected_listen_was_on: bool = False,
+    ) -> None:
+        if gen is None:
+            self._gen += 1
+            gen = self._gen
+        if gen == self._gen:
+            self._routing_gen = gen
+        try:
+            await self._route_and_submit_inner(
+                text,
+                t,
+                gen,
+                expected_listen_epoch=expected_listen_epoch,
+                expected_listen_was_on=expected_listen_was_on,
+            )
+        finally:
+            if self._routing_gen == gen:
+                self._routing_gen = None
+
+    async def _route_and_submit_inner(
         self,
         text: str,
         t: float,
@@ -2189,14 +2733,22 @@ Core operating principles:
                 spec_obs = None
                 self.interrupt()
                 gen = self._gen
-                r = await self.hands.act({"op": "open", "app": route.prefetch_app})
-                if gen != self._gen or _route_retired():
-                    return
-                if r.get("ok"):
-                    if r.get("pid"):
-                        self.work_pid = int(r["pid"])
-                    self.log(f"realtime: semantic prefetch open {route.prefetch_app!r}")
-                    await asyncio.sleep(0.15)
+                pf_epoch = self.arbiter.acquire("s1_fast")
+                if pf_epoch is not None:
+                    try:
+                        if gen == self._gen and not _route_retired() and self.arbiter.valid("s1_fast", pf_epoch):
+                            r = await self.hands.act({"op": "open", "app": route.prefetch_app})
+                        else:
+                            r = {}
+                    finally:
+                        self.arbiter.release("s1_fast", epoch=pf_epoch)
+                    if gen != self._gen or _route_retired():
+                        return
+                    if r.get("ok"):
+                        if r.get("pid"):
+                            self.work_pid = int(r["pid"])
+                        self.log(f"realtime: semantic prefetch open {route.prefetch_app!r}")
+                        await asyncio.sleep(0.15)
         if gen != self._gen or _route_retired():
             if spec_obs:
                 spec_obs.cancel()
@@ -2236,15 +2788,22 @@ Core operating principles:
         if cut:
             self._gen += 1
             gen = self._gen
-            verdict = await self.semantic_gate.classify_turn(
-                said,
-                active_task=str(cut),
-                recent_tasks=past,
-                last_spoken=self._recent_last_said(),
-                awaiting_answer=self.asked,
-                **({"last_reply": self.last_said} if "classify_turn" not in self.semantic_gate.__dict__ else {}),
-            )
-            if gen != self._gen or self._audio_stopped:
+            self._pending_speech_classify += 1
+            try:
+                verdict = await self.semantic_gate.classify_turn(
+                    said,
+                    active_task=str(cut),
+                    recent_tasks=past,
+                    last_spoken=self._recent_last_said(),
+                    awaiting_answer=self.asked,
+                    **({"last_reply": self.last_said} if "classify_turn" not in self.semantic_gate.__dict__ else {}),
+                )
+            finally:
+                self._pending_speech_classify = max(0, self._pending_speech_classify - 1)
+            yield_only_bump = (gen != self._gen) and self._is_same_task_yield(gen)
+            if self._audio_stopped:
+                return
+            if gen != self._gen and not yield_only_bump:
                 return
             if verdict.uncertain or verdict.intent == "UNCERTAIN":
                 self.log(f"realtime: PTT uncertain {said!r}; pausing safely")
@@ -2256,10 +2815,14 @@ Core operating principles:
                 self.halt()
                 await self.hands.status("stopped", "Stopped", self.steps)
                 return
+            if gen != self._gen:
+                return
             if verdict.legacy_kind == "chat":
                 self.exec_task = asyncio.create_task(self._go_on_or_rest())
                 return
             self.said = said
+            if verdict.intent == "SWITCH":
+                self._retire_active_task()
             new_goal = said if verdict.intent == "SWITCH" else self._cut_into(cut, said)
             await self._submit_text(new_goal, t0, said, by_voice=True, expected_gen=gen)
             return
@@ -2353,14 +2916,22 @@ Core operating principles:
                 spec_obs = None
                 self.interrupt()
                 gen = self._gen
-                r = await self.hands.act({"op": "open", "app": route.prefetch_app})
-                if gen != self._gen:
-                    return
-                if r.get("ok"):
-                    if r.get("pid"):
-                        self.work_pid = int(r["pid"])
-                    self.log(f"realtime: PTT semantic prefetch open {route.prefetch_app!r}")
-                    await asyncio.sleep(0.15)
+                pf_epoch = self.arbiter.acquire("s1_fast")
+                if pf_epoch is not None:
+                    try:
+                        if gen == self._gen and self.arbiter.valid("s1_fast", pf_epoch):
+                            r = await self.hands.act({"op": "open", "app": route.prefetch_app})
+                        else:
+                            r = {}
+                    finally:
+                        self.arbiter.release("s1_fast", epoch=pf_epoch)
+                    if gen != self._gen:
+                        return
+                    if r.get("ok"):
+                        if r.get("pid"):
+                            self.work_pid = int(r["pid"])
+                        self.log(f"realtime: PTT semantic prefetch open {route.prefetch_app!r}")
+                        await asyncio.sleep(0.15)
         pre_obs = None
         if spec_obs is not None:
             try:
@@ -2392,7 +2963,15 @@ Core operating principles:
         self._preclassified, self._preclassified_text, self._turn_final = None, "", None
         self.task_open, self.set_aside, self.untold = False, None, None
         self._late_check_pending.clear()
+        self.arbiter.preempt("user_halt")
+        self.belief.finish("Stopped")
+        if self._kv_window is not None:
+            self._kv_window.reset()
+        if self._streamed_first is not None:
+            self._streamed_first[2].cancel()
+            self._streamed_first = None
         self.interrupt()
+        self._yield_lineage.clear()
         self._audio_gate.set()
         if self.ws is not None and not getattr(self.ws, "_is_noop", False):
             self._emit_ws(_ev("input_audio_buffer.clear"))
@@ -2412,6 +2991,7 @@ Core operating principles:
         expected_gen: int | None = None,
         expected_listen_epoch: int | None = None,
         expected_listen_was_on: bool = False,
+        carry_steps: list[str] | None = None,
         carry_notes: list[str] | None = None,
         carry_memo: str = "",
         carry_risky: bool = False,
@@ -2437,13 +3017,14 @@ Core operating principles:
         self._preclassified, self._preclassified_text, self._turn_final = None, "", None
         self.untold = None
         self.interrupt()
+        self._yield_lineage.clear()
         self._audio_gate.set()
         my_gen = self._gen
         self._audio_stopped = False
         self.t_halt = 0.0
         self.set_aside = None
         self._trim()
-        self.steps, self.t_first_action = [], 0.0
+        self.steps, self.t_first_action = list(carry_steps or []), 0.0
         self.notes, self.did_risky, self.resumes, self.gain, self.looks, self.memo, self.think, self.going = (
             list(carry_notes or []), bool(carry_risky), 0, [1.0, 1.0], 0, str(carry_memo or ""), False, None
         )
@@ -2459,6 +3040,9 @@ Core operating principles:
         self.work_pid, self.last_point, self.held, self.parting = 0, None, None, None
         self._user_takeover_times.clear()
         self._deliberate_user_input = False
+        self._recent_clicks.clear()
+        if self._kv_window is not None:
+            self._kv_window.reset()
         if initial_obs and initial_obs.get("screenshot"):
             self._put_obs(initial_obs)
             if initial_obs.get("pid"):
@@ -2499,9 +3083,31 @@ Core operating principles:
 
     # -- voice output ---------------------------------------------------
 
+    async def _set_speaking_serialized(self, active: bool, expected_seq: int) -> None:
+        if not hasattr(self.hands, "set_speaking"):
+            return
+        async with self._speaking_lock:
+            if expected_seq != self._speak_seq:
+                return
+            if active and not self._speaking_reported:
+                self._speaking_reported = True
+                await self.hands.set_speaking(True)
+            elif not active and self._speaking_reported:
+                self._speaking_reported = False
+                await self.hands.set_speaking(False)
+
     def hush(self) -> None:
+        was_speaking = bool(self.speaking or self._speaking_reported or (self.voice and self.voice.returncode is None))
+        self._speak_seq += 1
+        my_seq = self._speak_seq
+        self.speaking = False
         if self.voice and self.voice.returncode is None:
             self.voice.terminate()
+        if was_speaking and hasattr(self.hands, "set_speaking"):
+            try:
+                asyncio.get_running_loop().create_task(self._set_speaking_serialized(False, my_seq))
+            except RuntimeError:
+                pass
 
     async def speak(self, text: str) -> None:
         if not self.rt.get("speak", True) or not text.strip():
@@ -2509,21 +3115,46 @@ Core operating principles:
         clean = aloud(strip_emoji(text))
         if not clean:
             return
-        self.hush()
+        # Cancel any prior utterance without emitting an out-of-order set_speaking(False) before True.
+        if self.voice and self.voice.returncode is None:
+            self.voice.terminate()
+        self._speak_seq += 1
+        my_seq = self._speak_seq
         self.last_said = clean
         self.speaking = True
+        proc = None
         try:
-            self.voice = await asyncio.create_subprocess_exec(
+            await self._set_speaking_serialized(True, my_seq)
+            if my_seq != self._speak_seq:
+                return
+            proc = await asyncio.create_subprocess_exec(
                 "/usr/bin/say", "-v", self.rt.get("voice", "Tingting"), "-r", str(self.rt.get("rate", 240)), "--", clean[:400]
             )
-            await self.voice.wait()
-            if not self.rt.get("barge_in", True):
+            if my_seq != self._speak_seq or self.closed:
+                if proc.returncode is None:
+                    proc.terminate()
+                return
+            self.voice = proc
+            await proc.wait()
+            if my_seq == self._speak_seq and not self.rt.get("barge_in", True):
                 await asyncio.sleep(0.20)
         finally:
-            self.speaking = False
-            self.last_said_at = time.perf_counter()
-            if not self.rt.get("barge_in", True):
-                self._emit_ws(_ev("input_audio_buffer.clear"))
+            if proc is not None and proc.returncode is None:
+                proc.terminate()
+            if my_seq == self._speak_seq:
+                self.speaking = False
+                self.last_said_at = time.perf_counter()
+                if self._speaking_reported and hasattr(self.hands, "set_speaking"):
+                    try:
+                        await asyncio.shield(self._set_speaking_serialized(False, my_seq))
+                    except asyncio.CancelledError:
+                        try:
+                            asyncio.get_running_loop().create_task(self._set_speaking_serialized(False, my_seq))
+                        except RuntimeError:
+                            pass
+                        raise
+                if not self.rt.get("barge_in", True):
+                    self._emit_ws(_ev("input_audio_buffer.clear"))
 
     # -- realtime protocol events --------------------------------------
 
@@ -2591,6 +3222,8 @@ Core operating principles:
         self._edit_ledger = FieldEditLedger()
         self._unmet_counts = {}
         self._verified_appends = {}
+        if self._kv_window is not None:
+            self._kv_window.reset()
         self._focus_slot, self._focus_gen = ("init", 0), 0
         self._last_type_target = None
         self.work_pid, self.last_point, self.held, self.parting = int(self.obs.get("pid") or 0), None, None, None
@@ -2621,28 +3254,49 @@ Core operating principles:
         elif kind == "response.created":
             self.response_active = True
             self.text = ""
+            # Attribute each `response.created` strictly in FIFO order to the originating `_ask()`
+            # so a delayed Task A response can NEVER inherit Task B's generation/turn!
+            if self._pending_asks:
+                c_turn, c_gen = self._pending_asks.popleft()
+            else:
+                c_turn, c_gen = self.asked_turn, self.asked_gen
+            self._active_resp_owner = (c_turn, c_gen)
             rid = (e.get("response") or {}).get("id")
             if rid:
-                self._resp_turns[str(rid)] = self.asked_turn
+                self._resp_turns[str(rid)] = c_turn
+                self._resp_gens[str(rid)] = c_gen
                 if len(self._resp_turns) > 64:
                     for old_k in list(self._resp_turns)[:32]:
                         self._resp_turns.pop(old_k, None)
+                        self._resp_gens.pop(old_k, None)
         elif kind == "response.output_text.delta":
             self.text += e.get("delta", "")
         elif kind == "response.done":
             r = e.get("response") or {}
             rid = r.get("id")
-            resp_turn = self._resp_turns.pop(str(rid), self.asked_turn) if rid else self.asked_turn
+            active_owner = self._active_resp_owner
+            self._active_resp_owner = None
+            if rid and str(rid) in self._resp_turns:
+                resp_turn = self._resp_turns.pop(str(rid))
+                resp_gen = self._resp_gens.pop(str(rid), self.asked_gen)
+            elif active_owner is not None:
+                resp_turn, resp_gen = active_owner
+            elif self._pending_asks:
+                resp_turn, resp_gen = self._pending_asks.popleft()
+            else:
+                resp_turn, resp_gen = self.asked_turn, self.asked_gen
             self.response_active = False
-            if resp_turn == self.asked_turn:
+            if resp_turn == self.asked_turn and resp_gen == self.asked_gen:
                 self.done_n = self.ask_n
             if self.ask_after_done:
                 self.ask_after_done = False
                 for o in r.get("output") or []:
                     if o.get("type") == "function_call":
                         self._output(o["call_id"], "Not executed (request re-sent). Inspect latest screen and decide again.")
-                cur_turn = self.turn
-                asyncio.get_running_loop().call_later(0.2, lambda t=cur_turn: self._ask() if self.turn == t else None)
+                cur_turn, cur_gen = self.turn, self._gen
+                asyncio.get_running_loop().call_later(
+                    0.2, lambda t=cur_turn, g=cur_gen: self._ask() if (self.turn == t and self._gen == g) else None
+                )
                 return
             u = r.get("usage") or {}
             self.in_tokens = int(u.get("input_tokens") or 0) or self.in_tokens
@@ -2651,17 +3305,20 @@ Core operating principles:
                 f"realtime: response {r.get('status')} in {(time.perf_counter() - self.t_ask) * 1000:.0f} ms, "
                 f"{len(calls)} call(s), in {u.get('input_tokens')} tok"
             )
-            ours = self.retry_turn == self.turn and resp_turn == self.turn - 1
+            ours = self.retry_turn == self.turn and resp_turn == self.turn - 1 and (resp_gen == self._gen or resp_gen < 0)
             if ours and r.get("status") == "completed":
                 self.retry_turn = -1
                 self.asked_turn = self.turn
+                self.asked_gen = self._gen
                 resp_turn = self.turn
-            if r.get("status") != "completed" or resp_turn != self.turn or (self._audio_stopped and not self.continuous):
+                resp_gen = self._gen
+            gen_mismatch = resp_gen >= 0 and resp_gen != self._gen
+            if r.get("status") != "completed" or resp_turn != self.turn or gen_mismatch or (self._audio_stopped and not self.continuous):
                 if calls:
                     why = "Cancelled due to slow response; inspect latest screen and retry" if ours else "Interrupted by user; not executed"
                     for c in calls:
                         self._output(c["call_id"], why)
-                if r.get("status") in ("failed", "incomplete") and self.asked_turn == self.turn:
+                if r.get("status") in ("failed", "incomplete") and self.asked_turn == self.turn and (self.asked_gen < 0 or self.asked_gen == self._gen):
                     limited = "rate_limit" in json.dumps(r.get("status_details") or {})
                     if limited:
                         self._trim_now()
@@ -2669,7 +3326,7 @@ Core operating principles:
                     if self.failed_once < tries:
                         self.failed_once += 1
                         await asyncio.sleep((3.0 * self.failed_once) if limited else 0.5)
-                        if self.asked_turn == self.turn:
+                        if self.asked_turn == self.turn and (self.asked_gen < 0 or self.asked_gen == self._gen):
                             self._ask()
                     else:
                         self.failed_once = 0
@@ -2688,6 +3345,8 @@ Core operating principles:
         elif kind == "error":
             err = e.get("error") or {}
             if "active response in progress" in str(err.get("message", "")):
+                if self._pending_asks:
+                    self._pending_asks.pop()
                 self.ask_after_done = True
                 return
             if err.get("code") not in ("response_cancel_not_active",):
@@ -2700,13 +3359,26 @@ Core operating principles:
             _ev("conversation.item.create", item={"type": "function_call_output", "call_id": call_id, "output": result})
         )
 
-    async def _observe(self, fresh_s: float = 0.0) -> None:
+    async def _observe(
+        self,
+        fresh_s: float = 0.0,
+        *,
+        expected_gen: int | None = None,
+        expected_turn: int | None = None,
+    ) -> None:
+        gen0 = self._gen if expected_gen is None else expected_gen
+        turn0 = self.turn if expected_turn is None else expected_turn
+        if self._gen != gen0 or self.turn != turn0 or self.closed:
+            return
         if fresh_s and self.obs_item and time.perf_counter() - self.obs_at < fresh_s and self.obs_at > self.t_last_act:
             return
         try:
             obs = await self._observe_safely()
         except Exception as exc:  # noqa: BLE001
             self.log(f"realtime: observe failed: {exc}")
+            return
+        # Never let a delayed/cancelled observation from Task A overwrite Task B's live obs/PID!
+        if self._gen != gen0 or self.turn != turn0 or self.closed:
             return
         self._put_obs(obs)
 
@@ -2744,7 +3416,14 @@ Core operating principles:
         every = float(self.rt.get("stream_s", 1.5))
         while not self.closed:
             await asyncio.sleep(every)
-            busy = (self.exec_task and not self.exec_task.done()) or self.response_active or self.speaking
+            busy = (
+                self.task_open
+                or (self.exec_task and not self.exec_task.done())
+                or (self._route_task and not self._route_task.done())
+                or (self._active_think_task and not self._active_think_task.done())
+                or self.response_active
+                or self.speaking
+            )
             active = self.listening or time.perf_counter() - self.t_active < float(self.rt.get("stream_idle_s", 60))
             if (
                 self.ws is not None
@@ -2757,13 +3436,21 @@ Core operating principles:
                 continue
             if self.ws is None or busy or not active or time.perf_counter() - self.obs_at < every:
                 continue
+            gen0, turn0 = self._gen, self.turn
             try:
                 obs = await self.hands.observe(
                     screenshot=True, front_only=True, max_width=int(self.rt.get("shot_px", 768)), quality=0.5
                 )
             except Exception:  # noqa: BLE001
                 continue
-            if (self.exec_task and not self.exec_task.done()) or self.response_active:
+            still_busy = (
+                self.task_open
+                or (self.exec_task and not self.exec_task.done())
+                or (self._route_task and not self._route_task.done())
+                or (self._active_think_task and not self._active_think_task.done())
+                or self.response_active
+            )
+            if self._gen != gen0 or self.turn != turn0 or self.closed or still_busy:
                 continue
             if self._sig(obs) != self.obs_sig:
                 self._put_obs(obs)
@@ -2897,35 +3584,39 @@ Core operating principles:
             )
             route = None
             recheck_n = 0
-            while True:
-                if use_unified and recheck_n == 0:
-                    tr = await self._classify_and_route_utterance(
-                        said,
-                        active_task="",
-                        recent_tasks=past,
-                        partial_hint=str(getattr(self, "so_far", "") or ""),
-                        awaiting_answer=asked,
-                        front_app=str(self.obs.get("app") or ""),
-                    )
-                    verdict, route = tr.verdict, tr.route
-                else:
-                    verdict = await self._classify_utterance(
-                        said,
-                        active_task=active_str,
-                        recent_tasks=past,
-                        partial_hint=str(getattr(self, "so_far", "") or ""),
-                        awaiting_answer=asked,
-                    )
-                if self._gen != gen_start or getattr(self, "_listen_epoch", 0) != listen_epoch_start:
-                    return
-                # If a final or revised transcript arrived while classification was in flight, re-classify it!
-                latest = self._latest_turn_transcript()
-                if latest and bare_alnum(latest) != bare_alnum(said) and recheck_n < 2:
-                    said = latest
-                    route = None
-                    recheck_n += 1
-                    continue
-                break
+            self._pending_speech_classify += 1
+            try:
+                while True:
+                    if use_unified and recheck_n == 0:
+                        tr = await self._classify_and_route_utterance(
+                            said,
+                            active_task="",
+                            recent_tasks=past,
+                            partial_hint=str(getattr(self, "so_far", "") or ""),
+                            awaiting_answer=asked,
+                            front_app=str(self.obs.get("app") or ""),
+                        )
+                        verdict, route = tr.verdict, tr.route
+                    else:
+                        verdict = await self._classify_utterance(
+                            said,
+                            active_task=active_str,
+                            recent_tasks=past,
+                            partial_hint=str(getattr(self, "so_far", "") or ""),
+                            awaiting_answer=asked,
+                        )
+                    if self._gen != gen_start or getattr(self, "_listen_epoch", 0) != listen_epoch_start:
+                        return
+                    # If a final or revised transcript arrived while classification was in flight, re-classify it!
+                    latest = self._latest_turn_transcript()
+                    if latest and bare_alnum(latest) != bare_alnum(said) and recheck_n < 2:
+                        said = latest
+                        route = None
+                        recheck_n += 1
+                        continue
+                    break
+            finally:
+                self._pending_speech_classify = max(0, self._pending_speech_classify - 1)
             self._preclassified = (self.turn, verdict)
             self._preclassified_text = bare_alnum(said)
             if verdict.intent == "STOP" and verdict.addressed:
@@ -3006,14 +3697,22 @@ Core operating principles:
                         if self.obs.get("pid"):
                             self.work_pid = int(self.obs["pid"])
                     else:
-                        r = await self.hands.act({"op": "open", "app": route.prefetch_app})
-                        if self._gen != gen_start or getattr(self, "_listen_epoch", 0) != listen_epoch_start:
-                            return
-                        if r.get("ok"):
-                            if r.get("pid"):
-                                self.work_pid = int(r["pid"])
-                            self.log(f"realtime: voice semantic prefetch open {route.prefetch_app!r} (pid={self.work_pid})")
-                            self.obs_at = 0.0  # force fresh screenshot of opened app
+                        pf_epoch = self.arbiter.acquire("s1_fast")
+                        if pf_epoch is not None:
+                            try:
+                                if self._gen == gen_start and getattr(self, "_listen_epoch", 0) == listen_epoch_start and self.arbiter.valid("s1_fast", pf_epoch):
+                                    r = await self.hands.act({"op": "open", "app": route.prefetch_app})
+                                else:
+                                    r = {}
+                            finally:
+                                self.arbiter.release("s1_fast", epoch=pf_epoch)
+                            if self._gen != gen_start or getattr(self, "_listen_epoch", 0) != listen_epoch_start:
+                                return
+                            if r.get("ok"):
+                                if r.get("pid"):
+                                    self.work_pid = int(r["pid"])
+                                self.log(f"realtime: voice semantic prefetch open {route.prefetch_app!r} (pid={self.work_pid})")
+                                self.obs_at = 0.0  # force fresh screenshot of opened app
             if obs_task:
                 try:
                     await obs_task
@@ -3078,26 +3777,32 @@ Core operating principles:
             self.exec_task = asyncio.create_task(self._take_over(self.request))
 
     async def _ask_when_free(self) -> None:
+        gen0, turn0 = self._gen, self.turn
         for _ in range(40):
+            if self._gen != gen0 or self.turn != turn0 or self.closed:
+                return
             if self.done_n >= self.ask_n:
                 break
             await asyncio.sleep(0.1)
+        if self._gen != gen0 or self.turn != turn0 or self.closed:
+            return
         self._ask()
 
     def _ask(self, retry: bool = True) -> None:
         self.t_active = time.perf_counter()
         self.obs_consumed = True
         self.asked_turn = self.turn
+        self.asked_gen = self._gen
         self.t_ask = time.perf_counter()
         self.ask_n += 1
-        n, turn = self.ask_n, self.turn
+        n, turn, gen = self.ask_n, self.turn, self._gen
 
         async def watchdog() -> None:
             limit, waited = float(self.rt.get("response_timeout_s", 8)), 0.0
-            while waited < limit and self.ask_n == n and self.turn == turn and self.done_n < n:
+            while waited < limit and self.ask_n == n and self.turn == turn and self._gen == gen and self.done_n < n:
                 await asyncio.sleep(0.25)
                 waited += 0.25
-                if self.done_n >= n or self.turn != turn:
+                if self.done_n >= n or self.turn != turn or self._gen != gen:
                     return
                 if (
                     waited >= 4
@@ -3114,7 +3819,7 @@ Core operating principles:
                     self.ahead = ahead
                     self.exec_task = asyncio.create_task(self._take_over(self.request))
                     return
-            if self.ask_n == n and self.turn == turn and self.done_n < n:
+            if self.ask_n == n and self.turn == turn and self._gen == gen and self.done_n < n:
                 if not retry:
                     self.turn += 1
                     self.outbox.put_nowait(_ev("response.cancel"))
@@ -3133,6 +3838,9 @@ Core operating principles:
                     self._ask(retry=False)
 
         asyncio.create_task(self.line.during(self.rt["url"], watchdog(), late_s=3, patient_s=7))
+        self._pending_asks.append((turn, gen))
+        if len(self._pending_asks) > 64:
+            self._pending_asks.popleft()
         self.outbox.put_nowait(_ev("response.create"))
 
     # -- realtime tool execution ----------------------------------------
@@ -3228,6 +3936,7 @@ Core operating principles:
             or (self._turn_final is not None and self._turn_final[0] == self.turn and self._preclassified_text != cur_norm)
         )
         if need_recheck:
+            recheck_gen, recheck_turn = self._gen, self.turn
             try:
                 past = "\n".join(f"- User: {p['request']} -> {p['result']}" for p in self.past[-3:])
                 active = str((self.set_aside or {}).get("request") or self.request)
@@ -3237,6 +3946,8 @@ Core operating principles:
                     recent_tasks=past,
                     awaiting_answer=self.asked,
                 )
+                if self._gen != recheck_gen or self.turn != recheck_turn or self.closed:
+                    return False, False
                 self._preclassified = (self.turn, tv)
                 self._preclassified_text = cur_norm
             except Exception:
@@ -3252,9 +3963,24 @@ Core operating principles:
 
     async def _execute(self, calls: list[dict], text: str) -> None:
         answered: set[str] = set()
+        gen0 = self._gen
         turn0 = self.turn
+        lease0 = self._active_lease
+
+        def _stale() -> bool:
+            return self._gen != gen0 or self.turn != turn0 or self.closed
+
+        def _abort_unanswered() -> None:
+            for c in calls:
+                if c["call_id"] not in answered:
+                    self._output(c["call_id"], "Interrupted by user; not executed")
+                    answered.add(c["call_id"])
+
         try:
             rev_stop, rev_chat = await self._recheck_turn_revision()
+            if _stale():
+                _abort_unanswered()
+                return
             if rev_stop:
                 self.log(f"realtime: revised transcript STOP {self.said[:60]!r}; halting before dispatch")
                 for c in calls:
@@ -3263,7 +3989,13 @@ Core operating principles:
                 self.halt()
                 await self.hands.status("stopped", "Stopped", self.steps)
                 return
-            if rev_chat or ((calls or text) and await self._overheard()):
+            overheard = False
+            if not rev_chat and (calls or text):
+                overheard = await self._overheard()
+                if _stale():
+                    _abort_unanswered()
+                    return
+            if rev_chat or overheard:
                 self.log(f"realtime: {self.said[:60]!r} not directed at Glide, ignored")
                 for c in calls:
                     self._output(c["call_id"], "Utterance was not directed at assistant; not executed")
@@ -3272,8 +4004,9 @@ Core operating principles:
                     self.ahead.cancel()
                     self.ahead = None
                 if not await self._pick_up():
-                    self.task_open = False
-                    await self.hands.status("idle", "Listening")
+                    if not _stale():
+                        self.task_open = False
+                        await self.hands.status("idle", "Listening")
                 return
             if calls or text:
                 self.t_served = time.perf_counter()
@@ -3284,6 +4017,8 @@ Core operating principles:
                 if text:
                     clean = strip_emoji(text).strip()
                     told_stop = await self._told_to_stop()
+                    if _stale():
+                        return
                     if self.set_aside and not told_stop:
                         # Limit the mid-task detour speech/done exemption STRICTLY to genuine QUESTION
                         # detours; bind cached QUESTION verdicts to the exact classified transcript so
@@ -3311,6 +4046,8 @@ Core operating principles:
                                         recent_tasks=past,
                                         awaiting_answer=self.asked,
                                     )
+                                    if _stale():
+                                        return
                                     self._preclassified = (self.turn, tv2)
                                     self._preclassified_text = cur_norm
                                     if tv2.intent == "STOP" and tv2.addressed:
@@ -3330,6 +4067,8 @@ Core operating principles:
                                     recent_tasks=past,
                                     awaiting_answer=self.asked,
                                 )
+                                if _stale():
+                                    return
                                 self._preclassified = (self.turn, tv)
                                 self._preclassified_text = cur_norm
                                 if tv.intent == "STOP" and tv.addressed:
@@ -3340,11 +4079,15 @@ Core operating principles:
                                 detour_q = tv.addressed and tv.intent == "QUESTION" and not tv.uncertain
                             except Exception:
                                 detour_q = False
+                        if _stale():
+                            return
                         self.task_open = False
                         self.asked = False
                         if detour_q:
                             self.log(f"realtime: detour answered {clean[:120]!r}")
                             await self.hands.status("done", clean, self.steps)
+                            if _stale():
+                                return
                             asyncio.create_task(self.speak(clean))
                         else:
                             self.log(f"realtime: suppressed unverified WS text reply ({clean[:80]!r}) during mid-task update; resuming task")
@@ -3373,10 +4116,14 @@ Core operating principles:
                                 ],
                                 max_tokens=40,
                             )
+                            if _stale():
+                                return
                             if isinstance(chk, dict) and "clarifying_question_only" in chk:
                                 pure_clarification = _strict_bool(chk["clarifying_question_only"], False)
                         except Exception:
                             pure_clarification = False
+                    if _stale():
+                        return
                     # Never accept a tool-less native text reply as task completion for an open task
                     # (including late-caption turns where `self.request` has not populated yet!).
                     if (
@@ -3395,6 +4142,8 @@ Core operating principles:
                     self.asked = pure_clarification
                     self.log(f"realtime: said {clean[:120]!r}")
                     await self.hands.status("done", clean, self.steps)
+                    if _stale():
+                        return
                     asyncio.create_task(self.speak(clean))
                     if told_stop:
                         self.set_aside = None
@@ -3403,13 +4152,16 @@ Core operating principles:
                 else:
                     self.task_open = False
                     if not await self._pick_up(self.said):
-                        await self.hands.status("idle", "Listening")
+                        if not _stale():
+                            await self.hands.status("idle", "Listening")
                 return
             cut, self.set_aside = bool(self.set_aside), None
             finished = again = None
             done_outcome = ""
             goal = self.request
             for c in calls:
+                if _stale():
+                    break
                 name = c.get("name", "")
                 try:
                     a = json.loads(c.get("arguments") or "{}")
@@ -3423,6 +4175,8 @@ Core operating principles:
                     continue
                 if name == "wait":
                     await asyncio.sleep(min(3000, int(a.get("ms", 400))) / 1000)
+                    if _stale():
+                        break
                     self._output(c["call_id"], "ok")
                     answered.add(c["call_id"])
                     continue
@@ -3444,7 +4198,13 @@ Core operating principles:
                     self.log("realtime: prevented parroting request")
                     break
                 irrev = _strict_bool(a.get("irreversible"), False)
+                if _stale():
+                    break
+                self._perform_origin = (gen0, lease0, turn0)
                 ok, note, dead = await self._perform(op, irrev)
+                if _stale():
+                    _abort_unanswered()
+                    return
                 self._output(c["call_id"], note)
                 answered.add(c["call_id"])
                 if op["op"] == "type":
@@ -3555,10 +4315,12 @@ Core operating principles:
                     break
             for c in calls:
                 if c["call_id"] not in answered:
-                    self._output(c["call_id"], "Previous step did not succeed; skipped")
+                    self._output(c["call_id"], "Interrupted by user; not executed" if _stale() else "Previous step did not succeed; skipped")
                     if c.get("name") == "done":
                         finished = None
                     answered.add(c["call_id"])
+            if _stale():
+                return
             if self._audio_stopped and not self.continuous:
                 return
             no_succeeded = not any("(failed:" not in s for s in self.steps)
@@ -3568,6 +4330,8 @@ Core operating principles:
                 and self._is_unbacked_claim({"type": "done", "outcome": done_outcome, "say": finished})
                 and not await self._told_to_stop()
             ):
+                if _stale():
+                    return
                 self.log(f"realtime: WS unbacked done ({finished[:60]!r}) with 0 succeeded steps, handing off to visual driver")
                 finished = None
             if (
@@ -3579,13 +4343,15 @@ Core operating principles:
                 and done_outcome != "stopped"
                 and not await self._told_to_stop()
             ):
+                if _stale():
+                    return
                 finished = None
-            if finished is None and self.turn == turn0:
-                await self._take_over(goal, again)
+            if _stale():
                 return
             if finished is None:
+                await self._take_over(goal, again)
                 return
-            await self._finish(finished, claimed_acted=(done_outcome == "acted"))
+            await self._finish(finished, claimed_acted=(done_outcome == "acted"), origin_gen=gen0, origin_turn=turn0)
         except asyncio.CancelledError:
             for c in calls:
                 if c["call_id"] not in answered:
@@ -3598,15 +4364,20 @@ Core operating principles:
             for c in calls:
                 if c["call_id"] not in answered:
                     self._output(c["call_id"], f"Error: {exc}"[:200])
-            await self.hands.status("error", f"Error: {exc}"[:80], self.steps)
+            if not _stale():
+                await self.hands.status("error", f"Error: {exc}"[:80], self.steps)
 
     async def _take_over(self, goal: str, first: list[dict] | None = None) -> None:
-        turn0, t0 = self.turn, time.perf_counter()
+        gen0, turn0, t0 = self._gen, self.turn, time.perf_counter()
         self.t_served = t0
         await self.hands.status("thinking", "Inspecting screen...", self.steps)
+        if self._gen != gen0 or self.turn != turn0 or self.closed:
+            return
         try:
             finished, seen_done = await self._drive(goal, turn0, first)
         except RuntimeError as exc:
+            if self._gen != gen0 or self.turn != turn0 or self.closed:
+                return
             self.log(f"realtime: drive failed: {exc}")
             self.task_open = False
             await self.hands.status(
@@ -3618,11 +4389,16 @@ Core operating principles:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
+            if self._gen != gen0 or self.turn != turn0 or self.closed:
+                return
             import traceback
 
             self.log("realtime: drive crashed: " + "".join(traceback.format_exception(exc))[-800:])
             self.task_open = False
             await self.hands.status("error", f"Error: {exc}"[:80], self.steps)
+            return
+        # Never let a cancelled/superseded Task A finalize Task B's belief, UI status, or history!
+        if self._gen != gen0 or self.turn != turn0 or self.closed:
             return
         if self._audio_stopped and not self.continuous:
             self.task_open = False
@@ -3639,9 +4415,23 @@ Core operating principles:
                 },
             )
         )
-        await self._finish(finished, seen_done)
+        await self._finish(finished, seen_done, origin_gen=gen0, origin_turn=turn0)
 
-    async def _finish(self, finished: str, seen_done: bool = False, *, claimed_acted: bool = False) -> None:
+    async def _finish(
+        self,
+        finished: str,
+        seen_done: bool = False,
+        *,
+        claimed_acted: bool = False,
+        origin_gen: int | None = None,
+        origin_turn: int | None = None,
+    ) -> None:
+        gen0 = self._gen if origin_gen is None else origin_gen
+        turn0 = self.turn if origin_turn is None else origin_turn
+        if self._gen != gen0 or self.turn != turn0 or self.closed:
+            return
+        req_snap = self.request
+        steps_snap = list(self.steps)
         self.task_open = False
         self.t_served = time.perf_counter()
         secs = self.t_served - self.t_stop
@@ -3654,26 +4444,50 @@ Core operating principles:
         ))
         self._last_drive_failed = False
         self.asked = (not failed_outcome) and finished.endswith(("?", "\uff1f"))
+        self.belief.finish(finished)
         if not failed_outcome:
-            self.past = (self.past + [{"request": self.request, "steps": list(self.steps), "result": finished}])[-6:]
-        self.log(f"realtime: {'failed' if failed_outcome else 'done'} in {secs:.1f} s, {len(self.steps)} step(s): {finished}")
-        await self.hands.status("error" if failed_outcome else "done", finished, self.steps)
+            self.past = (self.past + [{"request": req_snap, "steps": steps_snap, "result": finished}])[-6:]
+        self.log(f"realtime: {'failed' if failed_outcome else 'done'} in {secs:.1f} s, {len(steps_snap)} step(s): {finished}")
+        await self.hands.status("error" if failed_outcome else "done", finished, steps_snap)
+        # Re-check generation and turn after awaiting UI status so a cancelled/superseded Task A
+        # NEVER speaks over or spawns visual verification / repair drivers against Task B!
+        if self._gen != gen0 or self.turn != turn0 or self.closed:
+            return
         asyncio.create_task(self.speak(finished))
         if failed_outcome:
             return
-        only_keys = all(x.startswith("Key ") for x in self.steps)
-        all_failed = all("failed" in x for x in self.steps)
-        marks = any(x.startswith("Highlight ") for x in self.steps)
-        needs_check = (bool(self.steps) and not only_keys and not all_failed and not marks and not seen_done) or (
-            not self.steps and claimed_acted
+        only_keys = all(x.startswith("Key ") for x in steps_snap)
+        all_failed = all("failed" in x for x in steps_snap)
+        marks = any(x.startswith("Highlight ") for x in steps_snap)
+        needs_check = (bool(steps_snap) and not only_keys and not all_failed and not marks and not seen_done) or (
+            not steps_snap and claimed_acted
         )
         if needs_check and self.rt.get("verify", True):
-            asyncio.create_task(self._verify(self.request, list(self.steps), finished, self.turn))
+            asyncio.create_task(self._verify(req_snap, steps_snap, finished, turn0, gen0=gen0))
 
-    async def _verify_check(self, request: str, steps: list[str], claim: str) -> dict | None:
+    async def _verify_check(
+        self,
+        request: str,
+        steps: list[str],
+        claim: str,
+        *,
+        turn: int | None = None,
+        gen0: int | None = None,
+    ) -> dict | None:
         """Run one fast visual verification check and return parsed JSON verdict or None."""
+        def _stale_v() -> bool:
+            return (
+                self.closed
+                or (turn is not None and turn != self.turn)
+                or (gen0 is not None and gen0 != self._gen)
+            )
+
         try:
+            if _stale_v():
+                return None
             obs = await self.hands.observe(screenshot=True, front_only=True, max_width=1024, quality=0.6)
+            if _stale_v():
+                return None
             shot = obs.get("screenshot")
             if not shot:
                 return None
@@ -3695,36 +4509,47 @@ Core operating principles:
                     ],
                 }
             ]
+            if _stale_v():
+                return None
             try:
                 r = await checker.json(msgs, max_tokens=220)
             except Exception:  # noqa: BLE001
+                if _stale_v():
+                    return None
                 checker = self.checker
                 r = await checker.json(msgs, max_tokens=220)
+            if _stale_v():
+                return None
             self.log(f"realtime: verify {json.dumps(r, ensure_ascii=False)[:200]} ({checker.last_ms:.0f} ms)")
             return r
         except Exception as exc:  # noqa: BLE001
             self.log(f"realtime: verify failed: {exc}")
             return None
 
-    async def _verify(self, request: str, steps: list[str], claim: str, turn: int) -> None:
+    async def _verify(self, request: str, steps: list[str], claim: str, turn: int, gen0: int | None = None) -> None:
         """Fast post-completion visual verification (~0.9s with DeepSeek V4.1 Flash)."""
+        def _same_task() -> bool:
+            return (not self.closed) and turn == self.turn and (gen0 is None or self._gen == gen0)
+
         await asyncio.sleep(0.35)
-        if turn != self.turn:
+        if not _same_task():
             return
-        r = await self._verify_check(request, steps, claim)
-        if not r or turn != self.turn:
+        r = await self._verify_check(request, steps, claim, turn=turn, gen0=gen0)
+        if not r or not _same_task():
             return
-        if r.get("agree") is False and r.get("say") and turn == self.turn:
+        if r.get("agree") is False and r.get("say") and _same_task():
             say = str(r["say"])[:120]
             if not self.did_risky and self.resumes < 2 and self.rt.get("continue_after_check", True):
                 self.resumes += 1
                 self.task_open = True
                 await self.hands.status("thinking", "Incomplete; continuing...", steps)
+                if not _same_task():
+                    return
                 await self._observe()
-                if turn == self.turn:
+                if _same_task():
                     self.notes.append(f"(Visual verification found incomplete result: {say}. Inspect latest screen and finish.)")
                     await self._go_on()
                 return
             await self.hands.status("done", say, steps)
-            if self.rt.get("speak", True) and turn == self.turn:
+            if self.rt.get("speak", True) and _same_task():
                 asyncio.create_task(self.speak(aloud(say, most=60)))

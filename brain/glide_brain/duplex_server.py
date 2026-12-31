@@ -1916,11 +1916,20 @@ def _make_endpoint(
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Glide Synthesis Full-Duplex Realtime Server")
-    parser.add_argument("--conf", required=True, help="Path to glide.conf with provider credentials")
+    parser.add_argument("--backend", default="cascaded", choices=("cascaded", "minicpm"), help="cascaded or native single-model minicpm")
+    parser.add_argument("--conf", default="", help="Path to glide.conf with provider credentials")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=28765)
-    parser.add_argument("--model-name", default="glide-synthesis-duplex")
+    parser.add_argument("--model-name", default="glide-v3-minicpm-duplex")
     parser.add_argument("--api-key-env", default="DUPLEXCUA_MODEL_API_KEY")
+    parser.add_argument("--minicpm-url", default="wss://14.17.59.249:18455/v1/realtime")
+    parser.add_argument("--minicpm-model", default="minicpm-o5-5-realtime")
+    parser.add_argument("--minicpm-key-env", default="MINICPMO_API_KEY")
+    parser.add_argument("--minicpm-key-file", default="")
+    parser.add_argument("--minicpm-cert", default="")
+    parser.add_argument("--minicpm-lang", default="en", choices=("en", "zh"))
+    parser.add_argument("--minicpm-slices", type=int, default=1)
+    parser.add_argument("--no-audio", action="store_true", help="Disable MiniCPM TTS output audio generation")
     parser.add_argument("--planner-provider", default="local_nj")
     parser.add_argument("--planner-model", default="deepseek-v4.1-flash-1214")
     parser.add_argument("--planner-reasoning", default="low")
@@ -1940,6 +1949,95 @@ def main(argv: Sequence[str] | None = None) -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    if args.backend == "minicpm":
+        from . import config as glide_config
+        from .minicpm_duplex_bridge import MiniCPMDuplexBridgeSession
+
+        mc_key = os.environ.get(args.minicpm_key_env, "").strip()
+        if not mc_key and args.minicpm_key_file:
+            kf = Path(args.minicpm_key_file).expanduser()
+            if kf.is_file():
+                mc_key = kf.read_text(encoding="utf-8").strip()
+        kmap: dict[str, str] = {}
+        pmap: dict[str, dict[str, str]] = {}
+        if args.conf and Path(args.conf).is_file():
+            kmap, pmap = load_glide_conf(args.conf)
+            if not mc_key:
+                mc_key = kmap.get(args.minicpm_key_env, "").strip()
+        if not mc_key:
+            mc_key = glide_config.secret(args.minicpm_key_env) or ""
+        if not mc_key:
+            raise SystemExit(f"Missing MiniCPM API key ({args.minicpm_key_env})")
+        bridge_api_key = os.environ.get(args.api_key_env)
+
+        # Optional System 2 DeepSeek V4.1 Flash planner (when an OpenAI-compatible provider is in --conf)
+        s2_planner: OpenAIChatClient | None = None
+        llm_providers = {k: v for k, v in pmap.items() if k != "minicpm" and v.get("base_url", "").startswith("http")}
+        if llm_providers and args.planner_model:
+            p_prov = args.planner_provider if args.planner_provider in llm_providers else ("openai" if "openai" in llm_providers else next(iter(llm_providers)))
+            p_extra = {"reasoning_effort": args.planner_reasoning} if args.planner_reasoning else {}
+            s2_primary = _make_endpoint(p_prov, args.planner_model, kmap, llm_providers, p_extra)
+            s2_planner = OpenAIChatClient(s2_primary)
+            log.info("Glide v3 Dual-System S2 enabled: %s @ %s", args.planner_model, s2_primary.base_url)
+
+        async def _serve_minicpm() -> None:
+            async def _proc_req(conn: ServerConnection, req: Request) -> Response | None:
+                parsed = urlsplit(req.path)
+                if parsed.path == "/health":
+                    return Response(200, "OK", Headers([("Content-Type", "application/json")]), b'{"status":"ok"}\n')
+                if parsed.path != "/v1/realtime":
+                    return Response(404, "Not Found", Headers([]), b"Not Found\n")
+                if bridge_api_key:
+                    auth = req.headers.get("Authorization", "")
+                    if auth != f"Bearer {bridge_api_key}":
+                        return Response(401, "Unauthorized", Headers(), b"Unauthorized\n")
+                return None
+
+            async def _handle(ws: ServerConnection) -> None:
+                sess = MiniCPMDuplexBridgeSession(
+                    ws,
+                    exposed_model=args.model_name,
+                    minicpm_url=args.minicpm_url,
+                    minicpm_model=args.minicpm_model,
+                    api_key=mc_key,
+                    ca_cert=args.minicpm_cert or None,
+                    lang=args.minicpm_lang,
+                    generate_audio=not args.no_audio,
+                    slices=args.minicpm_slices,
+                    planner_llm=s2_planner,
+                )
+                await sess.run()
+
+            srv = await serve(
+                _handle,
+                args.host,
+                args.port,
+                process_request=_proc_req,
+                max_size=16 * 1024 * 1024,
+                ping_interval=30,
+                ping_timeout=30,
+            )
+            log.info(
+                "Glide v3 Native MiniCPM Duplex Bridge listening on ws://%s:%d/v1/realtime -> %s (%s, s2=%s)",
+                args.host,
+                args.port,
+                args.minicpm_url,
+                args.minicpm_model,
+                args.planner_model if s2_planner else "off",
+            )
+            try:
+                await asyncio.Future()
+            finally:
+                srv.close()
+                await srv.wait_closed()
+                if s2_planner is not None:
+                    await s2_planner.close()
+
+        asyncio.run(_serve_minicpm())
+        return
+
+    if not args.conf:
+        raise SystemExit("--conf is required when --backend=cascaded")
     keys, providers = load_glide_conf(args.conf)
     planner_prov = args.planner_provider if args.planner_provider in providers else ("openai" if "openai" in providers else next(iter(providers)))
     fallback_prov = args.fallback_provider if args.fallback_provider in providers else planner_prov

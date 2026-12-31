@@ -10,3 +10,6 @@ linux = ["numpy>=1.26", "opencv-python-headless>=4.9", "mss>=9.0", "python-xlib>
 
 [tool.setuptools.packages.find]
 include = ["glide_brain*"]
+
+[tool.setuptools.package-data]
+glide_brain = ["assets/*"]

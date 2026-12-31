@@ -11,6 +11,7 @@ import time
 import httpx
 
 from . import config
+from .belief import IncrementalActionsParser
 from .text_utils import strip_code_fences
 
 THINK_S = 9
@@ -163,15 +164,20 @@ class LLM:
         late_s: float = 5.5,
         before: str | None = None,
         extra_images: list[str] | None = None,
+        messages_override: list[dict] | None = None,
+        on_action=None,
     ) -> dict:
-        """Stream one JSON action plan with hedged retry on slow tail latency."""
+        """Stream one JSON action plan with hedged retry and optional incremental action callback."""
         images = [x for x in (before, image, *(extra_images or ())) if x]
         t0 = time.perf_counter()
         use_resp = _uses_responses_api(self.spec)
         harder = dict(self.spec.get("think_extra") or {}) if effort else {}
-        if effort and "reasoning_effort" in (self.spec.get("extra") or {}):
-            harder["reasoning_effort"] = effort
-        elif effort and not harder:
+        if effort and (
+            "reasoning_effort" in (self.spec.get("extra") or {})
+            or "reasoning_effort" in harder
+            or not harder
+            or str(effort).lower() == "high"
+        ):
             harder["reasoning_effort"] = effort
         eff = effort or (self.spec.get("extra") or {}).get("reasoning_effort", "low")
         auto_rf = False
@@ -190,12 +196,10 @@ class LLM:
             extra = dict(self.spec.get("extra") or {})
             eff_chat = str(harder.get("reasoning_effort") or extra.get("reasoning_effort") or "none").lower()
             chat_budget = max(max_tokens, 2600) if eff_chat not in ("", "none", "disabled") else max_tokens
-            body = {
-                "model": self.spec["model"],
-                "stream": True,
-                "max_tokens": chat_budget,
-                "stream_options": {"include_usage": True},
-                "messages": [
+            chat_msgs = (
+                list(messages_override)
+                if messages_override is not None
+                else [
                     {"role": "system", "content": system},
                     {
                         "role": "user",
@@ -204,7 +208,14 @@ class LLM:
                             *[{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + x}} for x in images],
                         ],
                     },
-                ],
+                ]
+            )
+            body = {
+                "model": self.spec["model"],
+                "stream": True,
+                "max_tokens": chat_budget,
+                "stream_options": {"include_usage": True},
+                "messages": chat_msgs,
                 **extra,
                 **harder,
             }
@@ -218,8 +229,24 @@ class LLM:
         plain = {k: v for k, v in body.items() if k not in harder} | {
             k: v for k, v in (self.spec.get("extra") or {}).items() if k in harder
         }
+        # Preserve an explicitly requested high reasoning effort across EVERY retry path
+        # (timeout, malformed JSON, rambling) so caller intent is never silently downgraded.
+        if str(effort or "").lower() == "high":
+            if "messages" in plain:
+                plain["reasoning_effort"] = effort
+            elif "input" in plain:
+                plain["reasoning"] = {"effort": effort}
         started = asyncio.Event()
-        tries = {asyncio.create_task(self._bounded(body, started))}
+        # Only pass incremental `on_action` to the primary un-hedged attempt so sibling hedged tries never double-emit.
+        stream_cb_used = [False]
+
+        def _make_try(req_body: dict) -> asyncio.Task:
+            cb = on_action if (on_action is not None and not stream_cb_used[0]) else None
+            if cb is not None:
+                stream_cb_used[0] = True
+            return asyncio.create_task(self._bounded(req_body, started, on_action=cb))
+
+        tries = {_make_try(body)}
         sent, second, stripped_rf = 1, False, False
         first_words = asyncio.create_task(started.wait())
         try:
@@ -234,7 +261,7 @@ class LLM:
                     second = True
                     sent += 1
                     errs.append(f"nothing after {late_s:.1f} s, asked again")
-                    tries.add(asyncio.create_task(self._bounded(body, started)))
+                    tries.add(_make_try(body))
                     continue
                 for t in done & tries:
                     tries.discard(t)
@@ -254,7 +281,7 @@ class LLM:
                                 sib.cancel()
                             tries.clear()
                             sent += 1
-                            tries.add(asyncio.create_task(self._bounded(body, started)))
+                            tries.add(_make_try(body))
                             break
                         raise RuntimeError(f"{self.spec['model']}: {err}")
                     if err.startswith(("thinks aloud", "no JSON")):
@@ -272,10 +299,18 @@ class LLM:
                                 if self.spec.get("think_extra") and not err.startswith("no JSON")
                                 else dict(plain)
                             )
+                            if str(effort or "").lower() == "high":
+                                base_body["reasoning_effort"] = effort
                             body = {**base_body, "messages": [*plain["messages"], {"role": "user", "content": nudge.strip()}]}
                     elif err == TOO_LONG:
                         fast_plain = dict(plain)
-                        if "reasoning_effort" in fast_plain or "reasoning_effort" in (self.spec.get("extra") or {}):
+                        if str(effort or "").lower() == "high":
+                            # Never downgrade an explicitly requested high reasoning effort on retry!
+                            if "messages" in fast_plain:
+                                fast_plain["reasoning_effort"] = effort
+                            elif "input" in fast_plain:
+                                fast_plain["reasoning"] = {"effort": effort}
+                        elif "reasoning_effort" in fast_plain or "reasoning_effort" in (self.spec.get("extra") or {}):
                             fast_plain["reasoning_effort"] = "none"
                         body = {
                             **fast_plain,
@@ -284,7 +319,7 @@ class LLM:
                 if not tries and sent < 4:
                     await asyncio.sleep(1.0 * (sent - 1) if sent > 1 else 0.35)
                     sent += 1
-                    tries.add(asyncio.create_task(self._bounded(body, started)))
+                    tries.add(_make_try(body))
             raise RuntimeError(f"{self.spec['model']}: {errs[-1] if errs else 'no answer'}")
         finally:
             for t in (*tries, first_words):
@@ -305,19 +340,23 @@ class LLM:
     async def aclose(self) -> None:
         await self.http.aclose()
 
-    async def _bounded(self, body: dict, started: asyncio.Event) -> tuple[dict | None, dict, str, bool]:
+    async def _bounded(self, body: dict, started: asyncio.Event, *, on_action=None) -> tuple[dict | None, dict, str, bool]:
+        call = (lambda: self._stream(body, started, on_action=on_action)) if on_action is not None else (lambda: self._stream(body, started))
         think = self.spec.get("think_extra")
         if not think or any(body.get(k) != v for k, v in think.items()):
-            return await self._stream(body, started)
+            return await call()
         try:
-            return await asyncio.wait_for(self._stream(body, started), THINK_S)
+            return await asyncio.wait_for(call(), THINK_S)
         except (TimeoutError, asyncio.TimeoutError):
             return None, {}, TOO_LONG, False
 
-    async def _stream(self, body: dict, started: asyncio.Event) -> tuple[dict | None, dict, str, bool]:
+    async def _stream(self, body: dict, started: asyncio.Event, *, on_action=None) -> tuple[dict | None, dict, str, bool]:
         out, err, usage = "", "", {}
+        saw_terminal = False
+        cur_event = ""
         t_stream = time.perf_counter()
         self.unsent[object()] = t_stream
+        inc_parser = IncrementalActionsParser() if on_action is not None else None
 
         async def trace(event: str, info: dict) -> None:
             if event == "connection.connect_tcp.complete":
@@ -337,13 +376,29 @@ class LLM:
                 if r.status_code != 200:
                     return None, {}, f"HTTP {r.status_code}: {(await r.aread())[:200]!r}", r.status_code in (400, 401, 403, 404)
                 async for line in r.aiter_lines():
-                    if not line.startswith("data: ") or line == "data: [DONE]":
+                    if not line:
+                        cur_event = ""
                         continue
-                    e = json.loads(line[6:])
+                    if line.startswith("event:"):
+                        cur_event = line[6:].strip().lower()
+                        if cur_event == "error":
+                            err = err or "stream error event"
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[6:] if line.startswith("data: ") else line[5:]
+                    if data_str == "[DONE]":
+                        saw_terminal = True
+                        continue
+                    e = json.loads(data_str)
                     kind = e.get("type")
+                    if cur_event == "error" or e.get("error") or kind == "error":
+                        err = json.dumps(e.get("error") or e)[:200]
+                        continue
                     if "messages" in body:
                         usage = e.get("usage") or usage
-                        delta = (e.get("choices") or [{}])[0].get("delta") or {}
+                        ch0 = (e.get("choices") or [{}])[0]
+                        delta = ch0.get("delta") or {}
                         if delta.get("reasoning_content"):
                             started.set()
                             if not out.strip() and (time.perf_counter() - t_stream) > THINK_S:
@@ -352,64 +407,97 @@ class LLM:
                         if piece:
                             out += piece
                             started.set()
+                            if inc_parser is not None:
+                                for act_obj in inc_parser.feed(piece):
+                                    try:
+                                        on_action(act_obj)
+                                    except Exception:
+                                        pass
                             if len(out) > RAMBLING and '"actions"' not in out:
                                 return None, usage, "thinks aloud instead of answering", False
+                        fr = ch0.get("finish_reason")
+                        if fr is not None:
+                            saw_terminal = True
+                            if fr not in ("stop", "tool_calls"):
+                                err = f"stream finish_reason={fr}"
                         continue
                     if kind == "response.output_text.delta":
-                        out += e.get("delta") or ""
+                        delta_txt = e.get("delta") or ""
+                        out += delta_txt
                         started.set()
-                    elif kind in ("response.completed", "response.incomplete"):
+                        if inc_parser is not None and delta_txt:
+                            for act_obj in inc_parser.feed(delta_txt):
+                                try:
+                                    on_action(act_obj)
+                                except Exception:
+                                    pass
+                    elif kind in ("response.completed", "response.incomplete", "response.cancelled"):
+                        saw_terminal = True
                         usage = (e.get("response") or {}).get("usage") or {}
                         if kind == "response.incomplete":
                             err = "cut off: " + str((e["response"].get("incomplete_details") or {}).get("reason"))
+                        elif kind == "response.cancelled":
+                            err = "stream cancelled"
                     elif kind in ("response.failed", "error"):
+                        saw_terminal = True
                         err = json.dumps(e.get("response", {}).get("error") or e)[:200]
         except httpx.HTTPError as exc:
             return None, usage, f"{type(exc).__name__}: {exc}", False
         except ValueError as exc:
             return None, usage, f"unreadable reply: {exc}", False
+        if err:
+            return None, usage, err, False
+        if not saw_terminal:
+            return None, usage, "stream ended without completion marker", False
         obj = parse_json(out)
-        return obj, usage, err or f"no JSON in reply: …{out[-160:]!r}", False
-
-
-def _extract_actions_array(text: str) -> list[dict]:
-    """Recover valid JSON action objects from a partially malformed `{"actions": [...]}` payload."""
-    idx = text.find('"actions"')
-    if idx < 0:
-        return []
-    bracket = text.find("[", idx + len('"actions"'))
-    if bracket < 0:
-        return []
-    decoder = json.JSONDecoder(strict=False)
-    acts: list[dict] = []
-    pos = bracket + 1
-    n = len(text)
-    while pos < n:
-        while pos < n and text[pos] in " \t\r\n,":
-            pos += 1
-        if pos >= n or text[pos] != "{":
-            break
-        try:
-            obj, pos = decoder.raw_decode(text, pos)
-        except ValueError:
-            break
-        if isinstance(obj, dict):
-            acts.append(obj)
-    return acts
+        return obj, usage, f"no JSON in reply: …{out[-160:]!r}", False
 
 
 def parse_json(text: str) -> dict | None:
-    """Structural JSON object parser with recovery for minor truncation or prose wrapping (zero regex)."""
+    """Fail-closed structural JSON object parser (zero regex; never recovers nested actions from malformed JSON)."""
     cleaned = strip_code_fences(text)
     if not cleaned:
         return None
     try:
         obj = json.loads(cleaned, strict=False)
-        return obj if isinstance(obj, dict) else None
+        if isinstance(obj, dict):
+            return obj
+        if isinstance(obj, list) and obj and all(isinstance(x, dict) for x in obj):
+            return {"actions": obj}
+        return None
     except ValueError:
         pass
 
     decoder = json.JSONDecoder(strict=False)
+    if cleaned.startswith("["):
+        try:
+            arr_obj, end_pos = decoder.raw_decode(cleaned, 0)
+            if (
+                not cleaned[end_pos:].strip()
+                and isinstance(arr_obj, list)
+                and arr_obj
+                and all(isinstance(x, dict) for x in arr_obj)
+            ):
+                return {"actions": arr_obj}
+        except ValueError:
+            pass
+        return None
+    arr_at = cleaned.find("[")
+    obj_at = cleaned.find("{")
+    if arr_at >= 0 and (obj_at < 0 or arr_at < obj_at):
+        try:
+            arr_obj, end_pos = decoder.raw_decode(cleaned, arr_at)
+            if (
+                not cleaned[end_pos:].strip()
+                and isinstance(arr_obj, list)
+                and arr_obj
+                and all(isinstance(x, dict) for x in arr_obj)
+            ):
+                return {"actions": arr_obj}
+        except ValueError:
+            pass
+        return None
+
     found: list[dict] = []
     at = cleaned.find("{")
     while at >= 0:
@@ -419,14 +507,14 @@ def parse_json(text: str) -> dict | None:
             break
         if isinstance(obj, dict):
             found.append(obj)
-        at = cleaned.find("{", end)
+        # Only scan directly adjacent top-level `{...}{...}` objects (e.g. model said it twice);
+        # NEVER scan into a trailing array `[...]` or unrelated prose to promote nested objects!
+        rest = cleaned[end:].lstrip()
+        if not rest.startswith("{"):
+            break
+        at = len(cleaned) - len(rest)
     if found:
         return next((o for o in found if o.get("actions")), found[-1])
-
-    if cleaned.startswith("{"):
-        acts = _extract_actions_array(cleaned)
-        if acts:
-            return {"actions": acts}
 
     start = cleaned.find("{")
     end = cleaned.rfind("}")
@@ -438,18 +526,118 @@ def parse_json(text: str) -> dict | None:
         except ValueError:
             pass
 
-    for tail in ("}", "]}", "}]}"):
+    # Single missing closing brace on an otherwise structurally valid top-level JSON object
+    # (never recovers nested keys because full JSON parsing validates the entire root object).
+    if cleaned.startswith("{") and not cleaned.endswith("}"):
         try:
-            obj = json.loads(cleaned + tail, strict=False)
+            obj = json.loads(cleaned + "}", strict=False)
             if isinstance(obj, dict):
                 return obj
         except ValueError:
-            continue
+            pass
+
+    # Strictly fail-closed recovery ONLY for complete `{...}` objects with an unescaped quote slip
+    # in an earlier metadata field (e.g. memo): must start with `{`, end with `}`, and parse the
+    # FINAL top-level `"actions": [...]` array cleanly through closing `]`. Truncated payloads fail closed!
+    if cleaned.startswith("{") and cleaned.endswith("}"):
+        acts = _extract_final_closed_actions(cleaned)
+        if acts:
+            return {"actions": acts}
 
     dsml_acts = _extract_dsml_actions(cleaned)
     if dsml_acts:
         return {"actions": dsml_acts}
     return None
+
+
+def _prefix_top_level(prefix: str) -> bool:
+    """Return True iff `prefix` is a flat top-level root object prefix (no nested objects/arrays).
+
+    `_extract_final_closed_actions()` ONLY runs after full `json.loads()` failed; requiring
+    strictly one `{` (at root start) and zero `}`/`[`/`]` makes it mathematically impossible for
+    any nested wrapper like `{"rejected": {...}}` with arbitrary unescaped quotes/braces to pass.
+    """
+    return (
+        prefix.startswith("{")
+        and prefix.count("{") == 1
+        and prefix.count("}") == 0
+        and prefix.count("[") == 0
+        and prefix.count("]") == 0
+    )
+
+
+def _matching_array_close(text: str, bracket: int) -> int:
+    """Find the closing `]` matching the `[` at `bracket`, ignoring brackets inside strings."""
+    depth = 0
+    in_str = False
+    esc = False
+    for idx in range(bracket, len(text)):
+        ch = text[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _extract_final_closed_actions(text: str) -> list[dict]:
+    """Recover the final top-level `"actions": [...]` array ONLY inside a complete `{...}` root object."""
+    idx = text.rfind('"actions"')
+    if idx < 0:
+        return []
+    prev = text[:idx].rstrip()
+    if not prev or prev[-1] not in (",", "{") or not _prefix_top_level(prev):
+        return []
+    colon = text.find(":", idx + len('"actions"'))
+    if colon < 0 or text[idx + len('"actions"') : colon].strip():
+        return []
+    bracket = text.find("[", colon + 1)
+    if bracket < 0 or text[colon + 1 : bracket].strip():
+        return []
+    decoder = json.JSONDecoder(strict=False)
+    try:
+        arr, end_pos = decoder.raw_decode(text, bracket)
+    except ValueError:
+        arr, end_pos = None, -1
+    if isinstance(arr, list) and arr and all(isinstance(x, dict) for x in arr):
+        if text[end_pos:].strip() == "}":
+            return arr
+        return []
+    # Interior slip inside the final top-level `"actions": [...]` array: require that THIS
+    # `"actions"` array's own closing `]` is immediately followed ONLY by the root `}` (never
+    # discarding sibling keys like `"done": true, "meta": []`).
+    close_b = _matching_array_close(text, bracket)
+    if close_b < 0 or text[close_b + 1 :].strip() != "}":
+        return []
+    acts: list[dict] = []
+    pos = bracket + 1
+    limit = close_b
+    while pos < limit:
+        while pos < limit and text[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= limit or text[pos] != "{":
+            break
+        try:
+            item, pos = decoder.raw_decode(text, pos)
+        except ValueError:
+            break
+        if isinstance(item, dict):
+            acts.append(item)
+        else:
+            break
+    return acts
 
 
 def _extract_dsml_actions(text: str) -> list[dict]:

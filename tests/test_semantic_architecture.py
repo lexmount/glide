@@ -3095,6 +3095,9 @@ class TestGeneralizationAndContinuity(unittest.IsolatedAsyncioTestCase):
             async def status(self, state, text="", steps=None):
                 self.states.append((state, text))
 
+            async def note(self, text):
+                pass
+
             async def act(self, op):
                 self.acts.append(dict(op))
                 if self.mode == "unreadable":
@@ -3217,6 +3220,9 @@ class TestGeneralizationAndContinuity(unittest.IsolatedAsyncioTestCase):
 
             async def status(self, state, text="", steps=None):
                 self.states.append((state, text))
+
+            async def note(self, text):
+                pass
 
             async def act(self, op):
                 self.acts.append(dict(op))
@@ -3349,6 +3355,9 @@ class TestGeneralizationAndContinuity(unittest.IsolatedAsyncioTestCase):
             async def status(self, state, text="", steps=None):
                 self.states.append((state, text))
 
+            async def note(self, text):
+                pass
+
             async def act(self, op):
                 self.acts.append(dict(op))
                 if self.mode == "submit_click" and op["op"] == "type" and op.get("text"):
@@ -3471,6 +3480,9 @@ class TestGeneralizationAndContinuity(unittest.IsolatedAsyncioTestCase):
 
             async def status(self, state, text="", steps=None):
                 self.states.append((state, text))
+
+            async def note(self, text):
+                pass
 
             async def act(self, op):
                 self.acts.append(dict(op))
@@ -3597,6 +3609,9 @@ class TestGeneralizationAndContinuity(unittest.IsolatedAsyncioTestCase):
             async def status(self, state, text="", steps=None):
                 self.states.append((state, text))
 
+            async def note(self, text):
+                pass
+
             async def act(self, op):
                 self.acts.append(dict(op))
                 if op["op"] == "type":
@@ -3705,6 +3720,9 @@ class TestGeneralizationAndContinuity(unittest.IsolatedAsyncioTestCase):
 
             async def status(self, state, text="", steps=None):
                 self.states.append((state, text))
+
+            async def note(self, text):
+                pass
 
             async def act(self, op):
                 if op["op"] == "type":
@@ -3816,6 +3834,9 @@ class TestGeneralizationAndContinuity(unittest.IsolatedAsyncioTestCase):
             async def status(self, state, text="", steps=None):
                 self.states.append((state, text))
 
+            async def note(self, text):
+                pass
+
             async def act(self, op):
                 if op["op"] == "type" and op.get("id") == 3:
                     return {"ok": True, "focused": True, "secure": False, "value": None}
@@ -3902,6 +3923,9 @@ class TestGeneralizationAndContinuity(unittest.IsolatedAsyncioTestCase):
 
             async def status(self, state, text="", steps=None):
                 self.states.append((state, text))
+
+            async def note(self, text):
+                pass
 
             async def act(self, op):
                 return next(self.ops_out)
@@ -4012,6 +4036,9 @@ class TestGeneralizationAndContinuity(unittest.IsolatedAsyncioTestCase):
 
             async def status(self, state, text="", steps=None):
                 self.states.append((state, text))
+
+            async def note(self, text):
+                pass
 
             async def act(self, op):
                 return next(self.outs)
@@ -4129,6 +4156,9 @@ class TestGeneralizationAndContinuity(unittest.IsolatedAsyncioTestCase):
 
             async def status(self, state, text="", steps=None):
                 self.states.append((state, text))
+
+            async def note(self, text):
+                pass
 
             async def act(self, op):
                 return next(self.outs)

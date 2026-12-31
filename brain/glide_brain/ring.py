@@ -22,7 +22,7 @@ try:
 except ImportError:  # pragma: no cover - optional on minimal macOS bundles
     np = None  # type: ignore[assignment]
 
-SLOTS = 4  # 3 frames of headroom for concurrent readers
+SLOTS = 16  # 15 frames (~250-500 ms at 30-60 FPS) of headroom for concurrent readers and drags
 HEAD = struct.Struct("<QII")  # seq, width, height
 SCENE_CHANGE = 0.45
 
@@ -243,7 +243,13 @@ class SharedFrameReader:
         previews = []
         step_x = max(1, self.width // 80)
         step_y = max(1, self.height // 50)
-        for seq in range(source, end + 1):
+        # Sample up to 6 evenly spaced frames across source..end so same_scene stays <0.3 ms.
+        span = end - source
+        if span <= 5:
+            seqs = range(source, end + 1)
+        else:
+            seqs = sorted({source + int(round(i * span / 5)) for i in range(6)})
+        for seq in seqs:
             start = HEAD.size + seq % SLOTS * (8 + self.size) + 8
             rgb = np.frombuffer(self.map, np.uint8, self.size, start).reshape(self.height, self.width, 3)
             small = rgb[::step_y, ::step_x]

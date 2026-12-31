@@ -23,7 +23,7 @@ _DS_PRECISE = {
     "provider": "openai",
     "model": "deepseek-v4.1-flash-1214",
     "api": "chat",
-    "extra": {"reasoning_effort": "low"},
+    "extra": {"reasoning_effort": "none"},
     "think_extra": {"reasoning_effort": "low"},
 }
 
@@ -58,13 +58,17 @@ DEFAULTS = {
         "app_id_key": "DOUBAO_ASR_APP_ID",
         "token_key": "DOUBAO_ASR_ACCESS_TOKEN",
     },
-    # Unified full-duplex frontend. Default uses fast single-hop CaptionFront +
-    # SemanticGate + DeepSeek V4.1 Flash (model=""); set model="gpt-realtime-2.1"
-    # or "gemini-4-live" to enable native audio-to-audio realtime WebSocket.
+    # Unified full-duplex frontend. Glide v3 defaults to Option A: ultra-fast intranet
+    # streaming ASR + DeepSeek-V4.1-Flash (372ms TTFT Stream-and-Act S1 + Shared 32K KV S2),
+    # with pluggable `openai` (intranet gpt-realtime-2.1) and `minicpm` (MiniCPM-o 5.5 Omni).
     "realtime": {
         "enabled": True,
         "provider": "openai",
         "model": "",
+        "lang": "zh",
+        "slices": 1,
+        "shared_kv": False,
+        "stream_act": False,
         "silence_ms": 450,
         "max_rounds": 24,
         "speak": True,
@@ -79,6 +83,7 @@ DEFAULTS = {
 }
 
 PROVIDERS = {
+    "minicpm": {"base_url": "wss://14.17.59.249:18455/v1/realtime", "key": "MINICPMO_API_KEY"},
     "openai": {"base_url": "https://api.openai.com/v1", "key": "OPENAI_API_KEY"},
     "qwen": {"base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "key": "DASHSCOPE_API_KEY"},
     "volcano": {"base_url": "https://ark.cn-beijing.volces.com/api/v3", "key": "ARK_API_KEY"},
@@ -98,16 +103,21 @@ _SEED = {
 ROLES = ("planner", "vision", "precise", "reflex")
 
 SETS = {
-    # Default fast, low-cost, single-key multimodal stack on DeepSeek V4.1 Flash.
+    # Glide v3 flagship default (Option A): Doubao streaming ASR + intranet DeepSeek-V4.1-Flash
+    # (372 ms TTFT Stream-and-Act System 1 + Shared 32K KV-Cache System 2 + BeliefState/ActionArbiter).
     "deepseek": {},
-    # Native audio-to-audio Realtime WebSocket frontend + DeepSeek V4.1 Flash execution.
+    # Option B: Native audio-to-audio Realtime WebSocket (intranet gpt-realtime-2.1) + DeepSeek S2.
     "openai": {
-        "realtime": {"model": "gpt-realtime-2.1"},
+        "realtime": {"provider": "openai", "model": "gpt-realtime-2.1"},
+    },
+    # Option C: Native full-duplex omni MiniCPM-o 5.5 (local VAD anti-snowball) + DeepSeek S2.
+    "minicpm": {
+        "realtime": {"provider": "minicpm", "model": "minicpm-o5-5-realtime", "lang": "zh", "slices": 1},
     },
     # Volcano Engine alone: Doubao ASR listens, Doubao Seed operates.
-    "volcano": {"planner": _SEED_FAST, "vision": _SEED, "precise": _SEED, "reflex": _SEED_FAST, "realtime": {"model": ""}},
+    "volcano": {"planner": _SEED_FAST, "vision": _SEED, "precise": _SEED, "reflex": _SEED_FAST, "realtime": {"provider": "openai", "model": ""}},
     # Realtime frontend listens, Doubao Seed operates.
-    "mixed": {"planner": _SEED_FAST, "vision": _SEED, "precise": _SEED, "realtime": {"model": "gpt-realtime-2.1"}},
+    "mixed": {"planner": _SEED_FAST, "vision": _SEED, "precise": _SEED, "realtime": {"provider": "openai", "model": "gpt-realtime-2.1"}},
 }
 
 CONFIG_PATH = Path.home() / ".config" / "glide" / "config.json"
@@ -116,11 +126,12 @@ SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Glide"
 
 
 def _http_to_ws(base_url: str) -> str:
-    """Convert an HTTP(S) base URL to its corresponding WS(S) realtime endpoint URL."""
+    """Convert an HTTP(S) or WS(S) base URL to its corresponding realtime endpoint URL."""
     clean = base_url.rstrip("/")
     parts = urlsplit(clean)
     scheme = "wss" if parts.scheme == "https" else ("ws" if parts.scheme == "http" else parts.scheme)
-    return urlunsplit((scheme, parts.netloc, parts.path + "/realtime", parts.query, parts.fragment))
+    path = parts.path if parts.path.endswith("/realtime") else (parts.path + "/realtime")
+    return urlunsplit((scheme, parts.netloc, path, parts.query, parts.fragment))
 
 
 def _merge(into: dict, layer: dict, deep: bool = False) -> None:
@@ -225,7 +236,21 @@ PARTS = {
 }
 
 
+def _is_native_minicpm(cfg: dict) -> bool:
+    rt = cfg.get("realtime") or {}
+    model = str(rt.get("model") or "").lower().strip()
+    if not rt.get("enabled") or not model:
+        return False
+    proto = str(rt.get("protocol") or "").lower().strip()
+    return proto in ("minicpm", "minicpm-o", "minicpm_realtime", "map.realtime") or "minicpm" in model
+
+
 def needs(cfg: dict) -> dict[str, list[str]]:
+    if _is_native_minicpm(cfg):
+        out = {"realtime": [cfg["realtime"]["key"]]}
+        if cfg.get("precise", {}).get("key"):
+            out["precise"] = [cfg["precise"]["key"]]
+        return out
     out = {role: [cfg[role]["key"]] for role in ROLES}
     out["asr"] = [cfg["asr"]["app_id_key"], cfg["asr"]["token_key"]]
     if cfg["realtime"].get("enabled") and cfg["realtime"].get("model"):
@@ -238,6 +263,48 @@ def fit(cfg: dict) -> dict:
     has = functools.cache(lambda name: bool(secret(name)))
     need = needs(cfg)
     lack = {part: [k for k in keys if not has(k)] for part, keys in need.items()}
+    if _is_native_minicpm(cfg):
+        miss_rt = lack.get("realtime") or []
+        miss_s2 = lack.get("precise") or []
+        off = {"tasks": list(miss_rt), "voice": list(miss_rt)}
+        cfg["off"] = {k: v for k, v in off.items() if v}
+
+        def missing(keys: list[str]) -> str:
+            return "Missing " + ", ".join(keys)
+
+        def row(name: str, gone: list[str], other: str = "") -> dict:
+            return {"name": name, "state": "off" if gone else "part" if other else "on", "note": missing(gone) if gone else other}
+
+        s2_note = f"{missing(miss_s2)}; System 1 handles tasks directly" if (miss_s2 and not miss_rt) else ""
+        rows = [
+            row("System 1 — Native full-duplex omni (MiniCPM-o 5.5)", miss_rt),
+            row("System 2 — Async deep reasoning & complex tasks (DeepSeek)", miss_rt, s2_note),
+            row("Voice (native audio + amplitude echo gate, no external ASR)", miss_rt),
+        ]
+        sets = []
+        for name in cfg["sets"]:
+            try:
+                keys = dict.fromkeys(k for ks in needs(load(name)).values() for k in ks)
+                sets.append({"name": name, "missing": [k for k in keys if not has(k)]})
+            except (KeyError, TypeError, ValueError):
+                sets.append({"name": name, "missing": ["?"]})
+        parts: dict[str, list[str]] = {cfg["realtime"]["key"]: ["System 1 native full-duplex omni (voice, vision, fast actions)"]}
+        if s2_key := cfg.get("precise", {}).get("key"):
+            parts.setdefault(s2_key, []).append("System 2 async deep reasoning, multi-step visual planning & 60Hz controllers")
+        cfg["setup"] = {
+            "managed": managed(),
+            "models": cfg["models"],
+            "sets": sets,
+            "features": rows,
+            "conf": str(CONF_PATH),
+            "keys": [{"name": k, "set": has(k), "for": ", ".join(v)} for k, v in parts.items()],
+            "tasks_off": why_off(cfg, "tasks"),
+            "voice_off": why_off(cfg, "voice"),
+        }
+        if managed():
+            cfg["setup"].update(sets=[s for s in sets if not s["missing"] or s["name"] == cfg["models"]], features=[], keys=[], conf="")
+        return cfg
+
     models, instead = {r: cfg[r] for r in ROLES}, {}
     for role, others in (("planner", ("vision", "precise")), ("vision", ("planner", "precise"))):
         if lack[role] and (other := next((o for o in others if not lack[o]), None)):
@@ -319,6 +386,18 @@ def secret(name: str) -> str | None:
         return os.environ[name]
     if v := str(conf().get("keys", {}).get(name) or "").strip():
         return v
+    if name == "MINICPMO_API_KEY":
+        key_file = str((conf().get("minicpm") or {}).get("key_file") or "").strip()
+        candidates = [Path(key_file).expanduser()] if key_file else []
+        candidates.append(Path.home() / ".config" / "minicpmo-node4" / "team.key")
+        for kp in candidates:
+            try:
+                if kp.is_file():
+                    val = kp.read_text(encoding="utf-8").strip()
+                    if val:
+                        return val
+            except OSError:
+                continue
     if sys.platform != "darwin":
         return None
     r = subprocess.run(

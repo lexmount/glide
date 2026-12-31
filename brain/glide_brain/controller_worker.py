@@ -325,7 +325,10 @@ class IO:
     def frame_diff(self, a: np.ndarray, b: np.ndarray, box=None) -> float:
         """Mean absolute pixel difference between two frames (optionally within `box=(x1,y1,x2,y2)`)."""
         if box is not None:
-            l, t, r, bot = map(operator.index, box)
+            clipped = self._clip_box(a, box)
+            if clipped is None:
+                return 0.0
+            l, t, r, bot = clipped
             a, b = a[t:bot, l:r], b[t:bot, l:r]
         if a.size == 0 or a.shape != b.shape:
             return 0.0
@@ -616,15 +619,35 @@ class IO:
         med = np.median(samples, axis=-1).astype(np.uint8)
         return cv2.resize(med, (self.W, self.H))
 
+    def _clip_box(self, rgb: np.ndarray, box=None) -> tuple[int, int, int, int] | None:
+        """Clamp box coordinates to valid non-empty image bounds `[0..w] x [0..h]`."""
+        h, w = rgb.shape[:2]
+        if box is None:
+            return (0, 0, w, h) if w > 0 and h > 0 else None
+        x0, y0, x1, y1 = (int(v) for v in box)
+        x0 = max(0, min(w, x0))
+        x1 = max(0, min(w, x1))
+        y0 = max(0, min(h, y0))
+        y1 = max(0, min(h, y1))
+        if x1 <= x0 or y1 <= y0:
+            return None
+        return (x0, y0, x1, y1)
+
     def changes(self, rgb: np.ndarray, background: np.ndarray, threshold: int = 38, min_area: int = 60, box=None) -> list[dict]:
-        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        clipped = self._clip_box(rgb, box)
+        if clipped is None:
+            return []
+        left, top, right, bottom = clipped
         diff = cv2.absdiff(rgb[top:bottom, left:right], background[top:bottom, left:right])
         mask = (diff.max(axis=2) > int(threshold)).astype(np.uint8) * 255
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         return self._regions(mask, min_area, left, top)
 
     def color_blobs(self, rgb: np.ndarray, color, tolerance: int = 25, min_area: int = 25, box=None) -> list[dict]:
-        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        clipped = self._clip_box(rgb, box)
+        if clipped is None:
+            return []
+        left, top, right, bottom = clipped
         channels = tuple(int(c) for c in color[:3])
         tol = int(tolerance)
         lo = tuple(max(0, c - tol) for c in channels)
@@ -634,7 +657,10 @@ class IO:
 
     def hsv_blobs(self, rgb: np.ndarray, low, high, min_area: int = 25, box=None) -> list[dict]:
         """Find connected components matching HSV range (OpenCV H:0..179, S:0..255, V:0..255). Handles red wraparound."""
-        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        clipped = self._clip_box(rgb, box)
+        if clipped is None:
+            return []
+        left, top, right, bottom = clipped
         hsv = cv2.cvtColor(rgb[top:bottom, left:right], cv2.COLOR_RGB2HSV)
         lo = tuple(int(v) for v in low[:3])
         hi = tuple(int(v) for v in high[:3])
@@ -698,7 +724,10 @@ class IO:
         """Fast (<3ms) pure-pixel word finder in `rgb[box]` using zero-mean normalized cross-correlation (low FP)."""
         if not words or cv2 is None or np is None:
             return []
-        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        clipped = self._clip_box(rgb, box)
+        if clipped is None:
+            return []
+        left, top, right, bottom = clipped
         crop = rgb[top:bottom, left:right]
         if crop.size == 0:
             return []
@@ -813,7 +842,7 @@ class IO:
         now = time.monotonic()
         if now - self._vlm_last_ask.get(tag_s, -1e9) < float(min_interval_s):
             return 0
-        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(int, box)
         crop = rgb[top:bottom, left:right]
         if crop.size == 0:
             return 0
@@ -917,39 +946,32 @@ class IO:
         ice_hi=(120, 255, 255),
         bridge_v: int = 185,
     ) -> list[dict]:
-        """General 2D side-scrolling bright/icy terrain bank & sloped-gap detector (bottom-up surface scan)."""
+        """General 2D horizontal surface segment and gap detector using parameterized HSV + brightness bands."""
         if cv2 is None or np is None:
             return []
-        x0, y0, x1, y1 = (
-            (30, int(self.H * 0.42), max(60, self.W - 30), int(self.H * 0.87))
-            if box is None
-            else tuple(map(operator.index, box))
-        )
+        default_box = (30, int(self.H * 0.42), max(60, self.W - 30), int(self.H * 0.87))
+        clipped = self._clip_box(rgb, default_box if box is None else box)
+        if clipped is None:
+            return []
+        x0, y0, x1, y1 = clipped
         roi = rgb[y0:y1, x0:x1]
         if roi.size == 0:
             return []
         rh, rw = roi.shape[:2]
         hsv = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
-        ice = cv2.inRange(hsv, tuple(map(int, ice_lo)), tuple(map(int, ice_hi))) > 0
-        snow = (hsv[:, :, 1] <= 55) & (hsv[:, :, 2] >= int(bright_v))
-        ground = ice | snow
+        solid = cv2.inRange(hsv, tuple(map(int, ice_lo)), tuple(map(int, ice_hi))) > 0
+        bright = (hsv[:, :, 1] <= 55) & (hsv[:, :, 2] >= int(bright_v))
+        ground = solid | bright
+        # Relative vertical sampling bands (scales cleanly with any ROI height rather than fixed pixel offsets).
+        band_a0, band_a1 = int(rh * 0.72), int(rh * 0.88)
+        band_b0, band_b1 = int(rh * 0.58), int(rh * 0.78)
         bot_start = int(rh * 0.65)
-        # Union of lower-mid band (40..68px above box bottom: catches even low L1 banks below snow crust)
-        # and upper-mid band (62..95px above box bottom: sits strictly above bottom-corner HUD buttons
-        # like Undo/Erase starting at y~640). Both bands sit strictly above waterline floating rafts!
-        if rh >= 100:
-            cols = (np.mean(ice[-68:-40, :], axis=0) > 0.72) | (np.mean(ice[-95:-62, :], axis=0) > 0.78)
-        elif rh >= 75:
-            cols = np.mean(ice[-68:-40, :], axis=0) > 0.72
-        else:
-            cols = np.zeros(rw, dtype=bool)
+        cols = (
+            (np.mean(solid[band_a0:band_a1, :], axis=0) > 0.70)
+            | (np.mean(solid[band_b0:band_b1, :], axis=0) > 0.75)
+        ) if rh >= 40 else np.zeros(rw, dtype=bool)
         if not np.any(cols):
-            cols = (
-                (np.mean(ice[-min(50, rh):, :], axis=0) > 0.82)
-                & (np.mean(ice[-min(22, rh):, :], axis=0) > 0.85)
-            )
-        if not np.any(cols):
-            cols = np.mean(ice[bot_start:, :], axis=0) > 0.35
+            cols = np.mean(solid[bot_start:, :], axis=0) > 0.35
         if not np.any(cols):
             cols = np.mean(ground[bot_start:, :], axis=0) > 0.35
         cols = cv2.morphologyEx(cols.astype(np.uint8)[None, :], cv2.MORPH_CLOSE, np.ones((1, 11), np.uint8))[0] > 0
@@ -963,9 +985,7 @@ class IO:
         def _surface_at(sx: int) -> int:
             u = max(0, min(rw - 1, sx - x0))
             lo_u, hi_u = max(0, u - 5), min(rw, u + 6)
-            # Scan bottom-up on the solid terrain body first (immune to bright sprites/scenery/sky),
-            # then climb upward across the contiguous white snow crust sitting right atop the ice (capped at 28 px).
-            row_solid = np.mean(ice[:, lo_u:hi_u], axis=1) > 0.40
+            row_solid = np.mean(solid[:, lo_u:hi_u], axis=1) > 0.40
             if not np.any(row_solid):
                 row_solid = np.mean(ground[:, lo_u:hi_u], axis=1) > 0.45
             solid_rows = np.flatnonzero(row_solid)
@@ -984,9 +1004,10 @@ class IO:
                         break
                 r -= 1
             top = last_solid
-            row_snow = np.mean(snow[:, lo_u:hi_u], axis=1) > 0.45
-            for rr in range(last_solid - 1, max(-1, last_solid - 29), -1):
-                if row_snow[rr] or row_solid[rr]:
+            row_bright = np.mean(bright[:, lo_u:hi_u], axis=1) > 0.45
+            max_cap = max(8, int(rh * 0.12))
+            for rr in range(last_solid - 1, max(-1, last_solid - max_cap), -1):
+                if row_bright[rr] or row_solid[rr]:
                     top = rr
                 else:
                     break
@@ -994,12 +1015,13 @@ class IO:
 
         def _bank_surface(b_left: int, b_right: int, near_right: bool) -> int:
             span = max(1, b_right - b_left)
-            offs = (12, 26, 40, 56) if span >= 70 else ((12, 26) if span >= 35 else (min(12, span // 2),))
+            # Scale-invariant horizontal sampling offsets proportional to segment span.
+            fracs = (0.15, 0.32, 0.50, 0.68) if span >= 40 else ((0.25, 0.50) if span >= 16 else (0.50,))
+            offs = [max(2, min(span - 2, int(round(span * f)))) for f in fracs]
             samples = [
-                _surface_at(max(b_left + 4, b_right - o) if near_right else min(b_right - 4, b_left + o))
+                _surface_at(max(b_left + 2, b_right - o) if near_right else min(b_right - 2, b_left + o))
                 for o in offs
             ]
-            # Higher y = lower on screen; 70th percentile ignores any bright foreground object sitting on one sample column.
             return int(round(float(np.percentile(samples, 70))))
 
         out: list[dict] = []
@@ -1007,22 +1029,23 @@ class IO:
             gap_w = right[0] - left[1]
             if not (int(min_gap_w) <= gap_w <= int(max_gap_w)):
                 continue
-            a = max(x0, left[1] - 14)
-            b = min(x1 - 1, right[0] + 14)
+            overlap = max(4, min(14, int(round(gap_w * 0.12))))
+            a = max(x0, left[1] - overlap)
+            b = min(x1 - 1, right[0] + overlap)
             ya = _bank_surface(left[0], left[1], near_right=True)
             yb = _bank_surface(right[0], right[1], near_right=False)
-            xs = np.arange(a + 14, b - 13, dtype=int)
+            xs = np.arange(a + overlap, b - overlap + 1, dtype=int)
             if len(xs) >= 6:
                 ys = np.interp(xs, [a, b], [ya, yb]).astype(int)
-                y_cap = min(self.H - 1, max(y0 + 10, y1 - 50))
-                yy = np.clip(ys[None, :] + np.arange(-70, 22)[:, None], 0, y_cap)
+                box_h = max(1, y1 - y0)
+                y_cap = min(self.H - 1, max(y0 + 1, y1 - max(1, int(round(box_h * 0.08)))))
+                up = max(4, int(round(box_h * 0.35)))
+                down = max(2, int(round(box_h * 0.16)))
+                yy = np.clip(ys[None, :] + np.arange(-up, down + 1)[:, None], y0, y_cap)
                 r_sub = rgb[yy, xs[None, :]]
-                # Glowing drawn-bridge core (bright icy-white stroke, immune to blue waterline,
-                # snowy distant peaks, and partial floating ice rafts) must span >60% of gap width
-                # (immune to brief character occlusion while crossing).
                 core = (
-                    (r_sub[:, :, 2] >= max(230, int(bridge_v)))
-                    & (r_sub[:, :, 1] >= max(220, int(bridge_v)))
+                    (r_sub[:, :, 2] >= max(220, int(bridge_v)))
+                    & (r_sub[:, :, 1] >= max(210, int(bridge_v)))
                     & (r_sub[:, :, 0] >= int(bridge_v))
                 )
                 cov = float(np.mean(np.any(core, axis=0)))
@@ -1045,19 +1068,17 @@ class IO:
         diff_thresh: int = 10,
         col_frac: float = 0.22,
     ) -> tuple[bool, float, int]:
-        """General wide horizontal line/sweep detector inside `box`: returns `(triggered, max_col_frac, peak_y)`.
-
-        Combines direct wide-row brightness excess (immune to 60Hz duplicate frames and local text/sparkles!)
-        with frame-diff coverage when `prev_gray` differs from `cur_gray`.
-        """
+        """General wide horizontal line/sweep detector inside `box`: returns `(triggered, max_col_frac, peak_y)`."""
         if np is None or cur_gray is None:
             return (False, 0.0, 0)
-        x1, y1, x2, y2 = map(operator.index, box)
+        clipped = self._clip_box(cur_gray, box)
+        if clipped is None:
+            return (False, 0.0, 0)
+        x1, y1, x2, y2 = clipped
         b = cur_gray[y1:y2, x1:x2]
         if b.size == 0:
             return (False, 0.0, y1)
         b_gray = b.max(axis=2) if b.ndim == 3 else b
-        # 1) Direct static bright-line check across >60% of row width (p40 vs surrounding background p25).
         ctx_y1, ctx_y2 = max(0, y1 - 32), min(cur_gray.shape[0], y2 + 32)
         ctx = cur_gray[ctx_y1:ctx_y2, x1:x2]
         ctx_gray = ctx.max(axis=2) if ctx.ndim == 3 else ctx
@@ -1069,7 +1090,6 @@ class IO:
             line_frac = float(np.mean(b_gray[exc_i] >= bg + 16.0))
             if line_frac >= max(0.55, float(col_frac)):
                 return (True, round(line_frac, 3), int(y1 + exc_i))
-        # 2) Frame-difference fallback for dark/low-contrast horizontal sweeps.
         if prev_gray is None:
             return (False, 0.0, y1)
         a = prev_gray[y1:y2, x1:x2]
@@ -1097,10 +1117,13 @@ class IO:
         lock_box=None,
         holding_hint: bool | None = None,
     ) -> dict | None:
-        """General hollow-crosshair/reticle tracker with MORPH_CLOSE + cyan->green lock + gold/amber holding detection."""
+        """General closed-contour reticle/cursor tracker supporting optional secondary state ROI."""
         if cv2 is None or np is None:
             return None
-        x1, y1, x2, y2 = map(operator.index, box)
+        clipped = self._clip_box(rgb, box)
+        if clipped is None:
+            return None
+        x1, y1, x2, y2 = clipped
         crop = rgb[y1:y2, x1:x2]
         if crop.size == 0:
             return None
@@ -1117,40 +1140,46 @@ class IO:
                 and 0.45 <= (b["w"] / float(max(1, b["h"]))) <= 2.2
             ]
 
-        # When a fixed close-up/wrist `lock_box` is provided, read its color state FIRST
-        # (gold=holding, green=locked, cyan=empty) so top-view search uses ONLY the matching
-        # crosshair color and is 100% immune to green/yellow items sitting on the workspace!
-        wrist_state = None
+        state_mode = None
         green_px = cyan_px = gold_px = 0
         if lock_box is not None:
-            lx1, ly1, lx2, ly2 = map(operator.index, lock_box)
-            patch = rgb[ly1:ly2, lx1:lx2]
-            if patch.size:
-                phsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
-                # Locked emerald-green reticle spans H=42..88 (including teal anti-aliased edge),
-                # while unlocked cyan reticle sits in pure cyan H=89..102 (1080-1320 px vs 50-134 px
-                # when locked, and immune to royal-blue cubes at H=104..122!).
-                green_px = int(np.count_nonzero(cv2.inRange(phsv, (42, 85, 140), (88, 255, 255))))
-                cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (89, 85, 140), (102, 255, 255))))
-                gold_px = int(np.count_nonzero(cv2.inRange(phsv, (14, 60, 130), (38, 255, 255))))
-            # Check `holding` BEFORE `locked` so holding a giant green item (green_px=4600 + gold_px=110)
-            # ALWAYS selects gold crosshair tracking instead of locking onto green items in bins!
-            if holding_hint is not None:
-                holding = bool(holding_hint)
-            else:
-                holding = (gold_px >= 35) and (cyan_px < 220)
-            locked = (not holding) and (green_px >= 240) and (cyan_px < 220) and (green_px > cyan_px * 2.5)
-            wrist_state = "gold" if holding else ("green" if locked else "cyan")
+            lclip = self._clip_box(rgb, lock_box)
+            patch_area = 1
+            if lclip is not None:
+                lx1, ly1, lx2, ly2 = lclip
+                patch = rgb[ly1:ly2, lx1:lx2]
+                if patch.size:
+                    patch_area = max(1, patch.shape[0] * patch.shape[1])
+                    phsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+                    green_px = int(np.count_nonzero(cv2.inRange(phsv, (42, 85, 140), (88, 255, 255))))
+                    cyan_px = int(np.count_nonzero(cv2.inRange(phsv, (89, 85, 140), (102, 255, 255))))
+                    gold_px = int(np.count_nonzero(cv2.inRange(phsv, (14, 60, 130), (38, 255, 255))))
+            # Scale-invariant area fractions so 12x12 and 24x24 status ROIs classify identically.
+            green_frac = green_px / float(patch_area)
+            cyan_frac = cyan_px / float(patch_area)
+            gold_frac = gold_px / float(patch_area)
+            holding = bool(holding_hint) if holding_hint is not None else (gold_frac >= 0.011 and cyan_frac < 0.07)
+            locked = (not holding) and (green_frac >= 0.06) and (cyan_frac < 0.07) and (green_px > cyan_px * 2.0)
+            state_mode = "gold" if holding else ("green" if locked else "cyan")
 
         found_gold = False
-        if wrist_state == "gold":
+        if state_mode == "gold":
             cands = _find((14, 45, 130), (37, 255, 255), max(70, int(min_area) - 15))
             if not cands:
-                # Fallback when the gold crosshair touches a yellow fixture or target object
-                # and merges past max_dim: locate the peak 19x19 gold density inside the workspace interior.
-                gmask = (cv2.inRange(hsv, (14, 45, 130), (37, 255, 255)) > 0).astype(np.float32)
-                if gmask.shape[1] > 80:
-                    gmask[:, -42:] = 0.0
+                # General merged-ring fallback: remove large solid filled connected components
+                # (fill_ratio >= 0.72 and area >= 800) so a hollow ring touching a thin edge wins
+                # anywhere in the ROI without any coordinate-based border stripping.
+                raw_m = cv2.inRange(hsv, (14, 45, 130), (37, 255, 255))
+                n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(raw_m, connectivity=8)
+                filtered = np.zeros_like(raw_m)
+                for ci in range(1, n_cc):
+                    area = int(stats[ci, cv2.CC_STAT_AREA])
+                    bw = int(stats[ci, cv2.CC_STAT_WIDTH])
+                    bh = int(stats[ci, cv2.CC_STAT_HEIGHT])
+                    fill = area / float(max(1, bw * bh))
+                    if not (area >= 800 and fill >= 0.72):
+                        filtered[labels == ci] = 255
+                gmask = (filtered > 0).astype(np.float32)
                 dens = cv2.boxFilter(gmask, -1, (19, 19), normalize=False)
                 _, max_v, _, max_loc = cv2.minMaxLoc(dens)
                 if max_v >= 45.0:
@@ -1162,7 +1191,7 @@ class IO:
                         "w": 20, "h": 20, "area": int(round(max_v)),
                     }]
             found_gold = bool(cands)
-        elif wrist_state == "cyan":
+        elif state_mode == "cyan":
             cands = _find((82, 45, 110), (106, 255, 255), min_area)
             if not cands:
                 cands = _find(tuple(map(int, hsv_lo)), tuple(map(int, hsv_hi)), min_area)
@@ -1196,20 +1225,25 @@ class IO:
         min_w: int = 14,
         max_h: int = 20,
         min_fill: float = 0.65,
+        slots: int = 2,
+        colors: tuple[tuple[str, tuple[int, int, int], tuple[int, int, int]], ...] = (
+            ("amber", (14, 75, 140), (36, 255, 255)),
+            ("green", (38, 55, 125), (95, 255, 255)),
+        ),
     ) -> list[dict]:
-        """General solid horizontal amber/green cue/progress bar detector with centered-bar-safe slot IDs (0 or 1)."""
+        """General solid horizontal indicator/progress bar detector inside `box`, bucketed by spatial slot."""
         if cv2 is None or np is None:
             return []
-        x1, y1, x2, y2 = map(operator.index, box)
+        clipped = self._clip_box(rgb, box)
+        if clipped is None:
+            return []
+        x1, y1, x2, y2 = clipped
         crop = rgb[y1:y2, x1:x2]
         if crop.size == 0:
             return []
         hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
         raw: list[dict] = []
-        for cname, lo, hi in (
-            ("amber", (14, 75, 140), (36, 255, 255)),
-            ("green", (38, 55, 125), (95, 255, 255)),
-        ):
+        for cname, lo, hi in colors:
             mask = cv2.inRange(hsv, lo, hi)
             for b in self._regions(mask, max(24, int(min_w) * 2), x1, y1):
                 fill = b["area"] / float(max(1, b["w"] * b["h"]))
@@ -1224,14 +1258,16 @@ class IO:
                     raw.append({**b, "color": cname, "fill": round(fill, 2)})
         if not raw:
             return []
+        n_slots = max(1, int(slots))
         xs = [b["x"] for b in raw]
         span = max(xs) - min(xs)
-        mid = (max(xs) + min(xs)) / 2.0
+        roi_w = max(1, x2 - x1)
         for b in raw:
-            if len(raw) >= 2 and span >= 200.0:
-                b["slot"] = 0 if b["x"] < mid else 1
+            if n_slots > 1 and len(raw) >= 2 and span >= roi_w * 0.18:
+                pos_norm = (b["x"] - min(xs)) / max(1.0, span)
+                b["slot"] = min(n_slots - 1, max(0, int(round(pos_norm * (n_slots - 1)))))
             else:
-                b["slot"] = 1 if b["left"] > self.W * 0.50 else 0
+                b["slot"] = min(n_slots - 1, max(0, int((b["x"] - x1) * n_slots // roi_w)))
         raw.sort(key=lambda b: (b["slot"], b["x"]))
         return raw
 
@@ -1263,7 +1299,10 @@ class IO:
 
     def template_match(self, rgb: np.ndarray, patch: np.ndarray, *, box=None, threshold: float = 0.72) -> tuple[float, float, float] | None:
         """Return `(cx, cy, score)` of best template match inside `box` (or full screen)."""
-        left, top, right, bottom = (0, 0, self.W, self.H) if box is None else map(operator.index, box)
+        clipped = self._clip_box(rgb, box)
+        if clipped is None:
+            return None
+        left, top, right, bottom = clipped
         region = rgb[top:bottom, left:right]
         ph, pw = patch.shape[:2]
         if region.shape[0] < ph or region.shape[1] < pw:
@@ -1292,7 +1331,7 @@ class IO:
     # -- Actuators ---------------------------------------------------------
 
     def _send(self, op: str, **args) -> None:
-        if op in ("move", "down", "key_down", "type", "scroll"):
+        if op in ("move", "down", "up", "key_down", "type", "scroll"):
             args.update(frame=self._seen, observed=self._observed, sent=time.monotonic())
         sys.stdout.write(json.dumps({"op": op, **args}, ensure_ascii=False) + "\n")
         sys.stdout.flush()

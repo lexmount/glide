@@ -194,7 +194,7 @@ Decide whether the user's request is:
    {"mode": "plan", "prefetch_app": "<exact name from installed_apps ONLY if the user positively asks to open/switch to that app as step 1 AND it is NOT already front_app, else empty string>"}
 
 Strict rules:
-- NEVER return mode="instant" for negated instructions, multi-clause tasks ("open X and do Y"), questions, or destructive commands.
+- NEVER return mode="instant" for negated instructions, multi-clause tasks ("open X and do Y"), questions, website/online/search requests (NEVER map a website request to a similarly named local desktop app!), or destructive commands.
 - NEVER return mode="answer" if the user asks about the current screen, current window, visible files, emails, or anything requiring looking at the desktop!
 - For app names, always pick the EXACT matching name from installed_apps; if already equal to front_app, leave prefetch_app empty."""
 
@@ -215,8 +215,8 @@ In ONE single JSON object, classify the newly heard utterance AND (when addresse
 }
 
 Turn classification rules:
-- STOP: User directly tells the assistant to halt/abort the ongoing task. NEVER classify negated stops, quoted/reported speech, nouns, speech directed to another person, or domain-object commands (e.g. cancelling a meeting or store order) as STOP. Context matters: cancelling the current agent action during an unrelated task IS STOP.
-- SWITCH: Explicit command to open/switch to another app or start a distinct new computer task. NEVER classify an explicit app or site command as BACKCHANNEL.
+- STOP: User directly tells the assistant to halt/abort the ongoing task without issuing a replacement action. NEVER classify negated stops, quoted/reported speech, nouns, speech directed to another person, explicit new computer commands (e.g. closing a browser/window or switching apps -> SWITCH), or domain-object commands (e.g. cancelling a meeting or store order) as STOP. Context matters: cancelling the current agent action during an unrelated task IS STOP.
+- SWITCH: Explicit command to open/switch to another app, close a browser/app window, or start a distinct new computer task. NEVER classify an explicit app, window, or site command as BACKCHANNEL or bare STOP.
 - SIDE_TALK / BACKGROUND: Overheard human conversation discussing off-screen topics unrelated to Front app, Active task, and Last assistant reply without addressing the assistant or naming a computer action -> addressed=false.
 - CORRECTION / APPEND / UNDO / INSERT / QUESTION / BACKCHANNEL / COMMAND follow standard full-duplex semantics. If the user asks a follow-up question about something just mentioned in Last assistant reply or visible in Current page/window, classify as QUESTION (addressed=true), NEVER BACKGROUND.
 - If awaiting_answer=true, a brief reply/confirmation is addressed COMMAND, not BACKCHANNEL.
@@ -224,7 +224,7 @@ Turn classification rules:
 - When acoustic rel_db <= -10.0 dB and unrelated to the screen or last assistant reply (and not a direct stop), prefer BACKGROUND (addressed=false).
 
 Routing rules (ONLY apply when addressed=true and intent is COMMAND, QUESTION, or SWITCH and Active task is idle; otherwise set mode="plan", op=null, prefetch_app="", answer=""):
-- mode="instant": ONLY for a single safe unambiguous atomic OS op (open an installed app, open http/https URL, scroll, or safe non-destructive shortcut: ctrl+tab, ctrl+shift+tab, <mod>+t, <mod>+r, <mod>+=, <mod>+-, cmd+[/cmd+] or alt+left/alt+right, escape/arrows/pageup/pagedown/home/end). NEVER instant for negations, multi-step tasks, closing tabs/windows, undo, or quitting apps.
+- mode="instant": ONLY for a single safe unambiguous atomic OS op (open an installed app, open http/https URL, scroll, or safe non-destructive shortcut: ctrl+tab, ctrl+shift+tab, <mod>+t, <mod>+r, <mod>+=, <mod>+-, cmd+[/cmd+] or alt+left/alt+right, escape/arrows/pageup/pagedown/home/end). NEVER instant for negations, multi-step tasks, website/online requests mapped to local desktop apps, closing tabs/windows, undo, or quitting apps.
 - mode="answer": ONLY for pure general-knowledge questions needing ZERO screen inspection OR direct voice availability checks and greetings in any language (confirm warmly and briefly in the user's language that you can hear them; NEVER claim you lack a microphone). Any question about the screen, window, emails, or files MUST use mode="plan".
 - mode="plan": all multi-step, screen-dependent, or mid-task turns. Set prefetch_app ONLY if step 1 opens an installed app different from front_app."""
 

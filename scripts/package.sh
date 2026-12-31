@@ -53,8 +53,15 @@ rm -rf "${LIB:?}/site-packages/bin"
 find "$LIB/site-packages" -name direct_url.json -delete
 strip -S -x "$APP/Contents/MacOS/Glide" 2>/dev/null
 install_name_tool -id "@rpath/libpython$PYV.dylib" "$PY/lib/libpython$PYV.dylib" 2>/dev/null
-sed -i '' "s#$BUILD/python/[^/' ]*#/python#g" "$LIB"/_sysconfigdata_*.py
-"$PY/bin/python3" -m compileall -q -f -s "$STAGE/image" -p / --invalidation-mode unchecked-hash "$LIB" >/dev/null || true
+"$PY/bin/python3" - "$LIB" "$BUILD/python/$(basename "$FROM")" <<'PY'
+import glob, pathlib, sys
+lib_dir, old_prefix = sys.argv[1], sys.argv[2]
+for path_str in glob.glob(lib_dir + "/_sysconfigdata_*.py"):
+    p = pathlib.Path(path_str)
+    txt = p.read_text(encoding="utf-8")
+    p.write_text(txt.replace(old_prefix, "/python"), encoding="utf-8")
+PY
+"$PY/bin/python3" -m compileall -q -f -s "$STAGE/image" -p / --invalidation-mode unchecked-hash "$LIB" >/dev/null
 [ -z "$CONF" ] || install -m 644 "$CONF" "$OWN/glide.conf"
 
 # Sign from the inside out: every binary first, then the app around them.
@@ -62,14 +69,15 @@ STAMP=none; RELEASE=""
 if SIGN="$("$ROOT/scripts/release-identity.sh")"; then STAMP=""; RELEASE=1; ID="${SIGN%% *}"; KC="${SIGN#* }"
 elif SIGN="$("$ROOT/scripts/local-identity.sh")"; then ID="${SIGN%% *}"; KC="${SIGN#* }"; else ID=-; KC=""; fi
 if [ -n "$KC" ]; then
-  OLD="$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')"
+  RAW_OLD="$(security list-keychains -d user)"
+  OLD="$(printf '%s\n' "$RAW_OLD" | tr -d '"' | tr '\n' ' ')"
   trap 'security list-keychains -d user -s $OLD; rm -rf "${STAGE:?}"' EXIT
   security list-keychains -d user -s $OLD "$KC"
 fi
 sign() { codesign --force --options runtime --timestamp${STAMP:+=$STAMP} ${KC:+--keychain "$KC"} --sign "$ID" "$@"; }
 find "$OWN" -type f \( -name '*.so' -o -name '*.dylib' \) > "$STAGE/libs"
 while read -r f; do sign "$f" 2>/dev/null || sign "$f"; done < "$STAGE/libs"  # (Apple's clock is not always reachable)
-if grep -rq "$HOME" "$APP"; then echo "error: paths of this Mac are left in the app:" >&2; grep -rl "$HOME" "$APP" >&2; exit 1; fi
+if grep -rFq "$HOME" "$APP"; then echo "error: paths of this Mac are left in the app:" >&2; grep -rFl "$HOME" "$APP" >&2; exit 1; fi
 sign --entitlements "$ROOT/app/Resources/Python.entitlements" "$PY/bin/python$PYV" 2>/dev/null
 sign --entitlements "$ROOT/app/Resources/Glide.entitlements" "$APP" 2>/dev/null
 codesign --verify --strict --deep "$APP"
@@ -96,8 +104,14 @@ if [ -n "$RELEASE" ]; then
   if [ -n "$KIND" ] && [ "${GLIDE_NOTARIZE:-}" != 1 ]; then
     echo "note: signed, not notarized: that would send the keys inside to Apple (GLIDE_NOTARIZE=1 does it)" >&2
   elif notary_ready; then
-    xcrun notarytool submit "$OUT/$NAME.dmg" --keychain-profile glide-notary --keychain "$KC" --wait | tee "$STAGE/notary"
-    grep -q 'status: Accepted' "$STAGE/notary" || { echo "error: Apple did not accept it; see: xcrun notarytool log ID --keychain-profile glide-notary" >&2; exit 1; }
+    NOTARY_RC=0
+    xcrun notarytool submit "$OUT/$NAME.dmg" --keychain-profile glide-notary --keychain "$KC" --wait >"$STAGE/notary" 2>&1 || NOTARY_RC=$?
+    cat "$STAGE/notary"
+    if [ "$NOTARY_RC" -ne 0 ]; then
+      echo "error: notarytool submit failed with exit $NOTARY_RC" >&2
+      exit "$NOTARY_RC"
+    fi
+    grep -Fq 'status: Accepted' "$STAGE/notary" || { echo "error: Apple did not accept it; see: xcrun notarytool log ID --keychain-profile glide-notary" >&2; exit 1; }
     xcrun stapler staple -q "$OUT/$NAME.dmg"
     spctl -a -t open --context context:primary-signature "$OUT/$NAME.dmg"
   else

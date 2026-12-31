@@ -65,6 +65,7 @@ class CaptionFront(RealtimeFront):
         self._inflight_idle_at: float = 0.0
         self._inflight_idle_epoch: int = 0
         self._stitched_text: str | None = None
+        self._last_heard: str = ""
         self._flushing_clause: bool = False
         self._utt_start_at: float = 0.0
         self._speech_start_epoch: int = 0
@@ -173,11 +174,12 @@ class CaptionFront(RealtimeFront):
         self._inflight_idle_epoch = self._listen_epoch
         self._stitched_text = None
         self._flushing_clause = False
+        self._last_heard = ""
 
     def _effective_caption(self) -> str:
         if self._stitched_text is not None:
             return self._stitched_text
-        return self.caption()
+        return self.caption() or self._last_heard
 
     def _clear_idle_inflight(self) -> None:
         self._inflight_idle_text = ""
@@ -247,6 +249,7 @@ class CaptionFront(RealtimeFront):
         rotated = self._rotate_listener() if rotate_listener else False
         was_open = self.talking
         self._end()
+        self._last_heard = ""
         self._halt_stream_rotated = rotated
         self._discard_next_prehalt = was_open and not rotated
         self._pending_timeout_tokens.clear()
@@ -277,6 +280,7 @@ class CaptionFront(RealtimeFront):
         rotated = self._rotate_listener() if rotate_listener else False
         was_open = self.talking
         self._end()
+        self._last_heard = ""
         self._halt_stream_rotated = rotated
         self._discard_next_prehalt = was_open and not rotated
         self._pending_timeout_tokens.clear()
@@ -378,11 +382,13 @@ class CaptionFront(RealtimeFront):
                 # actuation so ZERO clicks/keys fire during speech, while letting read-only
                 # VLM planning finish so backchannels/side-talk incur 0 ms wasted replanning!
                 self._speech_frozen = True
+                self._partial_speech_gen = self._gen
                 self._audio_gate.clear()
                 self.t_speech_start = self._utt_start_at
                 self.log("realtime: speech started (actuation gated, preserving inference)")
             else:
                 self._speech_frozen = False
+                self._partial_speech_gen = -1
                 self._speech_started()
         if self.lost:
             self.lost.cancel()
@@ -390,6 +396,7 @@ class CaptionFront(RealtimeFront):
 
     def _end(self) -> None:
         self.talking = False
+        self._partial_speech_gen = -1
         if self.lost:
             self.lost.cancel()
             self.lost = None
@@ -397,10 +404,14 @@ class CaptionFront(RealtimeFront):
     def _never_ended(self) -> None:
         partial_txt = (self.so_far or "").strip()
         self.log("realtime: utterance timed out, handling partial safely")
-        if self._speech_frozen and bare_alnum(partial_txt):
+        p_gen = int(getattr(self, "_partial_speech_gen", -1))
+        same_partial_yield = p_gen >= 0 and (
+            self._is_same_task_yield(p_gen) if hasattr(self, "_is_same_task_yield") else (self._gen == p_gen)
+        )
+        if (self._speech_frozen or same_partial_yield) and bare_alnum(partial_txt):
             # Register a generation-scoped pending token BEFORE clearing `self.talking` so neither
             # a waiting resume loop nor a retired older generation's cleanup can open the gate.
-            gen0 = self._gen
+            gen0 = p_gen if p_gen >= 0 else self._gen
             self._next_timeout_token += 1
             tok = self._next_timeout_token
             self._pending_timeout_tokens.add((gen0, tok))
@@ -423,6 +434,7 @@ class CaptionFront(RealtimeFront):
         tok: int = 0,
     ) -> None:
         """On a dangling partial that never finalized, halt ONLY if it was a STOP/UNCERTAIN; otherwise resume safely."""
+        self._pending_speech_classify = int(getattr(self, "_pending_speech_classify", 0)) + 1
         try:
             verdict = await self._classify_utterance(
                 partial_txt,
@@ -431,7 +443,10 @@ class CaptionFront(RealtimeFront):
                 awaiting_answer=self.asked,
                 acoustic_rel_db=rel_db,
             )
-            if self._gen != gen0 or self._audio_stopped:
+            if self._audio_stopped:
+                return
+            same_task = self._is_same_task_yield(gen0) if hasattr(self, "_is_same_task_yield") else (self._gen == gen0)
+            if not same_task:
                 return
             if (verdict.intent == "STOP" and verdict.addressed) or verdict.uncertain or verdict.intent == "UNCERTAIN":
                 self.log(f"realtime: timed-out partial {partial_txt!r} -> {verdict.intent}; halting safely")
@@ -441,6 +456,7 @@ class CaptionFront(RealtimeFront):
                 await self.hands.status("stopped", "Stopped", self.steps)
                 return
         finally:
+            self._pending_speech_classify = max(0, int(getattr(self, "_pending_speech_classify", 0)) - 1)
             self._pending_timeout_tokens.discard((gen0, tok))
             if self._gen == gen0:
                 self._release_speech_gate_if_idle()
@@ -497,10 +513,10 @@ class CaptionFront(RealtimeFront):
 
         if self._speech_frozen:
             # NEVER cancel an in-flight mid-task classification when trailing background noise
-            # arrives: serialize in FIFO order with per-utterance RMS and listener epoch so
-            # real corrections survive while retired listening-session corrections cannot leak.
+            # arrives: serialize in FIFO order stamped with enqueue-time `self._gen`, per-utterance
+            # RMS, and listener epoch so queued Task A speech can NEVER be attributed to newer Task C!
             self._midtask_q.put_nowait(
-                (text.strip(), self.so_far, self.t_stop, rel_db, utt_rms, self._listen_epoch, bool(self.listening))
+                (text.strip(), self.so_far, self.t_stop, rel_db, utt_rms, self._listen_epoch, bool(self.listening), self._gen)
             )
             if not self._midtask_worker or self._midtask_worker.done():
                 self._midtask_worker = asyncio.create_task(self._drain_midtask_queue())
@@ -508,6 +524,7 @@ class CaptionFront(RealtimeFront):
             return
 
         clean = text.strip()
+        self._last_heard = clean
         if self._pending_timer:
             self._pending_timer.cancel()
             self._pending_timer = None
@@ -533,6 +550,21 @@ class CaptionFront(RealtimeFront):
             self._pending_clause_at = 0.0
             self._pending_clause_listening = False
         if prefix and clean and bare_alnum(clean) != bare_alnum(prefix):
+            # Guard against faint stray trailing background words (rel_db <= -10 dB) corrupting
+            # an already-captured foreground command — keep & flush the held foreground prefix!
+            if self._last_utt_rel_db is not None and self._last_utt_rel_db <= -10.0 and len(bare_alnum(clean)) <= 8:
+                self.log(f"realtime: ignoring faint trailing fragment {clean!r} (rel_db={self._last_utt_rel_db:.1f}) while keeping {prefix!r}")
+                self._pending_clause = prefix
+                self._pending_clause_at = now
+                self._pending_clause_epoch = self._listen_epoch
+                self._pending_clause_listening = bool(self.listening)
+                self._last_heard = prefix
+                if self._pending_timer:
+                    self._pending_timer.cancel()
+                self._pending_timer = asyncio.get_running_loop().call_later(
+                    0.4, self._flush_pending_clause, self._listen_epoch
+                )
+                return
             combined = f"{prefix} {clean}"
             self.log(f"realtime: stitched continuation {prefix!r} + {clean!r} -> {combined!r}")
             self._stitched_text = combined
@@ -551,17 +583,24 @@ class CaptionFront(RealtimeFront):
         """Process queued mid-task utterances strictly in order; STOP preempts queued redirects."""
         try:
             while not self._midtask_q.empty():
-                gen0 = self._gen
                 q_item = self._midtask_q.get_nowait()
-                if len(q_item) >= 7:
+                if len(q_item) >= 8:
+                    said, partial_hint, t_stop, rel_db, utt_rms, q_epoch, q_was_listening, gen0 = q_item[:8]
+                elif len(q_item) >= 7:
                     said, partial_hint, t_stop, rel_db, utt_rms, q_epoch, q_was_listening = q_item[:7]
+                    gen0 = self._gen
                 elif len(q_item) >= 6:
                     said, partial_hint, t_stop, rel_db, utt_rms, q_epoch = q_item[:6]
                     q_was_listening = bool(self.listening)
+                    gen0 = self._gen
                 else:
                     said, partial_hint, t_stop, rel_db, utt_rms = q_item[:5]
                     q_epoch = self._listen_epoch
                     q_was_listening = bool(self.listening)
+                    gen0 = self._gen
+                same_task = self._is_same_task_yield(gen0) if hasattr(self, "_is_same_task_yield") else (self._gen == gen0)
+                if not same_task or self._audio_stopped:
+                    continue
                 await self._handle_midtask_speech(
                     said,
                     partial_hint,
@@ -583,7 +622,8 @@ class CaptionFront(RealtimeFront):
         stop_hit = False
         try:
             while not detour_t.done():
-                if self._gen != gen0 or self._audio_stopped:
+                same_detour = self._is_same_task_yield(gen0) if hasattr(self, "_is_same_task_yield") else (self._gen == gen0)
+                if not same_detour or self._audio_stopped:
                     detour_t.cancel()
                     await asyncio.gather(detour_t, return_exceptions=True)
                     return None, True
@@ -592,16 +632,25 @@ class CaptionFront(RealtimeFront):
                     q_said, q_part, _, q_db, _ = q_item[:5]
                     q_epoch = q_item[5] if len(q_item) >= 6 else None
                     q_was_on = bool(q_item[6]) if len(q_item) >= 7 else False
+                    q_gen0 = q_item[7] if len(q_item) >= 8 else gen0
+                    q_same = self._is_same_task_yield(q_gen0) if hasattr(self, "_is_same_task_yield") else (self._gen == q_gen0)
+                    if not q_same:
+                        continue
                     if bare_alnum(q_said):
-                        qv = await self._classify_utterance(
-                            q_said,
-                            active_task=self.request,
-                            recent_tasks=past,
-                            partial_hint=q_part,
-                            awaiting_answer=self.asked,
-                            acoustic_rel_db=q_db,
-                        )
-                        if self._gen != gen0 or self._audio_stopped:
+                        self._pending_speech_classify = int(getattr(self, "_pending_speech_classify", 0)) + 1
+                        try:
+                            qv = await self._classify_utterance(
+                                q_said,
+                                active_task=self.request,
+                                recent_tasks=past,
+                                partial_hint=q_part,
+                                awaiting_answer=self.asked,
+                                acoustic_rel_db=q_db,
+                            )
+                        finally:
+                            self._pending_speech_classify = max(0, int(getattr(self, "_pending_speech_classify", 0)) - 1)
+                        q_still_same = self._is_same_task_yield(q_gen0) if hasattr(self, "_is_same_task_yield") else (self._gen == q_gen0)
+                        if not q_still_same or self._audio_stopped:
                             detour_t.cancel()
                             await asyncio.gather(detour_t, return_exceptions=True)
                             return None, True
@@ -615,6 +664,10 @@ class CaptionFront(RealtimeFront):
                             await self.hands.status("stopped", msg, self.steps)
                             stop_hit = True
                             break
+                        if self._gen != gen0:
+                            detour_t.cancel()
+                            await asyncio.gather(detour_t, return_exceptions=True)
+                            return None, True
                         if q_epoch is None or (q_epoch == self._listen_epoch and (not q_was_on or self.listening)):
                             deferred_items.append(q_item)
                 else:
@@ -660,16 +713,32 @@ class CaptionFront(RealtimeFront):
             return ep is not None and (ep != self._listen_epoch or (was_on and not self.listening))
 
         past = "\n".join(f"- User: {p['request']} -> {p['result']}" for p in self.past[-3:])
-        verdict = await self._classify_utterance(
-            said,
-            active_task=self.request,
-            recent_tasks=past,
-            partial_hint=partial_hint,
-            awaiting_answer=self.asked,
-            acoustic_rel_db=acoustic_rel_db,
+        self._pending_speech_classify = int(getattr(self, "_pending_speech_classify", 0)) + 1
+        try:
+            verdict = await self._classify_utterance(
+                said,
+                active_task=self.request,
+                recent_tasks=past,
+                partial_hint=partial_hint,
+                awaiting_answer=self.asked,
+                acoustic_rel_db=acoustic_rel_db,
+            )
+        finally:
+            self._pending_speech_classify = max(0, int(getattr(self, "_pending_speech_classify", 0)) - 1)
+        if self._audio_stopped:
+            return
+        # Honor STOP/UNCERTAIN across `user_input` yields belonging to THIS task's lineage ONLY
+        # (never allowing a delayed Task A STOP to cancel a newer Task C!).
+        yield_only_bump = (self._gen != gen0) and (
+            self._is_same_task_yield(gen0) if hasattr(self, "_is_same_task_yield") else False
         )
-        # If halt() / takeover / a newer turn bumped generation while classifying, abort cleanly!
-        if self._gen != gen0 or self._audio_stopped:
+        if self._gen != gen0 and not yield_only_bump:
+            return
+        if yield_only_bump and not (
+            (verdict.intent == "STOP" and verdict.addressed)
+            or verdict.uncertain
+            or verdict.intent == "UNCERTAIN"
+        ):
             return
         db_note = f", rel_db={acoustic_rel_db:.1f}" if acoustic_rel_db is not None else ""
         self.log(
@@ -768,25 +837,38 @@ class CaptionFront(RealtimeFront):
         while True:
             while not self._midtask_q.empty():
                 p_item = self._midtask_q.get_nowait()
-                if len(p_item) >= 7:
+                if len(p_item) >= 8:
+                    p_said, p_part, p_t, p_db, p_rms, p_epoch, p_was_on, p_gen0 = p_item[:8]
+                elif len(p_item) >= 7:
                     p_said, p_part, p_t, p_db, p_rms, p_epoch, p_was_on = p_item[:7]
+                    p_gen0 = gen0
                 elif len(p_item) >= 6:
                     p_said, p_part, p_t, p_db, p_rms, p_epoch = p_item[:6]
-                    p_was_on = False
+                    p_was_on, p_gen0 = False, gen0
                 else:
                     p_said, p_part, p_t, p_db, p_rms = p_item[:5]
-                    p_epoch, p_was_on = None, False
-                if not bare_alnum(p_said):
+                    p_epoch, p_was_on, p_gen0 = None, False, gen0
+                p_same = self._is_same_task_yield(p_gen0) if hasattr(self, "_is_same_task_yield") else (self._gen == p_gen0)
+                if not p_same or not bare_alnum(p_said):
                     continue
-                pv = await self._classify_utterance(
-                    p_said,
-                    active_task=self.request,
-                    recent_tasks=past,
-                    partial_hint=p_part,
-                    awaiting_answer=self.asked,
-                    acoustic_rel_db=p_db,
+                self._pending_speech_classify = int(getattr(self, "_pending_speech_classify", 0)) + 1
+                try:
+                    pv = await self._classify_utterance(
+                        p_said,
+                        active_task=self.request,
+                        recent_tasks=past,
+                        partial_hint=p_part,
+                        awaiting_answer=self.asked,
+                        acoustic_rel_db=p_db,
+                    )
+                finally:
+                    self._pending_speech_classify = max(0, int(getattr(self, "_pending_speech_classify", 0)) - 1)
+                if self._audio_stopped:
+                    return
+                q_yield_only = (self._gen != gen0) and (
+                    self._is_same_task_yield(gen0) if hasattr(self, "_is_same_task_yield") else False
                 )
-                if self._gen != gen0 or self._audio_stopped:
+                if self._gen != gen0 and not q_yield_only:
                     return
                 if pv.intent == "STOP" and pv.addressed:
                     self._clear_midtask_queue()
@@ -799,6 +881,8 @@ class CaptionFront(RealtimeFront):
                     self._speech_frozen = False
                     self.halt()
                     await self.hands.status("stopped", "Paused safely — please confirm whether to stop or continue", self.steps)
+                    return
+                if self._gen != gen0:
                     return
                 if _is_retired(p_epoch, p_was_on):
                     continue
@@ -849,7 +933,18 @@ class CaptionFront(RealtimeFront):
         if self._can_release_audio_gate():
             self._audio_gate.set()
         self.said = merged_said
+        mode_map = {
+            "SWITCH": "switch",
+            "APPEND": "append",
+            "INSERT": "insert",
+            "UNDO": "undo",
+        }
+        self.belief.revise_task(merged_said, mode=mode_map.get(str(final_intent).upper(), "correction"))
         if final_intent == "SWITCH":
+            # Immediately retire superseded Task A before routing B so neither pointer drift
+            # nor reconnect resume can revive Task A during B routing!
+            if hasattr(self, "_retire_active_task"):
+                self._retire_active_task()
             # Fast-route direct app/site switches under generation lock.
             await self._route_and_submit(
                 merged_said,
@@ -872,6 +967,7 @@ class CaptionFront(RealtimeFront):
             expected_gen=new_gen,
             expected_listen_epoch=eff_epoch,
             expected_listen_was_on=eff_was_on,
+            carry_steps=prev_steps,
             carry_notes=prev_notes[-8:] + [carry_note],
             carry_memo=prev_memo,
             carry_risky=prev_risky,
@@ -892,12 +988,15 @@ class CaptionFront(RealtimeFront):
         from .agent import fmt_obs
 
         screen_txt = fmt_obs(obs or {}, shot, limit_chars=4500)
+        belief_txt = self.belief.snapshot() if hasattr(self, "belief") else ""
         prompt = (
             "You are Glide, a full-duplex voice+vision macOS desktop assistant WITH live microphone ASR and TTS. "
             "Answer the user's urgent side question in ONE concise, direct spoken sentence in the user's language "
             "(if they ask whether you can hear them, confirm warmly that you CAN hear them — never claim you lack a microphone; "
-            "for screen questions use ONLY facts visible below). Return JSON: {\"answer\": \"...\"}\n\n"
-            f"Current screen:\n{screen_txt}\n\nUser question/detour: {question}"
+            "for progress questions use the live belief state below; for screen questions use ONLY facts visible below). "
+            "Return JSON: {\"answer\": \"...\"}\n\n"
+            + (f"Live belief state:\n{belief_txt}\n\n" if belief_txt else "")
+            + f"Current screen:\n{screen_txt}\n\nUser question/detour: {question}"
         )
         content: list[dict] = [{"type": "text", "text": prompt}]
         if shot and shot.get("image"):
@@ -923,6 +1022,7 @@ class CaptionFront(RealtimeFront):
         expected_gen: int | None = None,
         expected_listen_epoch: int | None = None,
         expected_listen_was_on: bool = False,
+        carry_steps: list[str] | None = None,
         carry_notes: list[str] | None = None,
         carry_memo: str = "",
         carry_risky: bool = False,
@@ -940,6 +1040,7 @@ class CaptionFront(RealtimeFront):
             expected_gen=expected_gen,
             expected_listen_epoch=expected_listen_epoch,
             expected_listen_was_on=expected_listen_was_on,
+            carry_steps=carry_steps,
             carry_notes=carry_notes,
             carry_memo=carry_memo,
             carry_risky=carry_risky,
@@ -1076,6 +1177,10 @@ class CaptionFront(RealtimeFront):
 
 
 def front(cfg: dict, *a, **k) -> RealtimeFront:
+    from .minicpm_realtime import MiniCPMRealtimeFront, is_minicpm_realtime
+
+    if is_minicpm_realtime(cfg.get("realtime")):
+        return MiniCPMRealtimeFront(cfg, *a, **k)
     if not cfg["realtime"].get("model"):
         return CaptionFront(cfg, *a, **k)
     from .gemini_live import GeminiLiveFront, is_gemini_live

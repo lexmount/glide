@@ -6,14 +6,17 @@
 # for example, there is no voice, but typed tasks work. Settings shows what is on.
 
 # Which model set to use. Each set needs only the keys marked with its name below.
-#   deepseek  default: ultra-fast, low-cost DeepSeek V4.1 Flash for every role
-#   openai    native OpenAI Realtime audio WebSocket + DeepSeek V4.1 Flash execution
+#   deepseek  default (Glide v3 Fast): Doubao 100ms streaming ASR + DeepSeek V4.1 Flash (Stream-and-Act S1 + Shared-KV S2)
+#   openai    Glide v3 Realtime: native OpenAI Realtime WS (S1) + DeepSeek V4.1 Flash (S2)
+#   minicpm   Glide v3 Omni: MiniCPM-o 5.5 native full-duplex omni (S1, VAD anti-snowball) + DeepSeek V4.1 Flash (S2)
 #   volcano   Volcano Engine only: Doubao ASR listens, Doubao Seed operates
 #   mixed     Realtime audio listens, Doubao Seed operates
 models = "deepseek"
 
 [keys]
-# deepseek, openai, mixed: primary model & gateway key (required for deepseek/openai).
+# minicpm (System 1): MiniCPM-o 5.5 Realtime Bearer key (auto-reads ~/.config/minicpmo-node4/team.key if unset)
+MINICPMO_API_KEY = ""
+# minicpm (System 2) + deepseek, openai, mixed: primary reasoning/planning key
 OPENAI_API_KEY = ""
 # optional: Alibaba Cloud Model Studio (if routing any role to Qwen)
 DASHSCOPE_API_KEY = ""

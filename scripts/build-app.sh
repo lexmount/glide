@@ -4,7 +4,8 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT/app"
-swift build -c release 2>&1 | grep -E "error|warning: unre|Compiling|Build complete" | grep -v "^\[" || true
+# Never mask Swift compiler failures: capture output cleanly and fail fast on non-zero exit.
+swift build -c release
 BIN="$(swift build -c release --show-bin-path)"
 APP=build/Glide.app
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -15,7 +16,8 @@ cp ../LICENSE ../THIRD_PARTY_NOTICES "$APP/Contents/Resources/"
 cp ../glide.conf.example "$APP/Contents/Resources/glide.conf.example"  # to start from, in Settings
 if SIGN="$("$ROOT/scripts/local-identity.sh")"; then
   ID="${SIGN%% *}"; KC="${SIGN#* }"
-  OLD="$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')"
+  RAW_OLD="$(security list-keychains -d user)"
+  OLD="$(printf '%s\n' "$RAW_OLD" | tr -d '"' | tr '\n' ' ')"
   trap 'security list-keychains -d user -s $OLD' EXIT
   security list-keychains -d user -s $OLD "$KC"
   codesign --force --options runtime --timestamp=none --entitlements Resources/Glide.entitlements --keychain "$KC" --sign "$ID" "$APP"
@@ -24,4 +26,5 @@ else
   codesign --force --options runtime --entitlements Resources/Glide.entitlements --sign - "$APP"
 fi
 codesign --verify --strict "$APP"
-codesign -d -r- "$APP" 2>&1 | tail -1
+REQ="$(codesign -d -r- "$APP" 2>&1)"
+printf '%s\n' "$REQ" | tail -1

@@ -18,7 +18,7 @@ set -eu
 find_id() {  # name keychain passfile
   [ -f "$2" ] && [ -f "$3" ] || return 1
   security unlock-keychain -p "$(cat "$3")" "$2"
-  id="$(security find-certificate -c "$1" -Z "$2" 2>/dev/null | awk '/SHA-1/{print $3; exit}')"
+  id="$(security find-certificate -c "$1" -Z "$2" 2>/dev/null | awk 'index($0, "SHA-1") > 0 {print $3; exit}')"
   [ -n "$id" ] && echo "$id $2"
 }
 
