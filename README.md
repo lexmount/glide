@@ -50,6 +50,7 @@ Sources: [LiveStage](https://livestage.lexmount.io/) (the first three benchmarks
 ## How it works
 
 - `app/`: the Swift app (floating bar, reading the interface, mouse and keyboard, screenshots, recording, on-screen marks). It listens on 127.0.0.1 only.
+- `win/`: the Windows app, in C#. It offers the brain the same local interface as the Swift app.
 - `brain/`: the Python brain (realtime session, screen sync, running tools, checking results). Doubao streaming speech recognition provides captions and hotwords.
 
 What happens when you ask for something:
@@ -219,6 +220,8 @@ An image with keys inside is set up already. Its settings show nothing about key
 - `make package` puts your `glide.conf` inside, so the app works as soon as its permissions are granted. **Anyone who has this image can read the API keys in it.** It is named `Internal`; share it with colleagues only and never publish it. If the conf uses a gateway on a private network, so does the app.
 - `scripts/package.sh --trial trial.conf` is for people outside: it is named `Trial` and is refused if any model in it needs a private network. The keys can be read here too, so use only keys with a spending limit.
 - `scripts/package.sh` without options leaves the keys out. The user adds them through Settings (⌘, in the ◉ menu).
+
+**Windows (preview).** `scripts/package-win.sh` builds a zip for Windows 10 and 11 on a Mac or Linux machine with the .NET 10 SDK and uv; `--arm64` builds for ARM PCs, and `--conf glide.conf` puts your keys inside, with the same warning as above. Unzip it and start `Glide.exe`; nothing has to be installed and there are no permissions to grant. Hold right Ctrl to talk, tap it twice to keep listening, press Esc twice to stop. So far it has been tested on one PC and one virtual machine (both Windows 11). It cannot operate programs that run as administrator, and says so.
 
 With a Developer ID certificate the image is signed and notarized (`scripts/release-identity.sh` says how to set it up). Notarizing uploads the image to Apple, so one with a conf inside is only signed unless you set `GLIDE_NOTARIZE=1`. Without the certificate it is signed with your local one, and on another Mac the first launch has to be allowed with **Open Anyway** in **System Settings → Privacy & Security**.
 

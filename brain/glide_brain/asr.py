@@ -104,7 +104,7 @@ class Stream:
                    "X-Api-Access-Key": config.secret(self.cfg["token_key"]) or "",
                    "X-Api-Resource-Id": self.cfg["resource"], "X-Api-Connect-Id": str(uuid.uuid4())}
         try:
-            async with websockets.connect(self.cfg["url"], additional_headers=headers, open_timeout=8,
+            async with websockets.connect(self.cfg["url"], additional_headers=headers, open_timeout=8, ssl=config.tls(self.cfg["url"]),
                                           proxy=None, max_size=None) as ws:
                 await ws.send(_frame(_FULL_REQUEST, self._request()))
                 ack = _parse(await ws.recv())
