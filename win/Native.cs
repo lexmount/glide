@@ -19,6 +19,8 @@ static class Native
     [DllImport("user32")] public static extern bool SetForegroundWindow(nint h);
     [DllImport("user32")] public static extern bool ShowWindow(nint h, int c);
     [DllImport("user32")] public static extern bool IsIconic(nint h);
+    [DllImport("user32")] public static extern bool IsWindowEnabled(nint h);
+    [DllImport("user32")] public static extern nint GetLastActivePopup(nint h);
     [DllImport("user32")] public static extern bool IsWindowVisible(nint h);
     [DllImport("user32")] public static extern bool EnumWindows(EnumProc f, nint l);
     [DllImport("user32")] public static extern uint GetWindowThreadProcessId(nint h, out uint pid);

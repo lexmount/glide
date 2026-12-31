@@ -25,6 +25,7 @@ static class Apps
 
     static bool Front(nint h)
     {
+        if (!IsWindowEnabled(h)) h = GetLastActivePopup(h);  // a dialog has to be answered first
         for (int i = 0; i < 4; i++)
         {
             if (i > 1) { ShowWindow(h, 6); Thread.Sleep(200); }  // only a window that is being restored gets past one of an administrator
@@ -37,11 +38,12 @@ static class Apps
     public static string? Open(string name)
     {
         bool Same(string n) => n.Equals(name, StringComparison.CurrentCultureIgnoreCase);
-        var min = AllWindows().Where(h => IsWindowVisible(h) && Title(h) != "").ToList();
-        var app = Installed().Keys.FirstOrDefault(Same) ?? Installed().Keys.Where(n => n.Contains(name, StringComparison.CurrentCultureIgnoreCase)).MinBy(n => n.Length);
+        var min = AllWindows().Where(h => IsWindowVisible(h) && Title(h) != "" && Class(h) != "Windows.UI.Core.CoreWindow").ToList();  // (that is the inside of a store app, on its own while the app is minimized)
+        var app = Installed().Keys.FirstOrDefault(Same) ?? Installed().Keys.Where(n => n.Contains(name, StringComparison.CurrentCultureIgnoreCase)).MinBy(n => n.Length)
+            ?? Installed().Keys.Where(n => name.EndsWith(" " + n, StringComparison.CurrentCultureIgnoreCase)).MaxBy(n => n.Length);  // "Microsoft Word" is listed as "Word"
         var run = min.FirstOrDefault(h => Class(h) is not ("Progman" or "WorkerW" or "Shell_TrayWnd") && (Same(Ui.AppName(h)) || Ui.Described(h) is string own && (Same(own) || Same(Path.GetFileNameWithoutExtension(own))) || app != null && Ui.AppName(h).Equals(app, StringComparison.CurrentCultureIgnoreCase)));
         if (run != 0) return Front(run) ? null : $"{name} did not come to the front";
-        if (app == null) return $"no app named {name}";
+        if (app == null) return $"no app named {name}: it is not among the {Installed().Count} apps of the Start menu, so it is most likely not installed";
         var before = GetForegroundWindow(); Process.Start(new ProcessStartInfo("explorer.exe", "shell:AppsFolder\\" + Installed()[app]) { UseShellExecute = true });
         for (int i = 0; i < 80; i++) { Thread.Sleep(100); var h = GetForegroundWindow(); if (h != before && h != 0 && Title(h) != "") { Thread.Sleep(400); return null; }
             if (i > 15 && AllWindows().FirstOrDefault(w => !min.Contains(w) && Wins().Contains(w)) is var late && late != 0) return Front(late) ? null : $"{app} opened behind another window"; }
