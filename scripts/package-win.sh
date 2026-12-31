@@ -4,9 +4,11 @@
 #
 #   scripts/package-win.sh [--arm64]                    no keys inside; the user adds glide.conf
 #   scripts/package-win.sh [--arm64] --conf glide.conf  with this conf inside, for colleagues
+#   scripts/package-win.sh [--arm64] --trial trial.conf with this conf inside, for people outside
 #
-# Anyone who has a package with a conf inside can read the keys in it. It is named
-# Internal and must never leave the company.
+# Anyone who has a package with a conf inside can read the keys in it. The one made with
+# --conf is named Internal and must never leave the company. Give --trial only keys with a
+# spending limit; it is refused if it needs a private network.
 #
 # Glide.exe is the only file to sign (Python's own files are signed by its makers). To
 # pack one that was signed elsewhere: GLIDE_SIGNED_EXE=path/to/Glide.exe scripts/package-win.sh
@@ -14,10 +16,16 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; ARCH=x64; PYARCH=amd64; WHEELS=x86_64-pc-windows-msvc; CONF=""; KIND=""; PYV=3.13.8
 [ "${1:-}" != --arm64 ] || { ARCH=arm64; PYARCH=arm64; WHEELS=aarch64-pc-windows-msvc; shift; }
-if [ "${1:-}" = --conf ]; then KIND=-Internal; CONF="$2"; [ -f "$CONF" ] || { echo "no such file: $CONF" >&2; exit 1; }; fi
+case "${1:-}" in --conf) KIND=-Internal ;; --trial) KIND=-Trial ;; esac
+if [ -n "$KIND" ]; then CONF="$2"; [ -f "$CONF" ] || { echo "no such file: $CONF" >&2; exit 1; }; fi
 DOTNET="${DOTNET:-dotnet}"; for t in "$DOTNET" uv curl zip; do command -v "$t" >/dev/null || { echo "$t is needed" >&2; exit 1; }; done
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 mkdir -p "$ROOT/dist" "$ROOT/win/build"; STAGE="$(mktemp -d "$ROOT/win/build/zip.XXXXXX")"; trap 'rm -rf "${STAGE:?}"' EXIT; APP="$STAGE/Glide"
+if [ "$KIND" = -Trial ]; then
+  mkdir "$STAGE/home"
+  HOME="$STAGE/home" GLIDE_BUNDLED_CONF="$CONF" PYTHONPATH="$ROOT/brain" UV_CACHE_DIR="$(uv cache dir)" UV_PYTHON_INSTALL_DIR="$(uv python dir)" \
+    uv run -q --no-project --python 3.13 --with httpx==0.28.1 --with websockets==15.0.1 python -B "$ROOT/scripts/public-hosts.py"
+fi
 "$DOTNET" publish "$ROOT/win/Glide.csproj" -c Release -r "win-$ARCH" --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o "$APP" >"$STAGE/log" 2>&1 || { grep -E 'error' "$STAGE/log" | sort -u; exit 1; }
 if [ -n "${GLIDE_SIGNED_EXE:-}" ]; then cp "$GLIDE_SIGNED_EXE" "$APP/Glide.exe"; fi
 PY="$ROOT/win/build/python-$PYV-$PYARCH.zip"
