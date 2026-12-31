@@ -424,6 +424,14 @@ class PushToTalk(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.4)
             self.assertEqual((len(f.goals), f.task_open, f.hands.states[-1]), (1, False, "stopped"))
 
+    async def test_a_stopped_task_can_be_carried_on(self):
+        for f in self.fronts:
+            await self.say(f, "写一首诗")
+            f.steps = ["打开 便签"]
+            self.assertIn("继续", f.halt())
+            self.assertEqual((f.task_open, f.past[-1]["request"], f.past[-1]["steps"]), (False, "写一首诗", ["打开 便签"]))
+            self.assertEqual((f.halt(), len(f.past)), ("已停止", 1))  # nothing was running
+
     async def test_stop_in_other_words(self):
         for f in self.fronts:
             for said, kind, left in (("先不弄了", "stop", 1), ("这个特别长的词是什么意思", "command", 2)):
@@ -748,7 +756,9 @@ class Turns(unittest.IsolatedAsyncioTestCase):
             self.f.past.clear()
             await self.say("写一首诗")
             await self.say(words, kind, 0.6)
-            self.assertEqual((self.f.task_open, self.f.past, self.f.set_aside), (False, [], None), words)
+            self.assertEqual((self.f.task_open, self.f.set_aside, len(self.f.past)), (False, None, 1), words)
+            self.assertTrue(self.f.past[0]["request"].startswith("写一首诗"), words)  # to be carried on if they say so
+            self.assertNotEqual(self.f.past[0]["result"], "好了", words)
 
     async def test_stop_that_the_final_text_misheard(self):
         for partial, final, stops in (("停下", "听下。", True), ("停", "停车场在哪", False), ("打开", "打开", False)):

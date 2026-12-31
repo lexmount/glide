@@ -53,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "输入任务…", action: #selector(askTask), keyEquivalent: "")
         listenItem.target = self
         menu.addItem(listenItem)
+        menu.addItem(withTitle: "停下（连按两下 Esc）", action: #selector(stopTask), keyEquivalent: "")
         menu.addItem(withTitle: "显示浮条", action: #selector(showBar), keyEquivalent: "")
         menu.addItem(withTitle: "权限…", action: #selector(openPermissions), keyEquivalent: "")
         let models = NSMenuItem(title: "模型组合", action: nil, keyEquivalent: "")
@@ -74,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         overlay.onSubmit = { [weak self] t in self?.give(t) }
         overlay.onToggleListen = { [weak self] in self?.toggleListening() }
         overlay.onMic = { [weak self] in self?.micPressed() }
+        overlay.onStop = { [weak self] in self?.stopTask() }
         overlay.onCheckPerms = { [weak self] in self?.openPermissions() }
         overlay.onSettings = { [weak self] in self?.openSettings() }
         overlay.onQuit = { [weak self] in self?.quit() }
@@ -366,12 +368,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         overlay.show(state: "idle", text: "", steps: [])
     }
 
+    /// The stop button, or Esc twice.
+    @objc func stopTask() {
+        Input.abort = true  // typing or a drag ends in the middle
+        Input.release()
+        _ = Input.hold([])
+        endTalk(cancelled: true)
+        toBrain(["type": "stop"])
+        overlay.show(state: "stopped", text: "已停止", steps: nil)
+    }
+
     func keyDown(_ e: NSEvent) {
-        guard e.keyCode == 53 else { return }  // esc
+        guard e.keyCode == 53, e.cgEvent?.getIntegerValueField(.eventSourceUserData) != Input.tag else { return }  // the user's Esc
         if Date().timeIntervalSince(lastEsc) < 1.0 {
-            endTalk(cancelled: true)
-            toBrain(["type": "stop"])
-            overlay.show(state: "stopped", text: "已停止", steps: nil)
+            stopTask()
             lastEsc = .distantPast
         } else {
             lastEsc = Date()
@@ -472,6 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             toBrain(["type": "task", "text": b["text"] as? String ?? ""])
             return ["ok": true]
         case "/stop":  // like Esc twice
+            Input.abort = true
             Input.release()
             _ = Input.hold([])
             toBrain(["type": "stop"])
