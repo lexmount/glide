@@ -35,6 +35,7 @@ try:
 except ImportError:  # pragma: no cover - optional on minimal macOS bundles
     np = None  # type: ignore[assignment]
 
+from . import config
 from .controller_worker import validate_controller_ast
 from .llm import LLM
 
@@ -386,7 +387,10 @@ async def generate_controller(
     return None, last_err
 
 
-# -- OS-level process sandboxing helpers (macOS Seatbelt + Linux rlimits) ---
+# -- OS-level process sandboxing helpers (macOS Seatbelt + Linux seccomp) ---
+
+has_os_sandbox = config.has_os_sandbox
+
 
 def _sb_escape(path: str) -> str:
     return path.replace("\\", "\\\\").replace('"', '\\"')
@@ -487,17 +491,12 @@ try:
 except Exception:
     pass
 
-try:
-    import pyseccomp as _sc
-    _g = _sc.SyscallFilter(defaction=_sc.ALLOW)
-    for _name in ("socket", "socketpair", "connect", "clone", "clone3", "fork", "vfork", "execve", "execveat", "io_uring_setup"):
-        try:
-            _g.add_rule(_sc.ERRNO(1), _name)
-        except Exception:
-            pass
-    _g.load()
-except Exception:
+if sys.platform == "darwin":
     pass
+elif sys.platform.startswith("linux"):
+    import pyseccomp as _sc  # fail closed: never execute generated code without seccomp
+else:
+    raise RuntimeError(f"no OS sandbox available on {sys.platform}")
 
 def _ns(mod, names):
     return types.SimpleNamespace(**{k: getattr(mod, k) for k in names if hasattr(mod, k)})
@@ -543,6 +542,17 @@ _safe_builtins = {
 _safe_builtins["__import__"] = _safe_import
 
 _code = sys.stdin.read()
+if sys.platform.startswith("linux"):
+    _g = _sc.SyscallFilter(defaction=_sc.ALLOW)
+    for _name in (
+        "socket", "socketpair", "connect", "clone", "clone3", "fork", "vfork",
+        "execve", "execveat", "io_uring_setup", "open", "openat", "openat2",
+    ):
+        try:
+            _g.add_rule(_sc.ERRNO(1), _name)
+        except Exception:
+            pass
+    _g.load()
 _tree = ast.parse(_code)
 _space = {
     "__builtins__": _safe_builtins,
@@ -582,6 +592,8 @@ def _validate_solve_ast(code: str) -> None:
 
 
 def _solve_cmd(timeout_s: float) -> list[str]:
+    if not has_os_sandbox():
+        raise RuntimeError("solve requires an OS sandbox (macOS sandbox-exec or Linux pyseccomp)")
     base = [sys.executable, "-I", "-c", _SOLVE_CHILD_BOOTSTRAP, str(float(timeout_s))]
     return macos_sandbox_cmd(base)
 

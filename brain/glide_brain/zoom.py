@@ -12,12 +12,28 @@ space are mapped accurately back to screen points without drift.
 from __future__ import annotations
 
 import base64
+import importlib.util
+import sys
 from dataclasses import dataclass
 
 try:
     import numpy as np
 except ImportError:  # pragma: no cover - optional on minimal macOS bundles
     np = None  # type: ignore[assignment]
+
+
+def _module_available(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def has_cv2() -> bool:
+    """True when both OpenCV (`cv2`) and `numpy` can be imported."""
+    return _module_available("cv2") and _module_available("numpy")
 
 
 @dataclass

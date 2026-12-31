@@ -9,6 +9,7 @@ An app packaged with keys inside is set up already: it goes by its own conf file
 from __future__ import annotations
 
 import functools
+import importlib.util
 import json
 import os
 import re
@@ -137,6 +138,22 @@ def tls(url: str) -> ssl.SSLContext | None:
     """Whom to trust: the system's certificates and the usual ones. A new Windows PC
     has few of them; its own programs fetch a missing one when they need it."""
     return _trusted() if url.startswith("wss:") else None
+
+
+def has_os_sandbox() -> bool:
+    """True only when this host can enforce an OS-level process sandbox
+    (macOS Seatbelt `/usr/bin/sandbox-exec`, or Linux `pyseccomp`).
+    No OS sandbox -> no generated code (`solve` or `controller`)."""
+    if sys.platform == "darwin":
+        return Path("/usr/bin/sandbox-exec").is_file()
+    if sys.platform.startswith("linux"):
+        if "pyseccomp" in sys.modules:
+            return sys.modules["pyseccomp"] is not None
+        try:
+            return importlib.util.find_spec("pyseccomp") is not None
+        except (ImportError, ValueError):
+            return False
+    return False
 
 
 def native(text: str) -> str:

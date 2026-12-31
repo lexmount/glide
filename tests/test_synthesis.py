@@ -1401,6 +1401,94 @@ class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
             {"actions": [{"type": "click", "x": 10, "y": 20}, {"type": "done", "say": "ok"}]},
         )
 
+    def _make_front_with_s2(self):
+        cfg = json.loads(json.dumps(config.DEFAULTS))
+        cfg["realtime"].update(model="", speak=False, stream=False, head_start=False, verify=False)
+        cfg["system2"].update(allow_solve=True, allow_controller=True)
+        cfg = config.at_providers(cfg)
+
+        class FakeHands:
+            async def observe(self, **k):
+                return {"app": "Notepad", "window": "Untitled", "pid": 1, "elements": [], "apps": ["Notepad"]}
+
+            async def call(self, path, body=None):
+                return {"pid": 1, "apps": ["Notepad"], "own_pid": 1}
+
+            async def act(self, op):
+                return {"ok": True}
+
+            async def status(self, state, text=None, steps=None):
+                pass
+
+            async def note(self, text):
+                pass
+
+        return cfg, captions.front(cfg, FakeHands(), lambda m: None)
+
+    async def test_no_os_sandbox_disables_solve_and_controller_on_windows_and_linux(self):
+        from unittest import mock
+
+        # 1. Pretend to be on Windows (no OS sandbox): allow_solve & allow_controller are forced off
+        #    on RealtimeFront whatever the conf says, and their lines are omitted from _drive_prompt().
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertFalse(config.has_os_sandbox())
+            self.assertFalse(code_brain.has_os_sandbox())
+            cfg, f = self._make_front_with_s2()
+            # Conf explicitly enabled both, yet RealtimeFront switches both off:
+            self.assertTrue(cfg["system2"]["allow_solve"])
+            self.assertTrue(cfg["system2"]["allow_controller"])
+            self.assertFalse(f.system2_cfg["allow_solve"])
+            self.assertFalse(f.system2_cfg["allow_controller"])
+            prompt = f._drive_prompt()
+            self.assertNotIn('{"type": "solve"', prompt)
+            self.assertNotIn('{"type": "controller"', prompt)
+            with self.assertRaises(RuntimeError):
+                code_brain.run_solve("print(1 + 1)")
+            with self.assertRaises(RuntimeError):
+                await code_brain.run_solve_async("print(1 + 1)")
+            with self.assertRaises(RuntimeError):
+                controller.VisionController(f, "def control(io):\n    pass\n", "test")
+            _, note, bad = await f._drive_act({"type": "solve", "code": "print(1 + 1)"})
+            self.assertTrue(bad)
+            self.assertIn("solve", note)
+            acted, nxt = await f._run_controller("test", {"type": "controller", "goal": "test"})
+            self.assertFalse(acted)
+            self.assertIsNone(nxt)
+
+        # 2. Pretend to be on Linux without pyseccomp: same fail-closed rule applies, and
+        #    controller_worker._apply_seccomp fails closed instead of swallowing ImportError.
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.dict(sys.modules, {"pyseccomp": None}):
+            self.assertFalse(config.has_os_sandbox())
+            _, f_lin = self._make_front_with_s2()
+            self.assertFalse(f_lin.system2_cfg["allow_solve"])
+            self.assertFalse(f_lin.system2_cfg["allow_controller"])
+            prompt_lin = f_lin._drive_prompt()
+            self.assertNotIn('{"type": "solve"', prompt_lin)
+            self.assertNotIn('{"type": "controller"', prompt_lin)
+            with self.assertRaises(RuntimeError):
+                code_brain.run_solve("print(1 + 1)")
+            with self.assertRaises(ImportError):
+                controller_worker._apply_seccomp()
+
+        # 3. Pretend to be on macOS without /usr/bin/sandbox-exec: also fails closed.
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(Path, "is_file", return_value=False):
+            self.assertFalse(config.has_os_sandbox())
+
+    async def test_missing_cv2_omits_zoom_and_controller_from_prompt(self):
+        from unittest import mock
+
+        with mock.patch.dict(sys.modules, {"cv2": None}):
+            self.assertFalse(zoom.has_cv2())
+            _, f = self._make_front_with_s2()
+            prompt = f._drive_prompt()
+            self.assertNotIn('{"type": "zoom"', prompt)
+            self.assertNotIn('{"type": "controller"', prompt)
+            if code_brain.has_os_sandbox():
+                self.assertIn('{"type": "solve"', prompt)
+            _, note, bad = await f._drive_act({"type": "zoom", "rect": [0, 0, 100, 100]})
+            self.assertTrue(bad)
+            self.assertIn("cv2", note)
+
 
 if __name__ == "__main__":
     unittest.main()

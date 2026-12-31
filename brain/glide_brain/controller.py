@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .code_brain import macos_sandbox_cmd
+from .code_brain import has_os_sandbox, macos_sandbox_cmd
 from .controller_worker import validate_controller_ast
 from .ring import SharedFrameReader, SharedFrameWriter
 
@@ -42,6 +42,8 @@ class VisionController:
         user_uid: int | None = None,
         log=print,
     ) -> None:
+        if not has_os_sandbox():
+            raise RuntimeError("controller requires an OS sandbox (macOS sandbox-exec or Linux pyseccomp)")
         validate_controller_ast(code)
         self.front = front
         self.hands = front.hands
@@ -133,6 +135,8 @@ class VisionController:
         self._pump_task = asyncio.create_task(pump())
 
     async def run(self) -> None:
+        if not has_os_sandbox():
+            raise RuntimeError("controller requires an OS sandbox (macOS sandbox-exec or Linux pyseccomp)")
         self.started_at = time.perf_counter()
         self.last_act_t = self.started_at
         self.code_path.write_text(self.code, encoding="utf-8")

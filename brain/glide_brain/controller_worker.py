@@ -1235,21 +1235,22 @@ class MelodyMatcher:
 
 
 def _apply_seccomp() -> None:
-    try:
-        import pyseccomp as seccomp  # type: ignore
+    if sys.platform == "darwin":
+        return  # macOS Seatbelt `(deny default)` wraps this process externally
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError(f"controller worker requires an OS sandbox (unsupported platform: {sys.platform})")
+    import pyseccomp as seccomp  # type: ignore  # fail closed if missing on Linux
 
-        guard = seccomp.SyscallFilter(defaction=seccomp.ALLOW)
-        for sc in (
-            "socket", "socketpair", "connect", "clone", "clone3", "fork",
-            "vfork", "execve", "execveat", "io_uring_setup",
-        ):
-            try:
-                guard.add_rule(seccomp.ERRNO(1), sc)
-            except Exception:
-                pass
-        guard.load()
-    except ImportError:
-        pass
+    guard = seccomp.SyscallFilter(defaction=seccomp.ALLOW)
+    for sc in (
+        "socket", "socketpair", "connect", "clone", "clone3", "fork",
+        "vfork", "execve", "execveat", "io_uring_setup",
+    ):
+        try:
+            guard.add_rule(seccomp.ERRNO(1), sc)
+        except Exception:
+            pass
+    guard.load()
 
 
 def main() -> int:

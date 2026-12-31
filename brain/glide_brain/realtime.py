@@ -36,7 +36,7 @@ from .llm import LLM
 from .line import RECONNECTING, Line
 from .memory import HistoryStore
 from .reflex import ABORT_CONTROL, Reflex, Repeat
-from .zoom import ZoomRegion, make_zoom
+from .zoom import ZoomRegion, has_cv2, make_zoom
 
 INSTRUCTIONS = """你是 Glide，替用户操作这台 Mac 的通用助手。任何 App、任何界面、任何任务你都能像熟练的人一样完成：打开和切换 App、点击、输入、快捷键、滚动、拖动、在画布上画画和手写、读屏幕回答问题、在 App 之间搬运内容、上网查资料……没见过的界面也一样：看屏幕，判断，动手，看结果，再调整。麦克风一直开着。
 对话里会不断给你屏幕（带编号的截图，以及最前面 App 的界面元素清单：编号、角色、名称、状态、当前值、位置）。截图是最前面的窗口，能看到鼠标指针；红色十字是你上一个点击/拖动的落点，用它核对上一步点没点准。旧屏幕只用来回顾，操作一律以编号最大的最新屏幕为准，元素编号也只用最新屏幕里的。
@@ -183,7 +183,10 @@ class RealtimeFront:
         self.line = Line(hands, log)
         self.precise = LLM(cfg.get("precise") or cfg["vision"])  # the strong model, see _drive
         self.checker = LLM(cfg["planner"])  # fast vision model that checks the claimed result
-        self.system2_cfg = cfg.get("system2") or {}
+        self.system2_cfg = dict(cfg.get("system2") or {})
+        if not code_brain.has_os_sandbox():
+            self.system2_cfg["allow_solve"] = False
+            self.system2_cfg["allow_controller"] = False
         s2_spec = self.system2_cfg if self.system2_cfg.get("model") and self.system2_cfg.get("base_url") else (cfg.get("precise") or cfg["vision"])
         self.code_brain = LLM(s2_spec)
         self.clock = SessionClock()
@@ -436,11 +439,26 @@ class RealtimeFront:
 - 用户问知识、要建议、让你想点什么或讲点什么，又没说写到哪里：直接在 done 的 say 里回答，不往屏幕上的输入框里打字，也不为此打开 App。天气、价格、新闻这类会变的才去查。
 - done 的 say 用用户的语言，一句话说结果（20 字以内）；用户问的是内容时直接给出答案，可以 2–4 句。不要表情符号。没做完不要说 done。"""
 
+    def _solve_enabled(self) -> bool:
+        return bool(self.system2_cfg.get("allow_solve", True)) and code_brain.has_os_sandbox()
+
+    def _controller_enabled(self) -> bool:
+        return bool(self.system2_cfg.get("allow_controller", True)) and code_brain.has_os_sandbox() and has_cv2()
+
+    def _zoom_enabled(self) -> bool:
+        return has_cv2()
+
     def _drive_prompt(self) -> str:
-        """The driver's instructions, without the fast hands when there are none."""
+        """The driver's instructions, omitting tools unavailable on this host or config."""
         text = self.DRIVE_PROMPT
         if not self.cfg["reflex"].get("model"):
             text = "".join(x for x in text.splitlines(True) if not x.startswith('{"type": "reflex"'))
+        if not self._controller_enabled():
+            text = "".join(x for x in text.splitlines(True) if not x.startswith('{"type": "controller"'))
+        if not self._solve_enabled():
+            text = "".join(x for x in text.splitlines(True) if not x.startswith('{"type": "solve"'))
+        if not self._zoom_enabled():
+            text = "".join(x for x in text.splitlines(True) if not x.startswith('{"type": "zoom"'))
         if self.system2_cfg.get("allow_shell"):
             text = text + '\n{"type": "shell", "cmd": "…"}（桌面终端可用：执行一条本机 shell 命令并返回输出，适合文件处理、批量整理、查配置或运行脚本）'
         return config.native(places.reword(text, self.precise.spec))
@@ -1081,8 +1099,8 @@ class RealtimeFront:
 
     async def _run_controller(self, goal: str, act: dict) -> tuple[bool, list[dict] | None]:
         """Run a sandboxed 30-60 Hz visual/audio reactive controller while Precise supervises."""
-        if not self.system2_cfg.get("allow_controller", True):
-            self.notes.append("controller：当前配置未启用，请改用 reflex 或自己动手")
+        if not self._controller_enabled():
+            self.notes.append("controller：当前环境未启用（需要操作系统沙盒与视觉依赖），请改用 reflex 或自己动手")
             return False, None
         ctrl_goal = str(act.get("goal") or act.get("do") or goal).strip()
         explicit_code = str(act.get("code") or "").strip()
@@ -1352,6 +1370,8 @@ class RealtimeFront:
                 await asyncio.sleep(min(0.15, max(0.01, end_t - time.perf_counter())))
             return "等待", "等了一下", False
         if kind == "zoom":
+            if not self._zoom_enabled():
+                return "放大", "当前环境未安装视觉依赖（cv2/numpy），无法使用 zoom", True
             rect = act.get("rect")
             if not isinstance(rect, list) or len(rect) != 4:
                 return "放大", "需要 rect=[left, top, width, height]", True
@@ -1386,8 +1406,8 @@ class RealtimeFront:
             self.recall_context = (res.format_text(), res.images)
             return f"回看 {q[:30]}", f"已检索到 {len(res.lines)} 条记录与 {len(res.images)} 张历史截图", False
         if kind == "solve":
-            if not self.system2_cfg.get("allow_solve", True):
-                return "求解", "当前未启用 solve", True
+            if not self._solve_enabled():
+                return "求解", "当前未启用 solve（需要操作系统沙盒支持）", True
             try:
                 out = await code_brain.run_solve_async(str(act.get("code") or ""), timeout_s=3.0)
                 return "纯计算求解", f"输出：\n{out}", False
