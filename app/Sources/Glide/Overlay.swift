@@ -172,12 +172,12 @@ final class RoundButton: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func look(_ name: String, _ a: NSColor, _ b: NSColor, ink: NSColor = .white, tip: String) {
+    func look(_ name: String, _ a: NSColor, _ b: NSColor, ink: NSColor = .white, size: CGFloat = 15, tip: String) {
         disc.colors = [a.cgColor, b.cgColor]
         if name != symbol {
             symbol = name
             icon.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold))
+                .withSymbolConfiguration(.init(pointSize: size, weight: .semibold))
         }
         icon.contentTintColor = ink
         toolTip = tip
@@ -201,6 +201,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
     var onSubmit: (String) -> Void = { _ in }
     var onToggleListen: () -> Void = {}
     var onMic: () -> Void = {}
+    var onStop: () -> Void = {}
     var onCheckPerms: () -> Void = {}
     var onSettings: () -> Void = {}
     var onQuit: () -> Void = {}
@@ -225,10 +226,12 @@ final class Overlay: NSObject, NSTextFieldDelegate {
     private let chip = NSButton()
     private let mic = RoundButton(frame: NSRect(x: 0, y: 0, width: 38, height: 38))
     private let more = NSButton()
+    private let stop = RoundButton(frame: NSRect(x: 0, y: 0, width: 30, height: 30))  // in the place of ⋯ during a task
     private let cardText = NSTextField(wrappingLabelWithString: "")
     private var steps: [String] = []
     private var text = ""
     private var state = "idle"
+    private var working = false  // a task is under way, also while Glide listens or steps aside
     private var listening = false
     private var talking = false  // one sentence, by the button or the key
     private var note = ""  // what a wait is due to: a slow connection, a slow model
@@ -302,7 +305,10 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         more.frame = NSRect(x: 418, y: 15, width: 28, height: 26)
         more.target = self
         more.action = #selector(showMenu)
-        for v in [orb, stateLabel, textLabel, input, chip, mic, more] as [NSView] { bar.addSubview(v) }
+        stop.frame.origin = NSPoint(x: 416, y: 13)
+        stop.look("stop.fill", rgb(0xFB7185), rgb(0xE11D48), size: 12, tip: "停下（也可以连按两下 Esc）")
+        stop.onPress = { [weak self] in self?.onStop() }
+        for v in [orb, stateLabel, textLabel, input, chip, mic, more, stop] as [NSView] { bar.addSubview(v) }
         card.addSubview(cardText)
 
         let d = UserDefaults.standard
@@ -343,6 +349,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
 
     func show(state: String, text: String?, steps: [String]?) {
         self.state = state
+        if state != "listening" { working = ["thinking", "acting"].contains(state) }
         if let text { self.text = text }
         if let steps { self.steps = steps }
         revert?.cancel()
@@ -429,7 +436,11 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         let chipTitle = cardOpen ? "收起" : (steps.isEmpty ? "详情" : "\(steps.count) 步")
         style(chip, title: chipTitle, size: 12, color: NSColor(white: 1, alpha: 0.8), bg: NSColor(white: 1, alpha: 0.1))
 
-        if listening {
+        stop.isHidden = !working || talking
+        more.isHidden = !stop.isHidden
+        if listening && working {  // a pause sign here would seem to be for the task
+            mic.look("mic.slash.fill", rgb(0x6C9BFF), rgb(0x7A55F7), tip: "不再听（任务照常做）")
+        } else if listening {
             mic.look("pause.fill", rgb(0xFB7185), rgb(0xE11D48), tip: "暂停，不再听")
         } else if talking {
             mic.look("stop.fill", rgb(0xFB7185), rgb(0xE11D48), tip: "说完了")
