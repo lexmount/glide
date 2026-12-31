@@ -40,6 +40,8 @@ class VisionController:
         audio_feed_path: str | None = None,
         agent_names: tuple[str, ...] = (),
         user_uid: int | None = None,
+        work_pid: int | None = None,
+        own_pid: int | None = None,
         log=print,
     ) -> None:
         if not has_os_sandbox():
@@ -51,6 +53,15 @@ class VisionController:
         self.do = goal[:400]
         self.log = log
         self.user_uid = user_uid
+        self.work_pid = int(
+            work_pid
+            if work_pid is not None
+            else (getattr(front, "work_pid", 0) or (getattr(front, "obs", None) or {}).get("pid") or 0)
+        )
+        self.own_pid = int(own_pid if own_pid is not None else (getattr(front, "own_pid", 0) or 0))
+        self.front_changed: str = ""
+        self._last_front_check: float = 0.0
+        self._front_watch_task: asyncio.Task | None = None
         self.audio_feed_path = audio_feed_path
         self.agent_names = tuple(agent_names)
         self._owns_frames = shared_frames_path is None
@@ -74,6 +85,8 @@ class VisionController:
         self.held_keys: set[str] = set()
         self.mouse_down = False
         self._pt_per_px: float = 1.0
+        self._origin_x: float = 0.0
+        self._origin_y: float = 0.0
         self._cursor_xy: tuple[float, float] = (0.0, 0.0)
         self._mac_drag_pts: list[list[float]] = []
         self.off_limits: dict[tuple, list[float]] = {}
@@ -93,6 +106,41 @@ class VisionController:
     def relocate(self, obs: dict) -> None:
         return None
 
+    def _to_screen(self, x: float, y: float) -> tuple[float, float]:
+        """Map worker frame pixels -> global screen points (honoring window/display origin)."""
+        return (
+            self._origin_x + float(x) * self._pt_per_px,
+            self._origin_y + float(y) * self._pt_per_px,
+        )
+
+    async def _front_ok(self, *, force: bool = False) -> bool:
+        """Stop immediately if another app came to the front instead of `self.work_pid`."""
+        if self._stop.is_set() or self.front_changed:
+            return False
+        call = getattr(self.hands, "call", None)
+        if not self.work_pid or not callable(call):
+            return True
+        now = time.perf_counter()
+        if not force and (now - self._last_front_check) < 0.20:
+            return True
+        self._last_front_check = now
+        try:
+            r = await asyncio.wait_for(call("/front"), timeout=0.6)
+        except Exception:
+            return True
+        if not isinstance(r, dict):
+            return True
+        fpid = int(r.get("pid") or 0)
+        if fpid and fpid != self.work_pid and fpid != self.own_pid:
+            app_name = str(r.get("app") or f"pid {fpid}")
+            self.front_changed = app_name
+            self.logs.append(f"stopped: {app_name} came to front (pid={fpid}, expected={self.work_pid})")
+            self.log(f"controller stopping: {app_name} (pid={fpid}) came to front (expected pid={self.work_pid})")
+            self._stop.set()
+            await self._shutdown()
+            return False
+        return True
+
     def _is_off_limits(self, x: float, y: float) -> str | None:
         for (_, name, _), (cx, cy, w, h) in self.off_limits.items():
             if abs(x - cx) <= w / 2 + 4 and abs(y - cy) <= h / 2 + 4:
@@ -110,6 +158,8 @@ class VisionController:
 
         shot = await self.hands.call("/screenshot", {"max_width": 1280, "quality": 0.7})
         self._pt_per_px = float(shot.get("pt_per_px") or 1.0)
+        self._origin_x = float(shot.get("origin_x") or 0.0)
+        self._origin_y = float(shot.get("origin_y") or 0.0)
         raw = base64.b64decode(shot["image"])
         bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -123,6 +173,12 @@ class VisionController:
                 try:
                     s = await self.hands.call("/screenshot", {"max_width": w, "quality": 0.6})
                     if s.get("image"):
+                        if s.get("pt_per_px") is not None:
+                            self._pt_per_px = float(s["pt_per_px"])
+                        if s.get("origin_x") is not None:
+                            self._origin_x = float(s["origin_x"])
+                        if s.get("origin_y") is not None:
+                            self._origin_y = float(s["origin_y"])
                         arr = cv2.imdecode(np.frombuffer(base64.b64decode(s["image"]), np.uint8), cv2.IMREAD_COLOR)
                         if arr is not None:
                             if arr.shape[1] != w or arr.shape[0] != h:
@@ -173,10 +229,18 @@ class VisionController:
         )
         t_out = asyncio.create_task(self._read_stdout())
         t_err = asyncio.create_task(self._read_stderr())
+        if self.work_pid and callable(getattr(self.hands, "call", None)):
+            async def _watch_front() -> None:
+                while not self._stop.is_set():
+                    if not await self._front_ok(force=True):
+                        return
+                    await asyncio.sleep(0.25)
+
+            self._front_watch_task = asyncio.create_task(_watch_front())
         try:
             self.exit_code = await self.process.wait()
             await asyncio.gather(t_out, t_err, return_exceptions=True)
-            if self.exit_code != 0:
+            if self.exit_code != 0 and not self.front_changed:
                 self.stuck = 3
         except asyncio.CancelledError:
             await self._shutdown()
@@ -222,12 +286,15 @@ class VisionController:
                             self.gone += 1
                             continue
                 try:
+                    if op in ("move", "down", "up", "key_down", "type", "scroll"):
+                        if not await self._front_ok(force=(op in ("down", "key_down", "type"))):
+                            break
                     if op == "move":
                         x, y = float(cmd["x"]), float(cmd["y"])
                         if x11_in is not None:
                             x11_in.move(x, y)
                         else:
-                            px, py = x * self._pt_per_px, y * self._pt_per_px
+                            px, py = self._to_screen(x, y)
                             self._cursor_xy = (px, py)
                             if self.mouse_down:
                                 self._mac_drag_pts.append([px, py])
@@ -251,13 +318,13 @@ class VisionController:
                                 self.mouse_down = True
                         else:
                             if cmd.get("x") is not None and cmd.get("y") is not None:
-                                self._cursor_xy = (float(cmd["x"]) * self._pt_per_px, float(cmd["y"]) * self._pt_per_px)
+                                self._cursor_xy = self._to_screen(float(cmd["x"]), float(cmd["y"]))
                             cx, cy = self._cursor_xy
                             if hit := self._is_off_limits(cx, cy):
                                 self.kept_off[hit] += 1
                                 continue
                             if btn == 3:
-                                await self.hands.act({"op": "right_click", "x": cx, "y": cy, "quick": True})
+                                await self.hands.act({"op": "right", "x": cx, "y": cy, "quick": True})
                             else:
                                 self.mouse_down = True
                                 self._mac_drag_pts = [[cx, cy]]
@@ -277,7 +344,7 @@ class VisionController:
                             if btn == 1 and self.mouse_down:
                                 self.mouse_down = False
                                 if cmd.get("x") is not None and cmd.get("y") is not None:
-                                    px, py = float(cmd["x"]) * self._pt_per_px, float(cmd["y"]) * self._pt_per_px
+                                    px, py = self._to_screen(float(cmd["x"]), float(cmd["y"]))
                                     self._cursor_xy = (px, py)
                                     self._mac_drag_pts.append([px, py])
                                 pts = self._mac_drag_pts
@@ -293,7 +360,15 @@ class VisionController:
                             x11_in.key_down(k)
                         else:
                             self.held_keys.add(k)
-                            await self.hands.act({"op": "hold", "keys": sorted(self.held_keys)})
+                            payload = {"op": "hold", "keys": sorted(self.held_keys)}
+                            if self.work_pid:
+                                payload["expect_pid"] = self.work_pid
+                            res = await self.hands.act(payload)
+                            if isinstance(res, dict) and res.get("ok") is False and "in front" in str(res.get("error") or "").lower():
+                                self.front_changed = str(res.get("error") or "another app")
+                                self._stop.set()
+                                await self._shutdown()
+                                break
                         self.held_keys.add(k)
                         self.acts += 1
                         self.last_act_t = time.perf_counter()
@@ -314,7 +389,15 @@ class VisionController:
                             if x11_in is not None:
                                 x11_in.type_text(text)
                             else:
-                                await self.hands.act({"op": "type", "text": text, "keys": True})
+                                payload = {"op": "type", "text": text, "keys": True}
+                                if self.work_pid:
+                                    payload["expect_pid"] = self.work_pid
+                                res = await self.hands.act(payload)
+                                if isinstance(res, dict) and res.get("ok") is False and "in front" in str(res.get("error") or "").lower():
+                                    self.front_changed = str(res.get("error") or "another app")
+                                    self._stop.set()
+                                    await self._shutdown()
+                                    break
                             self.acts += 1
                             self.last_act_t = time.perf_counter()
                             self.front.t_last_act = self.last_act_t
@@ -327,8 +410,7 @@ class VisionController:
                         if x11_in is not None:
                             x11_in.scroll(dy, float(cmd["x"]), float(cmd["y"]))
                         else:
-                            px = float(cmd["x"]) * self._pt_per_px
-                            py = float(cmd["y"]) * self._pt_per_px
+                            px, py = self._to_screen(float(cmd["x"]), float(cmd["y"]))
                             await self.hands.act({"op": "scroll", "x": px, "y": py, "dy": dy})
                         self.acts += 1
                 except Exception as exc:
@@ -382,6 +464,10 @@ class VisionController:
 
     async def _cleanup(self) -> None:
         self._stop.set()
+        if self._front_watch_task:
+            self._front_watch_task.cancel()
+            await asyncio.gather(self._front_watch_task, return_exceptions=True)
+            self._front_watch_task = None
         if self._pump_task:
             self._pump_task.cancel()
             await asyncio.gather(self._pump_task, return_exceptions=True)

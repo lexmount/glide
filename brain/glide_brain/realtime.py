@@ -1253,6 +1253,7 @@ class RealtimeFront:
                     except Exception:
                         pass
             try:
+                target_pid = self.work_pid or int(self.obs.get("pid") or 0)
                 ctrl = VisionController(
                     self,
                     code,
@@ -1260,6 +1261,8 @@ class RealtimeFront:
                     shared_frames_path=getattr(self.hands, "shared_frames_path", None),
                     audio_feed_path=str(self.audio_feed.path) if self.audio_feed and self.audio_feed.refresh_enabled() else None,
                     agent_names=extract_agent_names(self.request + "\n" + ctrl_goal),
+                    work_pid=target_pid,
+                    own_pid=self.own_pid,
                     log=lambda m: self.log("realtime: " + m),
                 )
             except Exception as exc:
@@ -1289,9 +1292,10 @@ class RealtimeFront:
                     if self.shot and places.scaled(self.precise.spec):
                         pt = places.to_pixels({"type": "click", "x": sx, "y": sy}, self.shot)
                         sx, sy = float(pt["x"]), float(pt["y"])
-                    await self.hands.act({"op": "click", "x": sx, "y": sy})
-                    self.steps.append(f"点击 Start ({sx:.0f},{sy:.0f}) 并零延迟启动控制器")
-                    self.log(f"realtime: pre-compiled controller live -> clicked Start at ({sx:.0f}, {sy:.0f})")
+                    pt_screen = self._point({"x": sx, "y": sy})
+                    await self.hands.act({"op": "click", **pt_screen})
+                    self.steps.append(f"点击 Start ({pt_screen['x']:.0f},{pt_screen['y']:.0f}) 并零延迟启动控制器")
+                    self.log(f"realtime: pre-compiled controller live -> clicked Start at ({pt_screen['x']:.0f}, {pt_screen['y']:.0f})")
                 except Exception as exc:
                     self.log(f"realtime: start_click failed: {exc}")
             why = "控制器自行结束"
@@ -1335,6 +1339,8 @@ class RealtimeFront:
                 work.cancel()
                 await asyncio.gather(work, return_exceptions=True)
                 self.hands_free = None
+                if ctrl.front_changed:
+                    why = f"前台已切换到 {ctrl.front_changed}"
                 rep = ctrl.report()
                 self.last_ctrl_feedback = rep
                 total_acts += ctrl.acts
@@ -1345,6 +1351,7 @@ class RealtimeFront:
                 crashed_fast = (
                     repair_try == 0
                     and not explicit_code
+                    and not ctrl.front_changed
                     and then is None
                     and ctrl.exit_code not in (None, 0)
                     and (time.perf_counter() - t_start) < 6.0

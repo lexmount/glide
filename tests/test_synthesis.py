@@ -1491,6 +1491,144 @@ class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(bad)
             self.assertIn("cv2", note)
 
+    async def test_start_click_maps_non_zero_window_origin_across_backends(self):
+        import base64
+        import cv2
+
+        blank = np.zeros((120, 160, 3), dtype=np.uint8)
+        ok, enc = cv2.imencode(".jpg", blank)
+        self.assertTrue(ok)
+        img_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+
+        for label, shot_meta, spec_coords, start_click, exp_xy in (
+            # macOS non-(0,0) window screenshot (e.g. Safari offset at (320, 140), Retina 1.25 pt/px)
+            ("mac_window_pixels", {"origin_x": 320.0, "origin_y": 140.0, "pt_per_px": 1.25, "width": 640, "height": 480}, "", [200, 100], (570.0, 265.0)),
+            # macOS non-(0,0) window with 0..1000 scaled coordinates
+            ("mac_window_scaled", {"origin_x": 320.0, "origin_y": 140.0, "pt_per_px": 1.25, "width": 640, "height": 480}, "1000", [500, 500], (720.0, 440.0)),
+            # Full-screen Linux/VM backend at origin (0, 0)
+            ("fullscreen_linux_vm", {"origin_x": 0.0, "origin_y": 0.0, "pt_per_px": 1.0, "width": 1280, "height": 720}, "", [200, 100], (200.0, 100.0)),
+        ):
+            _, f = self._make_front_with_s2()
+            f.precise.spec["coords"] = spec_coords
+            f.shot = {**shot_meta, "image": img_b64}
+            f.obs = {"app": "Safari", "window": "Test", "pid": 101, "elements": []}
+            f.work_pid = 101
+            acts_seen: list[dict] = []
+
+            class OffsetHands:
+                async def call(self, path, body=None):
+                    if path == "/screenshot":
+                        return {"image": img_b64, "width": 160, "height": 120, "origin_x": shot_meta["origin_x"], "origin_y": shot_meta["origin_y"], "pt_per_px": shot_meta["pt_per_px"]}
+                    if path == "/front":
+                        return {"pid": 101, "app": "Safari"}
+                    return {"pid": 101, "apps": ["Safari"], "own_pid": 999}
+
+                async def act(self, op):
+                    acts_seen.append(dict(op))
+                    return {"ok": True}
+
+                async def status(self, state, text=None, steps=None):
+                    pass
+
+                async def note(self, text):
+                    pass
+
+            f.hands = OffsetHands()
+            code = "def control(io):\n    io.sleep(0.45)\n    io.done('ok')\n"
+            await f._run_controller("click start", {"type": "controller", "code": code, "start_click": start_click})
+            clicks = [a for a in acts_seen if a.get("op") == "click"]
+            self.assertEqual(len(clicks), 1, label)
+            self.assertAlmostEqual(clicks[0]["x"], exp_xy[0], delta=1.0, msg=label)
+            self.assertAlmostEqual(clicks[0]["y"], exp_xy[1], delta=1.0, msg=label)
+
+    async def test_controller_right_click_offset_and_stops_when_front_app_changes(self):
+        import base64
+        import cv2
+
+        blank = np.zeros((120, 160, 3), dtype=np.uint8)
+        ok, enc = cv2.imencode(".jpg", blank)
+        self.assertTrue(ok)
+        img_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+
+        # 1. Verify right_click sends op="right" (NOT "right_click") AND applies non-(0,0) origin_x/origin_y + pt_per_px.
+        acts_seen: list[dict] = []
+
+        class MacOffsetHands:
+            async def call(self, path, body=None):
+                if path == "/screenshot":
+                    return {"image": img_b64, "width": 160, "height": 120, "origin_x": 300.0, "origin_y": 120.0, "pt_per_px": 1.5}
+                if path == "/front":
+                    return {"pid": 101, "app": "Safari"}
+                return {}
+
+            async def act(self, op):
+                acts_seen.append(dict(op))
+                return {"ok": True}
+
+        class FrontStub:
+            def __init__(self, hands):
+                self.hands = hands
+                self.t_last_act = 0.0
+                self.work_pid = 101
+                self.own_pid = 999
+
+        code = (
+            "def control(io):\n"
+            "    io.frame(timeout=1.0)\n"
+            "    io.right_click(40, 20)\n"
+            "    io.click(60, 30)\n"
+            "    io.done('clicked')\n"
+        )
+        ctrl = controller.VisionController(FrontStub(MacOffsetHands()), code, "right click & click", log=lambda m: None)
+        await asyncio.wait_for(ctrl.run(), timeout=8.0)
+
+        ops = [a["op"] for a in acts_seen]
+        self.assertNotIn("right_click", ops)
+        rights = [a for a in acts_seen if a["op"] == "right"]
+        clicks = [a for a in acts_seen if a["op"] == "click"]
+        self.assertEqual(len(rights), 1)
+        self.assertAlmostEqual(rights[0]["x"], 360.0, delta=0.5)
+        self.assertAlmostEqual(rights[0]["y"], 150.0, delta=0.5)
+        self.assertEqual(len(clicks), 1)
+        self.assertAlmostEqual(clicks[0]["x"], 390.0, delta=0.5)
+        self.assertAlmostEqual(clicks[0]["y"], 165.0, delta=0.5)
+
+        # 2. Verify controller stops promptly when another app comes to the front (and never clicks the other app).
+        front_state = {"pid": 101, "app": "Safari"}
+        acts_after_switch: list[dict] = []
+        switched = False
+
+        class SwitchingHands:
+            async def call(self, path, body=None):
+                if path == "/screenshot":
+                    return {"image": img_b64, "width": 160, "height": 120, "origin_x": 0.0, "origin_y": 0.0, "pt_per_px": 1.0}
+                if path == "/front":
+                    return dict(front_state)
+                return {}
+
+            async def act(self, op):
+                nonlocal switched
+                if switched and op.get("op") in ("click", "right", "drag", "type", "key", "scroll"):
+                    acts_after_switch.append(dict(op))
+                if op.get("op") == "click" and not switched:
+                    # Simulate Chrome coming to front right after the first click
+                    front_state.update(pid=202, app="Google Chrome")
+                    switched = True
+                return {"ok": True}
+
+        loop_code = (
+            "def control(io):\n"
+            "    io.frame(timeout=1.0)\n"
+            "    for _ in range(40):\n"
+            "        io.click(50, 50)\n"
+            "        io.sleep(0.05)\n"
+        )
+        ctrl2 = controller.VisionController(FrontStub(SwitchingHands()), loop_code, "looping clicker", log=lambda m: None)
+        await asyncio.wait_for(ctrl2.run(), timeout=8.0)
+        self.assertEqual(ctrl2.front_changed, "Google Chrome")
+        self.assertEqual(acts_after_switch, [])
+        self.assertEqual(ctrl2.stuck, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
