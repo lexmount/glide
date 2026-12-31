@@ -148,6 +148,8 @@ final class Orb: NSView {
 /// The round button at the end of the bar: talk, finish, or pause listening.
 final class RoundButton: NSView {
     var onPress: () -> Void = {}
+    /// Acts when pressed, not when let go: Glide may be moving the pointer, and pull it off the button in between.
+    var atOnce = false
     private let disc = CAGradientLayer()
     private let icon = NSImageView()
     private var symbol = ""
@@ -189,10 +191,13 @@ final class RoundButton: NSView {
     override func hitTest(_ p: NSPoint) -> NSView? { super.hitTest(p) == nil ? nil : self }
     override func mouseEntered(with e: NSEvent) { layer?.opacity = 0.88 }
     override func mouseExited(with e: NSEvent) { layer?.opacity = 1 }
-    override func mouseDown(with e: NSEvent) { layer?.opacity = 0.65 }
+    override func mouseDown(with e: NSEvent) {
+        layer?.opacity = 0.65
+        if atOnce { onPress() }
+    }
     override func mouseUp(with e: NSEvent) {
         layer?.opacity = 1
-        if bounds.contains(convert(e.locationInWindow, from: nil)) { onPress() }
+        if !atOnce, bounds.contains(convert(e.locationInWindow, from: nil)) { onPress() }
     }
     override func accessibilityPerformPress() -> Bool { onPress(); return true }
 }
@@ -308,6 +313,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
         stop.frame.origin = NSPoint(x: 416, y: 13)
         stop.look("stop.fill", rgb(0xFB7185), rgb(0xE11D48), size: 12, tip: "停下（也可以连按两下 Esc）")
         stop.onPress = { [weak self] in self?.onStop() }
+        stop.atOnce = true
         for v in [orb, stateLabel, textLabel, input, chip, mic, more, stop] as [NSView] { bar.addSubview(v) }
         card.addSubview(cardText)
 

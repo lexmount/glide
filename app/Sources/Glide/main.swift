@@ -236,14 +236,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if type == .leftMouseDown && overlay.covers(e.location) { return }  // Glide's own buttons: no takeover
         // The window server sends pointer events of its own when windows change
         // under the pointer (an app Glide just opened): not the user.
-        if Input.acting || Date().timeIntervalSince(Input.lastActAt) < 0.6 { lastMouse = e.location; return }
+        // Only moves are in doubt: a click, a scroll or a key without our tag is the user's, also in the middle of an action.
+        let doubtful = Input.acting || Date().timeIntervalSince(Input.lastActAt) < 0.6
         if type == .mouseMoved {
             let dx = e.getDoubleValueField(.mouseEventDeltaX), dy = e.getDoubleValueField(.mouseEventDeltaY)
             lastMouse = e.location
             if dx == 0 && dy == 0 { return }  // a real mouse or trackpad always moves by some delta
             if Date().timeIntervalSince(movedSince) > 0.4 { moved = 0; movedSince = Date() }
             moved += hypot(dx, dy)
-            if moved < 80 { return }  // a nudge is not a takeover
+            if moved < (doubtful ? 250 : 80) { return }  // a nudge is not a takeover
             moved = 0
         }
         Input.abort = true  // a drag in progress lets go now, not after the brain hears about it
