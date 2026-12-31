@@ -1487,8 +1487,7 @@ class RealtimeFront:
                 return
             if STOP_ONLY.match(text.strip()):
                 self.log(f"realtime: {text!r}, stopping")
-                self.halt()
-                await self.hands.status("stopped", "已停止", self.steps)
+                await self.hands.status("stopped", self.halt(), self.steps)
                 return
             self._judge(text.strip())  # nobody has asked yet whether it was meant for Glide
             if await self.meant == "chat":
@@ -1526,8 +1525,7 @@ class RealtimeFront:
         bare = re.sub(r"\W", "", said)
         if STOP_ONLY.match(said):
             self.log(f"realtime: {said!r}, stopping")
-            self.halt()
-            await self.hands.status("stopped", "已停止", self.steps)
+            await self.hands.status("stopped", self.halt(), self.steps)
         elif not bare or FILLER.match(bare) and (self.set_aside or not self.asked):
             self.exec_task = asyncio.create_task(self._go_on_or_rest())
         elif cut := (self.set_aside or {}).get("request"):  # a change to what they cut into
@@ -1538,8 +1536,7 @@ class RealtimeFront:
             turn = self.turn
             if await meant == "stop" and self.turn == turn:
                 self.log(f"realtime: {said!r} means stop")
-                self.halt()
-                await self.hands.status("stopped", "已停止", self.steps)
+                await self.hands.status("stopped", self.halt(), self.steps)
         else:
             self.submit(said)
 
@@ -1547,11 +1544,21 @@ class RealtimeFront:
         if not await self._pick_up():
             await self.hands.status("idle", "")
 
-    def halt(self) -> None:
-        """The user pressed stop: the task ends, and so does what they said before."""
+    def halt(self) -> str:
+        """The user pressed stop: the task ends, and so does what they said before.
+        It is remembered, in case they want it carried on. Returns what to show."""
         self.t_halt = time.perf_counter()
+        cut = self.set_aside or ({"request": self.request, "steps": self.steps} if self.task_open else {})
         self.task_open, self.set_aside, self.untold = False, None, None
         self.interrupt()
+        if not cut.get("request"):
+            return "已停止"
+        self.log("realtime: stopped by the user")
+        self.past = (self.past + [{"request": cut["request"], "steps": list(cut["steps"]), "result": "没做完，被用户停下了"}])[-6:]
+        self.outbox.put_nowait(_ev("conversation.item.create", item={
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text":
+                "（用户停下了刚才的事，不要自己接着做。只有用户说“继续”时，才看最新屏幕接着做没做完的部分。）"}]}))
+        return "已停止 · 说“继续”接着做"
 
     async def _submit_text(self, text: str, t: float, show: str = "") -> None:
         for _ in range(100):  # first request right after start: wait for the session
@@ -1889,10 +1896,7 @@ class RealtimeFront:
             return
         if mine and STOP_ONLY.match(self.caption().strip()):  # no model is needed, or asked whether it is really over
             self.log(f"realtime: {self.caption().strip()!r}, stopping")
-            self.halt()
-            self.outbox.put_nowait(_ev("conversation.item.create", item={
-                "type": "message", "role": "user", "content": [{"type": "input_text", "text": "（用户喊停，刚才的事已经停下，不要接着做。）"}]}))
-            await self.hands.status("stopped", "已停止", self.steps)
+            await self.hands.status("stopped", self.halt(), self.steps)
             return
         app = self.pure_open(self.caption()) if mine else None
         if app:  # "打开飞书" said and (usually) already opened while speaking
