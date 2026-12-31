@@ -455,6 +455,7 @@ class RealtimeFront:
             text = "".join(x for x in text.splitlines(True) if not x.startswith('{"type": "reflex"'))
         if not self._controller_enabled():
             text = "".join(x for x in text.splitlines(True) if not x.startswith('{"type": "controller"'))
+            text = text.replace("；涉及声音、高速移动、按住追踪或精准节拍时请直接用 controller！", "。")
         if not self._solve_enabled():
             text = "".join(x for x in text.splitlines(True) if not x.startswith('{"type": "solve"'))
         if not self._zoom_enabled():

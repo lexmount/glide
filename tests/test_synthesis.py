@@ -1442,6 +1442,7 @@ class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
             prompt = f._drive_prompt()
             self.assertNotIn('{"type": "solve"', prompt)
             self.assertNotIn('{"type": "controller"', prompt)
+            self.assertNotIn("controller", prompt)
             with self.assertRaises(RuntimeError):
                 code_brain.run_solve("print(1 + 1)")
             with self.assertRaises(RuntimeError):
@@ -1483,6 +1484,7 @@ class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
             prompt = f._drive_prompt()
             self.assertNotIn('{"type": "zoom"', prompt)
             self.assertNotIn('{"type": "controller"', prompt)
+            self.assertNotIn("controller", prompt)
             if code_brain.has_os_sandbox():
                 self.assertIn('{"type": "solve"', prompt)
             _, note, bad = await f._drive_act({"type": "zoom", "rect": [0, 0, 100, 100]})
