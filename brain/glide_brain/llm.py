@@ -264,6 +264,43 @@ class LLM:
         return obj, usage, err or f"no JSON in reply: …{out[-160:]!r}", False
 
 
+def _parse_dsml(text: str) -> dict | None:
+    """Fallback for DeepSeek XML/DSML tool-call blocks emitted instead of JSON."""
+    if "DSML" not in text or "invoke" not in text:
+        return None
+    acts: list[dict[str, object]] = []
+    extra: dict[str, object] = {}
+    for inv in re.finditer(r'invoke\s+name="([^"]+)"[^>]*>(.*?)</[^>]*invoke>', text, re.S):
+        act: dict[str, object] = {"type": inv.group(1).strip()}
+        for pm in re.finditer(
+            r'parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?[^>]*>(.*?)</[^>]*parameter>',
+            inv.group(2),
+            re.S,
+        ):
+            k, is_str, raw_v = pm.group(1).strip(), pm.group(2), pm.group(3)
+            if is_str == "true":
+                act[k] = raw_v
+            else:
+                stripped = raw_v.strip()
+                if is_str == "false" or (k != "text" and stripped.startswith(("[", "{"))):
+                    try:
+                        act[k] = json.loads(stripped)
+                    except ValueError:
+                        act[k] = stripped
+                else:
+                    act[k] = stripped
+        if isinstance(act.get("actions"), list) and all(isinstance(x, dict) for x in act["actions"]):
+            acts.extend(act["actions"])
+            for k, v in act.items():
+                if k not in ("type", "actions"):
+                    extra[k] = v
+        else:
+            acts.append(act)
+    if not acts:
+        return None
+    return {**extra, "actions": acts}
+
+
 def parse_json(text: str) -> dict | None:
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
     try:
@@ -271,6 +308,11 @@ def parse_json(text: str) -> dict | None:
         return obj if isinstance(obj, dict) else None
     except ValueError:
         pass
+    # When a non-JSON reply wraps tool calls in DeepSeek DSML blocks, read them
+    # before scanning for inner braces so typed JSON text or an `actions` list
+    # parameter is not mistaken for the whole reply.
+    if not text.startswith("{") and (dsml := _parse_dsml(text)):
+        return dsml
     # Sometimes the answer comes twice in a row, the second thought last.
     found, at = [], text.find("{")
     while at >= 0:
@@ -312,25 +354,4 @@ def parse_json(text: str) -> dict | None:
             return obj if isinstance(obj, dict) else None
         except ValueError:
             continue
-    # Fallback for DeepSeek XML/DSML tool-call blocks emitted instead of JSON.
-    if "DSML" in text and "invoke" in text:
-        acts = []
-        for inv in re.finditer(r'invoke\s+name="([^"]+)"[^>]*>(.*?)</[^>]*invoke>', text, re.S):
-            act: dict[str, object] = {"type": inv.group(1).strip()}
-            for pm in re.finditer(
-                r'parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?[^>]*>(.*?)</[^>]*parameter>',
-                inv.group(2),
-                re.S,
-            ):
-                k, is_str, raw_v = pm.group(1).strip(), pm.group(2), pm.group(3).strip()
-                if is_str == "false":
-                    try:
-                        act[k] = json.loads(raw_v)
-                    except ValueError:
-                        act[k] = raw_v
-                else:
-                    act[k] = raw_v
-            acts.append(act)
-        if acts:
-            return {"actions": acts}
-    return None
+    return _parse_dsml(text)

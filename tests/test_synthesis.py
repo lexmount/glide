@@ -1366,6 +1366,41 @@ class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
             {"actions": [{"type": "click", "x": 420, "y": 310, "label": "OK"}]},
         )
 
+        # Typed text with braces is kept inside the action rather than mistaken for the whole reply,
+        # and leading/trailing spaces & line breaks are preserved when string="true".
+        braced = (
+            '<｜DSML｜invoke name="type">'
+            '<｜DSML｜parameter name="text" string="true">{"a": 1}</｜DSML｜parameter>'
+            '</｜DSML｜invoke>'
+        )
+        self.assertEqual(
+            parse_json(braced),
+            {"actions": [{"type": "type", "text": '{"a": 1}'}]},
+        )
+
+        ws_text = (
+            '<｜DSML｜invoke name="type">'
+            '<｜DSML｜parameter name="text" string="true">  line 1\nline 2\n</｜DSML｜parameter>'
+            '</｜DSML｜invoke>'
+        )
+        self.assertEqual(
+            parse_json(ws_text),
+            {"actions": [{"type": "type", "text": "  line 1\nline 2\n"}]},
+        )
+
+        # All actions passed inside a single `actions` parameter are all preserved.
+        wrapped = (
+            '<｜DSML｜invoke name="plan">'
+            '<｜DSML｜parameter name="actions" string="false">'
+            '[{"type": "click", "x": 10, "y": 20}, {"type": "done", "say": "ok"}]'
+            '</｜DSML｜parameter>'
+            '</｜DSML｜invoke>'
+        )
+        self.assertEqual(
+            parse_json(wrapped),
+            {"actions": [{"type": "click", "x": 10, "y": 20}, {"type": "done", "say": "ok"}]},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
