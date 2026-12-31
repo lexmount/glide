@@ -151,8 +151,9 @@ enum Input {
     static func key(_ combo: String) -> String? {
         var flags = CGEventFlags()
         var code: Int? = nil
-        for raw in combo.lowercased().split(separator: "+") {
-            let p = raw.trimmingCharacters(in: .whitespaces)
+        let asciiSpace = CharacterSet(charactersIn: " \t")
+        for raw in combo.lowercased().split(separator: "+", omittingEmptySubsequences: false) {
+            let p = String(raw).trimmingCharacters(in: asciiSpace)
             switch p {
             case "cmd", "command", "meta", "super", "win": flags.insert(.maskCommand)
             case "shift": flags.insert(.maskShift)
@@ -238,7 +239,7 @@ enum Input {
             ("9", kVK_ANSI_9), ("-", kVK_ANSI_Minus), ("=", kVK_ANSI_Equal), ("[", kVK_ANSI_LeftBracket),
             ("]", kVK_ANSI_RightBracket), (";", kVK_ANSI_Semicolon), ("'", kVK_ANSI_Quote), (",", kVK_ANSI_Comma),
             (".", kVK_ANSI_Period), ("/", kVK_ANSI_Slash), ("\\", kVK_ANSI_Backslash), ("`", kVK_ANSI_Grave),
-            (" ", kVK_Space), ("\n", kVK_Return),
+            (" ", kVK_Space),
         ]
         for (c, k) in plain { m[Character(c)] = (k, false) }
         for (c, k) in plain where c.count == 1 && c.first!.isLetter { m[Character(c.uppercased())] = (k, true) }
@@ -256,8 +257,10 @@ enum Input {
     private static func onMain<T>(_ f: () -> T) -> T { Thread.isMainThread ? f() : DispatchQueue.main.sync(execute: f) }
 
     /// Types ASCII text as real key presses, for apps that ignore paste
-    /// (Calculator, games, terminals in some modes). Other characters are pasted.
-    static func typeKeys(_ text: String) {
+    /// (Calculator, games, terminals in some modes). Other characters are pasted
+    /// with the same `beforePaste` ownership verification.
+    @discardableResult
+    static func typeKeys(_ text: String, beforePaste: (() -> Bool)? = nil) -> Bool {
         // With a Chinese or Japanese input method on, letters would go into its
         // candidate window: type on the plain keyboard, then put theirs back.
         let theirs = onMain { () -> TISInputSource? in
@@ -270,10 +273,16 @@ enum Input {
         if theirs != nil { usleep(150_000) }
         defer { if let theirs { usleep(150_000); onMain { _ = TISSelectInputSource(theirs) } } }
         for ch in text where !abort {
-            guard let (code, shift) = charKeys[ch] else { paste(String(ch)); usleep(120_000); continue }
+            guard let (code, shift) = charKeys[ch] else {
+                if !paste(String(ch), beforePaste: beforePaste) { return false }
+                usleep(120_000)
+                continue
+            }
+            if let check = beforePaste, !check() { return false }
             chord(code, shift ? .maskShift : [])
             usleep(25_000)
         }
+        return !abort
     }
 
     private static let pasteLock = NSLock()
@@ -284,8 +293,9 @@ enum Input {
     /// input never stalls 500 ms synchronously. Back-to-back pastes preserve
     /// the original user clipboard (including an originally empty clipboard)
     /// and serialize write+cmd+v under `pasteLock`.
-    static func paste(_ text: String) {
-        guard !text.isEmpty else { return }
+    @discardableResult
+    static func paste(_ text: String, beforePaste: (() -> Bool)? = nil) -> Bool {
+        guard !text.isEmpty else { return true }
         pasteLock.lock()
         let pb = NSPasteboard.general
         let saved: [[NSPasteboard.PasteboardType: Data]]
@@ -303,7 +313,8 @@ enum Input {
         let mine = pb.changeCount
         savedClipboard = (saved, mine)
         usleep(20_000)
-        if !abort { _ = key("cmd+v") }
+        let allowed = !abort && (beforePaste?() ?? true)
+        if allowed { _ = key("cmd+v") }
         usleep(35_000)
         pasteLock.unlock()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.22) {
@@ -325,6 +336,7 @@ enum Input {
             }
             savedClipboard = nil
         }
+        return allowed
     }
 
     /// Renders an SVG document (or base64 PNG) natively via AppKit into a crisp

@@ -963,7 +963,7 @@ class IO:
         def _surface_at(sx: int) -> int:
             u = max(0, min(rw - 1, sx - x0))
             lo_u, hi_u = max(0, u - 5), min(rw, u + 6)
-            # Scan bottom-up on the solid ice body first (immune to white characters/igloos/sky!),
+            # Scan bottom-up on the solid terrain body first (immune to bright sprites/scenery/sky),
             # then climb upward across the contiguous white snow crust sitting right atop the ice (capped at 28 px).
             row_solid = np.mean(ice[:, lo_u:hi_u], axis=1) > 0.40
             if not np.any(row_solid):
@@ -999,7 +999,7 @@ class IO:
                 _surface_at(max(b_left + 4, b_right - o) if near_right else min(b_right - 4, b_left + o))
                 for o in offs
             ]
-            # Higher y = lower on screen; 70th percentile ignores any white character/igloo sitting on one sample column.
+            # Higher y = lower on screen; 70th percentile ignores any bright foreground object sitting on one sample column.
             return int(round(float(np.percentile(samples, 70))))
 
         out: list[dict] = []
@@ -1146,7 +1146,7 @@ class IO:
         if wrist_state == "gold":
             cands = _find((14, 45, 130), (37, 255, 255), max(70, int(min_area) - 15))
             if not cands:
-                # Fallback when the gold crosshair touches a yellow fixture (e.g. conveyor gate or cube)
+                # Fallback when the gold crosshair touches a yellow fixture or target object
                 # and merges past max_dim: locate the peak 19x19 gold density inside the workspace interior.
                 gmask = (cv2.inRange(hsv, (14, 45, 130), (37, 255, 255)) > 0).astype(np.float32)
                 if gmask.shape[1] > 80:

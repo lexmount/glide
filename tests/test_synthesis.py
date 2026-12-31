@@ -336,7 +336,7 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             [{"type": "solve", "code": "print(6 * 7)"}],
             [{"type": "recall", "query": "all_speech"}],
             [{"type": "shell", "cmd": "echo hi"}],
-            [{"type": "done", "say": "42 and 9421"}],
+            [{"type": "done", "outcome": "answered", "say": "42 and 9421"}],
         ]
 
         async def fake_act(system, text, image, **kwargs):
@@ -619,6 +619,7 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
                 return "Click point (723, 430)", "Executed, but screen did not change (target may already be active or click missed)", True
             if act["type"] == "type":
                 typed.append(act["text"])
+                f.steps.append("Type")
                 return "Type", "Typed", False
             return "ok", "ok", False
 
@@ -786,7 +787,7 @@ class TestRealtimeSynthesisIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([t["id"] for t in sorted(tracks, key=lambda q: q["x"])], orig_ids)
 
             diag = code_brain.visual_diagnostics([frame])
-            self.assertIn("Upper stage thin colored horizontal bars", diag)
+            self.assertIn("Upper viewport thin colored horizontal bars", diag)
             self.assertIn("box=(356,202,576,208)", diag)
 
             # Motion-annotated ask_vlm(prev_rgb=...) draws magenta box around moving region

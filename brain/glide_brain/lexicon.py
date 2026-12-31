@@ -50,8 +50,8 @@ class Lexicon:
             d = json.loads(CACHE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
-        self.contacts = list(d.get("contacts") or d.get("feishu") or [])
-        self.contacts_at = float(d.get("contacts_at") or d.get("feishu_at") or 0.0)
+        self.contacts = list(d.get("contacts") or [])
+        self.contacts_at = float(d.get("contacts_at") or 0.0)
         self.screen = dict(d.get("screen") or {})
 
     def _save(self) -> None:

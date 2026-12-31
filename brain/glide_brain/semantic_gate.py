@@ -149,15 +149,15 @@ Intent definitions:
 - QUESTION: User asks a factual, screen-content, or progress question.
 - BACKCHANNEL: Brief acknowledgement, nod, filler, encouragement to continue, or gratitude that does not request a new action (in any language).
   Note: If the assistant just asked the user a direct question (awaiting_answer=true), a brief confirmation/answer IS addressed COMMAND, not BACKCHANNEL.
-- SIDE_TALK: Speech directed at another human, off-topic human logistics, or overheard multi-party office conversation discussing off-screen work or objects that have no connection to `Active task` or `Current page/app` and do not address the assistant or issue a self-contained computer command -> addressed: false.
-- BACKGROUND: Overheard ambient voice, media audio, or distant speaker (especially when acoustic rel_db <= -8.0 dB and not an unmistakable direct command).
+- SIDE_TALK: Speech directed at another human, off-topic human logistics, or overheard multi-party office conversation discussing off-screen work or objects that have no connection to `Active task`, `Current page/app`, or `Last assistant reply` and do not address the assistant or issue a self-contained computer command -> addressed: false.
+- BACKGROUND: Overheard ambient voice, media audio, or distant speaker (especially when acoustic rel_db <= -10.0 dB and unrelated to the active task, current app, or last assistant reply).
 - COMMAND: Direct actionable instruction or request addressed to the assistant.
 
 ASR & completeness guidance:
 - If both a live partial transcript and final transcript are given, account for minor ASR homophone slips in the final pass when the partial and context make the intent clear.
 - complete: judge semantic/grammatical completeness of the utterance, IGNORING any trailing punctuation that ASR inserts at pauses. Return false if the utterance clearly breaks off mid-clause expecting a required object, recipient, value, or continuation; return true if it is a complete thought or command.
-- If acoustic rel_db <= -8.0 dB and the utterance is not an unmistakable direct stop addressed to the assistant, strongly prefer BACKGROUND (addressed: false).
-- If the utterance clearly references the active app/task or explicitly directs the computer to act or stop at normal foreground loudness (rel_db > -5.0 dB or unspecified), never dismiss it as SIDE_TALK or BACKCHANNEL."""
+- If acoustic rel_db <= -10.0 dB and the utterance is unrelated to the screen/conversation and not an unmistakable direct stop, strongly prefer BACKGROUND (addressed: false).
+- If the utterance clearly references the active app/task, something just mentioned in `Last assistant reply`, or explicitly directs the computer to act or stop, NEVER dismiss it as SIDE_TALK, BACKGROUND, or BACKCHANNEL!"""
 
 
 _EOU_SYSTEM = """You are a semantic end-of-utterance (EOU) detector for a real-time voice computer-use agent.
@@ -217,13 +217,13 @@ In ONE single JSON object, classify the newly heard utterance AND (when addresse
 Turn classification rules:
 - STOP: User directly tells the assistant to halt/abort the ongoing task. NEVER classify negated stops, quoted/reported speech, nouns, speech directed to another person, or domain-object commands (e.g. cancelling a meeting or store order) as STOP. Context matters: cancelling the current agent action during an unrelated task IS STOP.
 - SWITCH: Explicit command to open/switch to another app or start a distinct new computer task. NEVER classify an explicit app or site command as BACKCHANNEL.
-- SIDE_TALK / BACKGROUND: Overheard human conversation discussing off-screen topics unrelated to Front app and Active task without addressing the assistant or naming a computer action -> addressed=false.
-- CORRECTION / APPEND / UNDO / INSERT / QUESTION / BACKCHANNEL / COMMAND follow standard full-duplex semantics.
+- SIDE_TALK / BACKGROUND: Overheard human conversation discussing off-screen topics unrelated to Front app, Active task, and Last assistant reply without addressing the assistant or naming a computer action -> addressed=false.
+- CORRECTION / APPEND / UNDO / INSERT / QUESTION / BACKCHANNEL / COMMAND follow standard full-duplex semantics. If the user asks a follow-up question about something just mentioned in Last assistant reply or visible in Current page/window, classify as QUESTION (addressed=true), NEVER BACKGROUND.
 - If awaiting_answer=true, a brief reply/confirmation is addressed COMMAND, not BACKCHANNEL.
 - Ignore trailing ASR punctuation when setting complete; set complete=false if the utterance cuts off mid-clause expecting an object/recipient.
-- When acoustic rel_db <= -8.0 dB and not an unmistakable direct stop, prefer BACKGROUND (addressed=false).
+- When acoustic rel_db <= -10.0 dB and unrelated to the screen or last assistant reply (and not a direct stop), prefer BACKGROUND (addressed=false).
 
-Routing rules (ONLY apply when addressed=true and intent is COMMAND or QUESTION and Active task is idle; otherwise set mode="plan", op=null, prefetch_app="", answer=""):
+Routing rules (ONLY apply when addressed=true and intent is COMMAND, QUESTION, or SWITCH and Active task is idle; otherwise set mode="plan", op=null, prefetch_app="", answer=""):
 - mode="instant": ONLY for a single safe unambiguous atomic OS op (open an installed app, open http/https URL, scroll, or safe non-destructive shortcut: ctrl+tab, ctrl+shift+tab, <mod>+t, <mod>+r, <mod>+=, <mod>+-, cmd+[/cmd+] or alt+left/alt+right, escape/arrows/pageup/pagedown/home/end). NEVER instant for negations, multi-step tasks, closing tabs/windows, undo, or quitting apps.
 - mode="answer": ONLY for pure general-knowledge questions needing ZERO screen inspection OR direct voice availability checks and greetings in any language (confirm warmly and briefly in the user's language that you can hear them; NEVER claim you lack a microphone). Any question about the screen, window, emails, or files MUST use mode="plan".
 - mode="plan": all multi-step, screen-dependent, or mid-task turns. Set prefetch_app ONLY if step 1 opens an installed app different from front_app."""
@@ -298,6 +298,7 @@ class SemanticGate:
         active_task: str = "",
         recent_tasks: str = "",
         last_spoken: str = "",
+        last_reply: str = "",
         agent_names: tuple[str, ...] = DEFAULT_AGENT_NAMES,
         acoustic_rel_db: float | None = None,
         partial_hint: str = "",
@@ -309,17 +310,19 @@ class SemanticGate:
         raw = (text or "").strip()
         if not raw or not bare_alnum(raw):
             return TurnVerdict(intent="BACKGROUND", addressed=False, complete=True, summary="")
-        if last_spoken and is_echo(raw, last_spoken):
+        if last_spoken and not awaiting_answer and is_echo(raw, last_spoken):
             return TurnVerdict(intent="BACKGROUND", addressed=False, complete=True, summary="self-echo")
 
         norm_names = tuple(str(n).strip().lower() for n in agent_names if str(n).strip()) or DEFAULT_AGENT_NAMES
         db_key = None if acoustic_rel_db is None else round(acoustic_rel_db, 1)
+        reply_ctx = (last_reply or last_spoken or "")[:220]
         cache_key = (
             "turn",
             raw,
             partial_hint.strip(),
             active_task[:400],
             recent_tasks[:400],
+            reply_ctx,
             page_title[:100],
             norm_names,
             db_key,
@@ -328,7 +331,7 @@ class SemanticGate:
         )
         cached = self._cache_get(cache_key)
         if cached is not None:
-            if acoustic_rel_db is not None and acoustic_rel_db <= -8.5 and cached.intent != "STOP":
+            if acoustic_rel_db is not None and acoustic_rel_db <= -15.0 and cached.intent not in ("STOP", "CORRECTION"):
                 return TurnVerdict(intent="BACKGROUND", addressed=False, complete=cached.complete, summary=raw)
             return cached
 
@@ -339,6 +342,8 @@ class SemanticGate:
             parts.append(f"Active task / instruction context: {active_task[:400]}")
         else:
             parts.append("Active task: (idle)")
+        if reply_ctx:
+            parts.append(f"Last assistant reply: {reply_ctx}")
         if ledger_context:
             parts.append(ledger_context[:600])
         elif recent_tasks:
@@ -346,9 +351,9 @@ class SemanticGate:
         if awaiting_answer:
             parts.append("State: awaiting_answer=true (the assistant just asked the user a question).")
         if acoustic_rel_db is not None:
-            if acoustic_rel_db <= -8.0:
+            if acoustic_rel_db <= -10.0:
                 level = f"rel_db={acoustic_rel_db:.1f} dB (VERY QUIET background/overheard level)"
-            elif acoustic_rel_db <= -4.5:
+            elif acoustic_rel_db <= -5.5:
                 level = f"rel_db={acoustic_rel_db:.1f} dB (noticeably quieter / off-axis than foreground user)"
             else:
                 level = f"rel_db={acoustic_rel_db:.1f} dB (normal foreground speaker loudness)"
@@ -369,8 +374,9 @@ class SemanticGate:
             raw_addr = obj.get("addressed", obj.get("is_addressed_to_assistant", default_addr))
             addressed = _strict_bool(raw_addr, default_addr)
             complete = _strict_bool(obj.get("complete", True), True)
-            # Acoustic hard safeguard: deeply quiet background speech cannot trigger actions.
-            if acoustic_rel_db is not None and acoustic_rel_db <= -8.5 and intent != "STOP":
+            # Acoustic hard safeguard: deeply distant background speech cannot trigger new commands,
+            # while never suppressing confirmed STOP or explicit user CORRECTION.
+            if acoustic_rel_db is not None and acoustic_rel_db <= -15.0 and intent not in ("STOP", "CORRECTION"):
                 verdict = TurnVerdict(intent="BACKGROUND", addressed=False, complete=complete, summary=raw)
             else:
                 verdict = TurnVerdict(
@@ -384,7 +390,9 @@ class SemanticGate:
             return verdict
         except Exception as exc:
             log.warning("SemanticGate.classify_turn failed (%s): %s", type(exc).__name__, exc)
-            if acoustic_rel_db is not None and acoustic_rel_db <= -8.0:
+            # During an active task, ALWAYS fail safe (UNCERTAIN -> pause) on classifier error/timeout
+            # so a softly spoken STOP can never be silently dropped as BACKGROUND!
+            if not active_task and acoustic_rel_db is not None and acoustic_rel_db <= -13.5:
                 return TurnVerdict(intent="BACKGROUND", addressed=False, complete=True, summary=raw)
             # Fail safe without fabricating a fake STOP command: mark intent="UNCERTAIN", uncertain=True
             # so callers keep actuation gated / clarify rather than falsely telling the user they said STOP.
@@ -489,6 +497,7 @@ class SemanticGate:
         active_task: str = "",
         recent_tasks: str = "",
         last_spoken: str = "",
+        last_reply: str = "",
         agent_names: tuple[str, ...] = DEFAULT_AGENT_NAMES,
         acoustic_rel_db: float | None = None,
         partial_hint: str = "",
@@ -502,7 +511,7 @@ class SemanticGate:
         raw = (text or "").strip()
         if not raw or not bare_alnum(raw):
             return TurnRoute(TurnVerdict("BACKGROUND", False, True, ""), FastRoute("plan"))
-        if last_spoken and is_echo(raw, last_spoken):
+        if last_spoken and not awaiting_answer and is_echo(raw, last_spoken):
             return TurnRoute(TurnVerdict("BACKGROUND", False, True, "self-echo"), FastRoute("plan"))
 
         plat = platform or sys.platform
@@ -520,6 +529,9 @@ class SemanticGate:
             f"Installed apps: {json.dumps(list(apps_sample), ensure_ascii=False)}",
             f"Active task: {active_task[:400] if active_task else '(idle)'}",
         ]
+        reply_ctx = (last_reply or last_spoken or "")[:220]
+        if reply_ctx:
+            parts.append(f"Last assistant reply: {reply_ctx}")
         if recent_tasks:
             parts.append(f"Recent tasks:\n{recent_tasks[:400]}")
         if awaiting_answer:
@@ -540,7 +552,7 @@ class SemanticGate:
             default_addr = intent not in ("SIDE_TALK", "BACKGROUND")
             addressed = _strict_bool(obj.get("addressed", default_addr), default_addr)
             complete = _strict_bool(obj.get("complete", True), True)
-            if acoustic_rel_db is not None and acoustic_rel_db <= -8.5 and intent != "STOP":
+            if acoustic_rel_db is not None and acoustic_rel_db <= -15.0 and intent not in ("STOP", "CORRECTION"):
                 verdict = TurnVerdict("BACKGROUND", False, complete, raw)
                 return TurnRoute(verdict, FastRoute("plan"))
             verdict = TurnVerdict(
@@ -550,7 +562,7 @@ class SemanticGate:
                 summary=str(obj.get("summary") or raw)[:160],
                 replaces_old=str(obj.get("replaces_old") or "")[:160],
             )
-            if not addressed or active_task or intent not in ("COMMAND", "QUESTION"):
+            if not addressed or active_task or intent not in ("COMMAND", "QUESTION", "SWITCH"):
                 return TurnRoute(verdict, FastRoute("plan"))
             mode = str(obj.get("mode") or "plan").lower().strip()
             if mode == "instant" and isinstance(obj.get("op"), dict):

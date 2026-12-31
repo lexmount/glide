@@ -239,6 +239,22 @@ class AudioFeedReader:
             return [events[i] for i in sorted(keep)]
         return events[-64:]
 
+    def clear(self) -> None:
+        """Advance past existing feed content and wipe all in-memory speech/note buffers."""
+        if self.refresh_enabled():
+            try:
+                with self.path.open("rb") as stream:
+                    stream.seek(0, 2)
+                    size = stream.tell()
+                    self.offset = size
+                    self._checked = size
+            except OSError:
+                pass
+        self._pending.clear()
+        self.speech_log.clear()
+        self.history_events.clear()
+        self.detector = NoteDetector()
+
     def _record_speech(self, ev: dict[str, Any]) -> None:
         onset = ev.get("t")
         # Replace interim partial with final transcript sharing the same onset timestamp.

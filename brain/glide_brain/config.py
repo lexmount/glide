@@ -24,7 +24,7 @@ _DS_PRECISE = {
     "model": "deepseek-v4.1-flash-1214",
     "api": "chat",
     "extra": {"reasoning_effort": "low"},
-    "think_extra": {"reasoning_effort": "medium"},
+    "think_extra": {"reasoning_effort": "low"},
 }
 
 DEFAULTS = {
@@ -50,11 +50,11 @@ DEFAULTS = {
         "allow_solve": True,
         "allow_shell": False,
     },
-    # Streaming ASR (Doubao SeedASR 2.0) with snappy 550ms sentence endpointing.
+    # Streaming ASR (Doubao SeedASR 2.0) with natural 800ms pause endpointing.
     "asr": {
         "url": "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
         "resource": "volc.seedasr.sauc.duration",
-        "end_window_ms": 550,
+        "end_window_ms": 800,
         "app_id_key": "DOUBAO_ASR_APP_ID",
         "token_key": "DOUBAO_ASR_ACCESS_TOKEN",
     },
@@ -68,8 +68,8 @@ DEFAULTS = {
         "silence_ms": 450,
         "max_rounds": 24,
         "speak": True,
-        "barge_in": False,
-        "listen_idle_s": 120,
+        "barge_in": True,
+        "listen_idle_s": 1800,
         "confirm_s": 1.2,
         "voice": "Tingting",
         "rate": 240,

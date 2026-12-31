@@ -14,7 +14,8 @@ import time
 from . import code_brain, places
 from .agent import describe
 from .hands import Hands
-from .text_utils import is_masked_password, normalize_key
+from .semantic_gate import _strict_bool
+from .text_utils import editable_element_ids, editable_element_values, is_masked_password, is_submit_combo, normalize_key
 from .zoom import make_zoom
 
 
@@ -138,19 +139,86 @@ class ActionExecutorMixin:
     ) -> tuple[str, bool]:
         if op.get("op") == "type":
             want, now = op.get("text", ""), r.get("value")
-            if now is None and not op.get("enter"):
-                return "Typed (field value unreadable; verify on screen)", False
-            if want and op.get("enter") and now is not None and not now.strip():
-                return "Typed and pressed Enter, though field value read empty before Enter; verify on screen before resending", False
-            if not want or op.get("enter"):
+            replace = bool(op.get("replace"))
+            if r.get("verified") is True and now is not None:
+                return f"Typed; field now contains '{(now or '')[:60]}'", False
+            if "focused" in r and (replace or want) and r.get("verified") is not True:
+                if now is None:
+                    return "Field value unreadable after typing; verify on screen before continuing", True
+                if r.get("focused") is False:
+                    return "Cannot verify entered text: target field ownership could not be confirmed", True
+                return f"Text did not enter accurately; field currently contains '{now[:60]}'", True
+            if r.get("secure") is True:
+                if replace or want:
+                    # Native Swift sets verified=True for every proven secure clear/replace/append;
+                    # without it (missing pre/post AX read or unconfirmed clear/mask change), fail closed!
+                    return "Cannot verify secure field entry; verify before continuing", True
                 return "Typed", False
-            if is_masked_password(now, want):
+            if now is None:
+                if replace or want:
+                    return "Field value unreadable after typing; verify on screen before continuing", True
+                return "Typed", False
+            if (replace or want) and (r.get("truncated") is True or ("secure" in r and len(now) >= 400)):
+                # When the AX receipt value is or may be clipped at Swift's 400-char prefix cap,
+                # Python cannot prove tail characters (including non-whitespace after 400 spaces!)
+                # without native Swift's full-value `verified=True` proof -> fail closed!
+                return "Cannot verify truncated field value without native verification", True
+            norm_want = want.replace("\r\n", "\n").replace("\r", "\n")
+            norm_now = now.replace("\r\n", "\n").replace("\r", "\n")
+            if replace and want == "":
+                if now != "":
+                    return f"Field did not clear accurately; field currently contains '{now[:60]}'", True
+                return "Cleared field", False
+            if replace and not want.strip():
+                if norm_now == norm_want:
+                    return f"Typed; field now contains '{now[:60]}'", False
+                return f"Text did not enter accurately; field currently contains '{now[:60]}'", True
+            if want and op.get("enter") and not now.strip():
+                return "Text did not enter accurately; field was empty before Enter was pressed", True
+            if not want:
+                return "Typed", False
+            if is_masked_password(now, want, secure=r.get("secure")):
                 return f"Typed into masked field ({len(now)} masked chars for {len(want)} input chars)", False
-            flat_want = "".join(want.split())
-            flat_now = "".join(now.split())
-            if flat_want[:60] in flat_now or (flat_now[:60] and flat_now[:60] in flat_want):
+            if len(norm_want) > 400:
+                return "Cannot verify text longer than 400 characters without native verification", True
+            if replace:
+                matched = norm_now == norm_want
+            else:
+                # Append mode: fail closed if native Swift pre-read was unavailable; when `before` is
+                # present, require exact insertion reconstruction so an earlier match never masks a bad paste.
+                before_val = r.get("before")
+                if "secure" in r and before_val is None:
+                    return "Cannot verify append without pre-paste field reading; verify before continuing", True
+                matched = False
+                if before_val is not None:
+                    norm_before = before_val.replace("\r\n", "\n").replace("\r", "\n")
+                    if norm_now != norm_before and len(norm_now) == len(norm_before) + len(norm_want):
+                        idx = norm_now.find(norm_want)
+                        while idx >= 0:
+                            if norm_now[:idx] + norm_now[idx + len(norm_want) :] == norm_before:
+                                matched = True
+                                break
+                            idx = norm_now.find(norm_want, idx + 1)
+                else:
+                    needle = norm_want[:400]
+                    if needle:
+                        if not needle.strip():
+                            matched = norm_now.endswith(needle) or (needle in norm_now)
+                        elif norm_now == needle or norm_now.endswith(needle):
+                            matched = True
+                        else:
+                            idx = norm_now.find(needle)
+                            while idx >= 0:
+                                left_ok = idx == 0 or not (norm_now[idx - 1].isalnum() and needle[0].isalnum())
+                                end = idx + len(needle)
+                                right_ok = end == len(norm_now) or not (norm_now[end].isalnum() and needle[-1].isalnum())
+                                if left_ok and right_ok:
+                                    matched = True
+                                    break
+                                idx = norm_now.find(needle, idx + 1)
+            if matched:
                 return f"Typed; field now contains '{now[:60]}'", False
-            return f"Text did not enter; field currently contains '{now[:60]}'", True
+            return f"Text did not enter accurately; field currently contains '{now[:60]}'", True
         if before is None:
             if op.get("op") == "paste_image":
                 return "Graphic paste unverified (screen observation unavailable)", True
@@ -294,14 +362,32 @@ class ActionExecutorMixin:
 
     async def _perform(self, op: dict, irreversible: bool = False) -> tuple[bool, str, bool]:
         """Run one desktop action with minimal latency, strict speech-gate enforcement, and verification."""
+        self._last_act_field_token = None
+        self._last_act_focus_lost = False
+        self._last_act_verified_value: str | None = None
+        self._last_act_full_replace_verified = False
+        self._last_act_appended_end = False
+        self._last_act_before_val: str | None = None
+        self._last_act_before_truncated = False
+        self._last_act_before_unchanged = False
+        self._last_act_before_sha256: str | None = None
+        self._last_act_value_sha256: str | None = None
+        self._last_act_obs_before_val: str | None = None
+        self._last_act_may_have_mutated = False
         gen0 = getattr(self, "_gen", 0)
         gate = getattr(self, "_audio_gate", None)
         if gate is not None and not gate.is_set():
             await gate.wait()
         if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
             return False, "Stopped", False
-        if op["op"] in ("type", "key", "paste_image") and self.work_pid:
-            op["expect_pid"] = self.work_pid
+        # Target the exact window PID the planner just observed (falling back to work_pid)
+        # so mid-action focus races are blocked without stale-PID lockouts after user app switches.
+        target_pid = int((self.obs or {}).get("pid") or self.work_pid or 0)
+        if op["op"] in ("type", "key", "paste_image") and target_pid:
+            op["expect_pid"] = target_pid
+        obs_gen = (self.obs or {}).get("obs_gen")
+        if op.get("id") is not None and isinstance(obs_gen, int) and "expect_obs_gen" not in op:
+            op["expect_obs_gen"] = obs_gen
         label = describe(op, self.obs)
         risky = self._risky(op, irreversible) if op["op"] not in ("hover", "select", "scroll", "mark") else None
         confirm_s = float(self.rt.get("confirm_s", 1.2))
@@ -316,7 +402,8 @@ class ActionExecutorMixin:
                         return False, "Stopped", False
                     if gate is not None and not gate.is_set():
                         rem = max(0.0, end_t - time.perf_counter())
-                        await gate.wait()
+                        while not gate.is_set():
+                            await gate.wait()
                         if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
                             return False, "Stopped", False
                         # Preserve full remaining confirmation time after speech pause resumes!
@@ -324,7 +411,7 @@ class ActionExecutorMixin:
                         continue
                     await asyncio.sleep(min(0.05, max(0.005, end_t - time.perf_counter())))
         # Re-enforce speech gate & generation lock immediately before physical actuation!
-        if gate is not None and not gate.is_set():
+        while gate is not None and not gate.is_set():
             await gate.wait()
         if getattr(self, "_gen", 0) != gen0 or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False)):
             return False, "Stopped", False
@@ -340,7 +427,292 @@ class ActionExecutorMixin:
         look = await self._look_of(op["path"][0]) if grabbing else None
         if look:
             look = (*look, await self._spot(op["path"][-1], look[1]), await self._spot(op["path"][0], 24))
-        r = await self.hands.act({k: v for k, v in op.items() if k != "name_hint"})
+        # Final gate, generation, stop, and redirect check AFTER all awaits right before native dispatch!
+        while gate is not None and not gate.is_set():
+            await gate.wait()
+        if (
+            getattr(self, "_gen", 0) != gen0
+            or (getattr(self, "_audio_stopped", False) and not getattr(self, "continuous", False))
+            or getattr(self, "_audio_redirect", False)
+        ):
+            return False, "Stopped", False
+        last_target = getattr(self, "_last_type_target", None)
+        act_op = {k: v for k, v in op.items() if k != "name_hint"}
+        _BOOL_KEYS: dict[str, tuple[str, ...]] = {
+            "type": ("enter", "replace", "keys"),
+            "click": ("double", "right", "quick"),
+            "double": ("quick",),
+            "right": ("quick",),
+            "hover": ("quick",),
+            "drag": ("check", "hold"),
+        }
+        for bk in _BOOL_KEYS.get(str(op.get("op") or ""), ()):
+            if bk in act_op and not isinstance(act_op[bk], bool):
+                act_op[bk] = _strict_bool(act_op[bk], False)
+        type_enter = bool(act_op.get("enter"))
+        type_replace = bool(act_op.get("replace"))
+        type_text = str(act_op.get("text") or "")
+        is_bare_enter_type = (
+            op["op"] == "type"
+            and type_enter
+            and (not type_text)
+            and (not type_replace)
+        )
+        is_refocus_enter_type = is_bare_enter_type and (act_op.get("id") is not None)
+        is_submit = (
+            op["op"] == "key" and is_submit_combo(str(act_op.get("combo") or ""))
+        ) or is_bare_enter_type
+        ledger_pre = getattr(self, "_edit_ledger", None)
+        obs_editable_ids = editable_element_ids(getattr(self, "obs", None))
+        req_text = getattr(self, "request", None)
+        if is_submit and ledger_pre is not None:
+            sub_slot = ("id", act_op["id"]) if act_op.get("id") is not None else getattr(self, "_focus_slot", ("init", 0))
+            if ledger_pre.has_unresolved_for_slot(sub_slot):
+                msg = "target field does not yet match all required edits in order"
+                self.steps.append(f"{label} (failed: {msg})")
+                self.notes.append(f"{label}: failed, {msg}")
+                return False, f"failed: {msg}", True
+            act_op.update(ledger_pre.native_submit_guards(slot=sub_slot, is_inline=False, task_text=req_text))
+        if op["op"] == "type" and type_enter and (type_replace or type_text) and ledger_pre is not None:
+            pre_slot = ("id", act_op["id"]) if act_op.get("id") is not None else getattr(self, "_focus_slot", ("init", 0))
+            if type_replace and (ledger_pre.has_unresolved() or ledger_pre.has_completed_obligations()):
+                act_op["read_before"] = True
+            inline_blocked, exp_comp, exp_pend = ledger_pre.inline_submit_precheck(
+                pre_slot,
+                text=type_text,
+                replace=type_replace,
+                task_text=req_text,
+                editable_ids=obs_editable_ids,
+            )
+            if inline_blocked:
+                if not type_replace and type_text:
+                    ledger_pre.record_failure(
+                        pre_slot,
+                        type_text,
+                        False,
+                        obs_before_vals=editable_element_values(getattr(self, "obs", None)),
+                        task_text=req_text,
+                        editable_ids=obs_editable_ids,
+                    )
+                msg = "target field does not yet match all required edits in order"
+                self.steps.append(f"{label} (failed: {msg})")
+                self.notes.append(f"{label}: failed, {msg}")
+                return False, f"failed: {msg}", True
+            if exp_comp is not None:
+                act_op["expect_composed_value"] = exp_comp
+            if exp_pend is not None:
+                act_op["expect_pending_appends"] = exp_pend
+            act_op.update(
+                ledger_pre.native_submit_guards(
+                    slot=pre_slot,
+                    text=type_text,
+                    replace=type_replace,
+                    is_inline=True,
+                    task_text=req_text,
+                )
+            )
+        elif (
+            op["op"] == "type"
+            and (type_replace or type_text)
+            and not type_enter
+            and ledger_pre is not None
+            and (ledger_pre.has_unresolved() or ledger_pre.has_completed_obligations())
+        ):
+            pre_slot = ("id", act_op["id"]) if act_op.get("id") is not None else getattr(self, "_focus_slot", ("init", 0))
+            if type_replace:
+                act_op["read_before"] = True
+            _, _, exp_pend = ledger_pre.inline_submit_precheck(
+                pre_slot,
+                text=type_text,
+                replace=type_replace,
+                task_text=req_text,
+                editable_ids=obs_editable_ids,
+            )
+            if exp_pend is not None:
+                act_op["expect_pending_appends"] = exp_pend
+            guards_draft = ledger_pre.native_submit_guards(
+                slot=pre_slot,
+                text=type_text,
+                replace=type_replace,
+                is_inline=True,
+                task_text=req_text,
+            )
+            for gk in (
+                "expect_pending_appends",
+                "expect_pending_appends_by_token",
+                "expect_pending_last",
+                "expect_pending_parts",
+                "expect_pending_allowed_tail",
+                "expect_pending_last_by_token",
+                "expect_pending_parts_by_token",
+                "expect_pending_allowed_tail_by_token",
+                "unresolved_tokens",
+            ):
+                if gk in guards_draft:
+                    act_op[gk] = guards_draft[gk]
+        if is_submit and isinstance(last_target, dict):
+            blocked_submit = (
+                last_target.get("unverified")
+                or (last_target.get("focus_lost") and not is_refocus_enter_type)
+            )
+            if blocked_submit:
+                # Keep _last_type_target intact until explicit refocus / new type / reset so retries stay guarded.
+                msg = str(
+                    last_target.get("reason")
+                    or (
+                        "entered text did not verify in target field; re-enter or verify before pressing Enter"
+                        if last_target.get("unverified") and not last_target.get("focus_lost")
+                        else "keyboard focus left target field after typing; verify focus before pressing Enter"
+                    )
+                )
+                self.steps.append(f"{label} (failed: {msg})")
+                self.notes.append(f"{label}: failed, {msg}")
+                return False, f"failed: {msg}", True
+            if not is_refocus_enter_type:
+                if last_target.get("id") is not None:
+                    act_op["expect_focus_id"] = last_target["id"]
+                act_op["expect_focused_type"] = True
+            if (
+                isinstance(last_target.get("value"), str)
+                and not last_target.get("secure")
+                and (not is_refocus_enter_type or last_target.get("id") in (None, act_op.get("id")))
+            ):
+                act_op["expect_focus_value"] = last_target["value"]
+                if last_target.get("truncated"):
+                    act_op["expect_focus_truncated"] = True
+        self._last_act_field_token = None
+        self._last_act_focus_lost = False
+        self._last_act_verified_value = None
+        self._last_act_full_replace_verified = False
+        self._last_act_appended_end = False
+        self._last_act_before_val = None
+        self._last_act_before_truncated = False
+        self._last_act_before_unchanged = False
+        self._last_act_before_sha256 = None
+        self._last_act_value_sha256 = None
+        self._last_act_obs_before_val = None
+        self._last_act_may_have_mutated = False
+        self._last_act_pending_satisfied = None
+        r = await self.hands.act(act_op)
+        self._last_act_field_token = r.get("field_token") if isinstance(r.get("field_token"), int) else None
+        if op["op"] == "type":
+            self._last_act_pending_satisfied = (
+                r.get("pending_appends_satisfied")
+                if isinstance(r.get("pending_appends_satisfied"), bool)
+                else None
+            )
+            self._last_act_focus_lost = bool(
+                r.get("focused") is False
+                or (not r.get("ok") and "keyboard focus left" in str(r.get("error") or "").lower())
+            )
+            if not r.get("secure"):
+                if isinstance(r.get("before"), str):
+                    self._last_act_before_val = r["before"]
+                    self._last_act_before_truncated = bool(r.get("before_truncated"))
+                eid_t = act_op.get("id")
+                if eid_t is not None and isinstance(getattr(self, "obs", None), dict):
+                    for el in self.obs.get("elements") or ():
+                        if el.get("id") == eid_t:
+                            if not (el.get("secure") or el.get("subrole") == "AXSecureTextField"):
+                                v0 = el.get("value")
+                                if isinstance(v0, str) and len(v0) < 400 and not (v0 and all(c in "*\u2022\u25cf\u2219" for c in v0)):
+                                    self._last_act_obs_before_val = v0
+                            break
+            err_low_t = str(r.get("error") or "").lower()
+            self._last_act_may_have_mutated = bool(
+                r.get("ok")
+                or not err_low_t.startswith(("refused:", "stale:", "keyboard focus left", "no element", "aborted"))
+            )
+            if r.get("ok") and r.get("verified") is True and not r.get("secure"):
+                if isinstance(r.get("value"), str) and not r.get("truncated"):
+                    self._last_act_verified_value = r["value"]
+                self._last_act_full_replace_verified = bool(type_replace)
+                self._last_act_appended_end = bool((not type_replace) and r.get("appended_end") is True)
+                self._last_act_before_unchanged = bool(r.get("before_unchanged"))
+                self._last_act_before_sha256 = r["before_sha256"] if isinstance(r.get("before_sha256"), str) else None
+                self._last_act_value_sha256 = r["value_sha256"] if isinstance(r.get("value_sha256"), str) else None
+        if op["op"] == "type":
+            if r.get("ok") and act_op.get("id") is not None:
+                self._focus_slot = ("id", act_op["id"])
+            is_noop_type = (not type_text) and (not type_replace) and (not type_enter)
+            if is_noop_type:
+                # A pure no-op type (empty text, no replace, no enter) never alters field state or
+                # unlocks an existing focus/verification guard.
+                pass
+            elif is_bare_enter_type:
+                if r.get("ok"):
+                    self._last_type_target = None
+            elif r.get("ok") and not type_enter:
+                paste_unverified = bool((type_replace or type_text) and not r.get("verified"))
+                self._last_type_target = {
+                    "id": act_op.get("id"),
+                    "focus_lost": (r.get("focused") is False),
+                    "unverified": paste_unverified,
+                    "value": None if paste_unverified else (r.get("value") if isinstance(r.get("value"), str) else None),
+                    "truncated": bool(r.get("truncated")),
+                    "secure": bool(r.get("secure")),
+                    **(
+                        {"reason": "cannot verify entered text before Enter (field value unreadable)"}
+                        if (paste_unverified and r.get("value") is None)
+                        else {}
+                    ),
+                }
+            elif not r.get("ok"):
+                # A rejected inline Enter or failed type MUST retain a fail-closed guard so a
+                # subsequent bare Return retry without refocusing can never submit another field.
+                err_s = str(r.get("error") or "typing did not complete safely; refocus before pressing Enter")
+                focus_only_fail = (
+                    "keyboard focus left" in err_s.lower()
+                    and isinstance(r.get("value"), str)
+                )
+                self._last_type_target = {
+                    "id": act_op.get("id"),
+                    "focus_lost": True,
+                    "unverified": not focus_only_fail,
+                    "value": r.get("value") if focus_only_fail else None,
+                    "truncated": bool(r.get("truncated")) if focus_only_fail else False,
+                    "secure": bool(r.get("secure")),
+                    "reason": err_s,
+                }
+            else:
+                self._last_type_target = None
+        elif op["op"] == "key":
+            # Only a SUCCEEDING submit key clears the pending type guard; navigation/non-submit keys
+            # (e.g. Left arrow) and rejected submits never drop field ownership or fail-closed locks.
+            if is_submit and r.get("ok"):
+                self._last_type_target = None
+            if r.get("ok"):
+                kparts = [p.strip().lower() for p in str(act_op.get("combo") or "").split("+") if p.strip()]
+                if any(p in ("tab", "escape", "esc", "f6") for p in kparts):
+                    self._focus_gen = int(getattr(self, "_focus_gen", 0)) + 1
+                    self._focus_slot = ("moved", self._focus_gen)
+        elif r.get("ok") and op["op"] not in ("hover", "mark", "capture_window", "scroll", "release", "hold"):
+            if op["op"] in ("click", "double", "right", "press", "select"):
+                if act_op.get("id") is not None:
+                    self._focus_slot = ("id", act_op["id"])
+                elif act_op.get("x") is not None and act_op.get("y") is not None:
+                    self._focus_slot = ("xy", round(float(act_op["x"])), round(float(act_op["y"])))
+                else:
+                    self._focus_gen = int(getattr(self, "_focus_gen", 0)) + 1
+                    self._focus_slot = ("moved", self._focus_gen)
+            # Refocus clicks restore focus (`focus_lost=False`), rebind a confirmed ID when
+            # initial typing had no ID, preserve verified expected content, and never clear an
+            # unverified paste lock.
+            cur_target = getattr(self, "_last_type_target", None)
+            if op["op"] in ("click", "double", "right", "press", "select") and isinstance(cur_target, dict):
+                if cur_target.get("unverified"):
+                    pass
+                elif isinstance(cur_target.get("value"), str) and (
+                    act_op.get("id") is None
+                    or cur_target.get("id") is None
+                    or act_op.get("id") == cur_target.get("id")
+                ):
+                    rebound_id = act_op.get("id") if (cur_target.get("id") is None and act_op.get("id") is not None) else cur_target.get("id")
+                    self._last_type_target = {**cur_target, "id": rebound_id, "focus_lost": False}
+                else:
+                    self._last_type_target = None
+            else:
+                self._last_type_target = None
         if grabbing and r.get("held"):
             start, end = op["path"][0], op["path"][-1]
             if await self._followed(start, end, look):
@@ -356,12 +728,18 @@ class ActionExecutorMixin:
         ok = bool(r.get("ok"))
         if ok and op["op"] == "open" and r.get("pid"):
             self.work_pid = int(r["pid"])
+            # Update observed PID immediately so subsequent shortcuts in the same batch target the newly opened app!
+            if isinstance(self.obs, dict):
+                self.obs = {**self.obs, "pid": self.work_pid, "app": op.get("app") or self.obs.get("app")}
         elif ok and op["op"] in ("press", "click", "double", "right"):
             await self._follow_front()
         self.steps.append(label + ("" if ok else f" (failed: {r.get('error')})"))
         if not ok:
-            self.notes.append(f"{label}: failed, {r.get('error')}")
-            return False, f"failed: {r.get('error')}", False
+            err_msg = str(r.get("error") or "")
+            if err_msg.startswith("refused:"):
+                self.work_pid = 0
+            self.notes.append(f"{label}: failed, {err_msg}")
+            return False, f"failed: {err_msg}", False
         settled: bytes | None = None
         if op["op"] == "open" or op.get("enter") or op.get("combo") in ("return", "enter"):
             settled = await self._settle(0.18 if self.continuous else 0.35)
@@ -472,7 +850,7 @@ class ActionExecutorMixin:
             blank = False
             drawn = 0
             for path in paths:
-                if gate is not None and not gate.is_set():
+                while gate is not None and not gate.is_set():
                     await gate.wait()
                 if getattr(self, "_gen", 0) != gen0 or getattr(self, "_audio_stopped", False):
                     if drawn:
@@ -501,26 +879,93 @@ class ActionExecutorMixin:
         if kind == "click":
             if not tgt:
                 return "Click", "missing target", True
+            is_right = _strict_bool(act.get("right"), False)
+            is_double = _strict_bool(act.get("double"), False)
+            extra_click: dict = {}
+            if eid is None and not is_right and at and at.get("x") is not None and at.get("y") is not None and isinstance(getattr(self, "obs", None), dict):
+                px, py = float(at["x"]), float(at["y"])
+                best_eid_c, best_dist_c, best_role_c = None, 1e9, ""
+                for el in self.obs.get("elements") or ():
+                    ex, ey, el_id = el.get("x"), el.get("y"), el.get("id")
+                    if el_id is None or ex is None or ey is None:
+                        continue
+                    ew, eh = el.get("w"), el.get("h")
+                    in_box = (
+                        abs(px - float(ex)) <= float(ew) / 2.0 and abs(py - float(ey)) <= float(eh) / 2.0
+                        if (ew is not None and eh is not None and float(ew) > 0 and float(eh) > 0)
+                        else (abs(px - float(ex)) <= 24.0 and abs(py - float(ey)) <= 24.0)
+                    )
+                    if in_box:
+                        dist = (px - float(ex)) ** 2 + (py - float(ey)) ** 2
+                        if dist < best_dist_c:
+                            best_dist_c, best_eid_c, best_role_c = dist, el_id, str(el.get("role") or "")
+                if best_eid_c is not None and best_role_c in ("TextField", "TextArea", "ComboBox", "SearchField", "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"):
+                    extra_click["expect_target_id"] = best_eid_c
+                    if self.obs.get("obs_gen") is not None:
+                        extra_click["expect_obs_gen"] = self.obs["obs_gen"]
+                    if self.obs.get("pid"):
+                        extra_click["expect_pid"] = int(self.obs["pid"])
             op = (
-                {"op": "right" if act.get("right") else "press" if not act.get("double") else "double", **tgt}
+                {"op": "right" if is_right else "press" if not is_double else "double", **tgt}
                 if eid is not None
                 else {
-                    "op": "right" if act.get("right") else "double" if act.get("double") else "click",
+                    "op": "right" if is_right else "double" if is_double else "click",
                     **tgt,
+                    **extra_click,
                     "name_hint": f"point ({self._told_at(act)})",
                 }
             )
         elif kind == "type":
+            # When coordinates target an observed AX element, bind its element id directly on
+            # `type`; otherwise pass x, y directly on `type` so native Swift clicks and verifies
+            # that keyboard focus landed inside the clicked field's AX frame atomically.
+            if eid is None and at and at.get("x") is not None and at.get("y") is not None and isinstance(getattr(self, "obs", None), dict):
+                px, py = float(at["x"]), float(at["y"])
+                best_eid = None
+                best_dist = 1e9
+                for el in self.obs.get("elements") or ():
+                    ex, ey = el.get("x"), el.get("y")
+                    el_id = el.get("id")
+                    if el_id is None or ex is None or ey is None:
+                        continue
+                    ew, eh = el.get("w"), el.get("h")
+                    if ew is not None and eh is not None and float(ew) > 0 and float(eh) > 0:
+                        if abs(px - float(ex)) <= float(ew) / 2.0 and abs(py - float(ey)) <= float(eh) / 2.0:
+                            dist = (px - float(ex)) ** 2 + (py - float(ey)) ** 2
+                            if dist < best_dist:
+                                best_dist = dist
+                                best_eid = el_id
+                    else:
+                        if abs(px - float(ex)) <= 24.0 and abs(py - float(ey)) <= 24.0:
+                            dist = (px - float(ex)) ** 2 + (py - float(ey)) ** 2
+                            if dist < best_dist:
+                                best_dist = dist
+                                best_eid = el_id
+                if best_eid is not None:
+                    eid = best_eid
+                    at = None
+                else:
+                    ok_f, note_f, dead_f = await self._perform(
+                        {
+                            "op": "click",
+                            "x": at["x"],
+                            "y": at["y"],
+                            "expect_input_at_point": True,
+                            "name_hint": f"field ({self._told_at(act)})",
+                        },
+                        False,
+                    )
+                    if dead_f or not ok_f:
+                        return f"Click ({self._told_at(act)})", note_f, True
+                    at = None
             op = {
                 "op": "type",
                 "text": str(act.get("text") or ""),
-                "enter": bool(act.get("enter")),
-                "replace": bool(act.get("replace")),
-                "keys": bool(act.get("keystrokes")),
-                **({"id": eid} if eid is not None else {}),
+                "enter": _strict_bool(act.get("enter"), False),
+                "replace": _strict_bool(act.get("replace"), False),
+                "keys": _strict_bool(act.get("keystrokes"), False),
+                **({"id": eid} if eid is not None else ({"x": at["x"], "y": at["y"]} if at else {})),
             }
-            if at:
-                await self.hands.act({"op": "click", **at})
         elif kind == "key":
             combo = str(act.get("combo") or "").strip()
             if not combo:
@@ -535,7 +980,7 @@ class ActionExecutorMixin:
             # Release cleanly at the end by default (like a real human drag) so board games,
             # sliders, and drag-and-drop never get stuck holding the mouse button hostage;
             # keep hold=True only when explicitly requested by the planner.
-            op = {"op": "drag", "path": [[q["x"], q["y"]] for q in pts], "step_us": 3000, "hold": bool(act.get("hold", False))}
+            op = {"op": "drag", "path": [[q["x"], q["y"]] for q in pts], "step_us": 3000, "hold": _strict_bool(act.get("hold"), False)}
         elif kind == "carry":
             if not self.held:
                 return "Carry", "nothing is currently held; use drag", True
@@ -561,6 +1006,8 @@ class ActionExecutorMixin:
                     app_name = hit
             front_now = str(self.obs.get("app") or "").strip()
             if front_now and front_now.lower() == app_name.lower() and self.obs.get("window"):
+                if self.obs.get("pid"):
+                    self.work_pid = int(self.obs["pid"])
                 return f"Open {app_name}", "already frontmost", False
             op = {"op": "open", "app": app_name}
         elif kind == "point":
@@ -569,5 +1016,5 @@ class ActionExecutorMixin:
             op = {"op": "capture_window", "app": str(act.get("app") or "")}
         else:
             return str(kind), "unknown action type", True
-        ok, note, dead = await self._perform(op, bool(act.get("irreversible")))
+        ok, note, dead = await self._perform(op, _strict_bool(act.get("irreversible"), False))
         return describe(op, self.obs), note, dead or not ok

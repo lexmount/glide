@@ -266,14 +266,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let dx = e.getDoubleValueField(.mouseEventDeltaX), dy = e.getDoubleValueField(.mouseEventDeltaY)
             lastMouse = e.location
             if dx == 0 && dy == 0 { return }  // a real mouse or trackpad always moves by some delta
-            if Date().timeIntervalSince(movedSince) > 0.4 { moved = 0; movedSince = Date() }
+            if Date().timeIntervalSince(movedSince) > 0.45 { moved = 0; movedSince = Date() }
             moved += hypot(dx, dy)
-            if moved < 80 { return }  // a nudge is not a takeover
+            if moved < 180 { return }  // casual trackpad rest/nudge is not a takeover
             moved = 0
+        } else {
+            Input.abort = true  // explicit click/key/scroll/drag immediately yields active automation
+            Input.release()
+            _ = Input.hold([])
         }
-        Input.abort = true  // a drag in progress lets go now, not after the brain hears about it
-        Input.release()
-        _ = Input.hold([])
         guard Date().timeIntervalSince(lastUserInput) > 0.5 else { return }
         lastUserInput = Date()
         let kind = type == .keyDown ? "key" : type == .scrollWheel ? "scroll" : type == .mouseMoved ? "move" : "click"
@@ -389,6 +390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func keyDown(_ e: NSEvent) {
         guard e.keyCode == 53 else { return }  // esc
         if Date().timeIntervalSince(lastEsc) < 1.0 {
+            abortStamp = Date()
             Input.abort = true
             Input.release()
             _ = Input.hold([])
@@ -425,6 +427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func onAX<T>(_ f: @escaping () -> T) async -> T {
         await withCheckedContinuation { c in axQueue.async { c.resume(returning: f()) } }
+    }
+
+    func syncAX<T>(_ f: () -> T) -> T {
+        axQueue.sync(execute: f)
     }
 
     func route(_ path: String, _ b: [String: Any]) async -> [String: Any] {
@@ -497,12 +503,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             toBrain(["type": "task", "text": b["text"] as? String ?? ""])
             return ["ok": true]
         case "/stop":  // like Esc twice
+            abortStamp = Date()
+            clearLastTyped()
+            lastSelectedFocusRef = nil
+            lastRejectedFocusRef = nil
+            lastClickFocusUnverified = false
             Input.abort = true
             Input.release()
             _ = Input.hold([])
             toBrain(["type": "stop"])
             return ["ok": true]
+        case "/abort":  // native abort triggered by brain halt/interrupt without re-emitting stop
+            abortStamp = Date()
+            clearLastTyped()
+            lastSelectedFocusRef = nil
+            lastRejectedFocusRef = nil
+            lastClickFocusUnverified = false
+            Input.abort = true
+            Input.release()
+            _ = Input.hold([])
+            return ["ok": true]
         case "/reset":  // forget the conversation: a fresh session for the next task (benchmarks)
+            clearLastTyped()
+            lastSelectedFocusRef = nil
+            lastRejectedFocusRef = nil
+            lastClickFocusUnverified = false
+            lastTypedValueByToken.removeAll()
+            pendingBaseByToken.removeAll()
+            pendingBaseExpByToken.removeAll()
+            pendingBaseSatisfiedByToken.removeAll()
             toBrain(["type": "reset"])
             return ["ok": true]
         default:
@@ -510,9 +539,115 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private var abortStamp = Date.distantPast
+    private var lastTypedFocusRef: AXUIElement? = nil
+    private var lastTypedTargetRef: AXUIElement? = nil
+    private var lastTypedId: Int? = nil
+    private var lastTypedFullValue: String? = nil
+    private var lastTypedValueByToken: [Int: String] = [:]
+    private var pendingBaseByToken: [Int: String] = [:]
+    private var pendingBaseExpByToken: [Int: String] = [:]
+    private var pendingBaseSatisfiedByToken: Set<Int> = []
+    private var lastSelectedFocusRef: AXUIElement? = nil
+    private var lastRejectedFocusRef: AXUIElement? = nil
+    private var lastClickFocusUnverified = false
+    private var lastTypedMissingIdentity = false
+    private var fieldTokens: [(Int, AXUIElement)] = []
+    private var nextFieldToken = 1
+
+    private func fieldToken(_ ref: AXUIElement?) -> Int? {
+        guard let ref else { return nil }
+        for (tok, existing) in fieldTokens {
+            if CFEqual(existing, ref) { return tok }
+        }
+        let tok = nextFieldToken
+        nextFieldToken += 1
+        fieldTokens.append((tok, ref))
+        if fieldTokens.count > 64 { fieldTokens.removeFirst() }
+        return tok
+    }
+
+    private func clearPendingBase(_ tok: Int) {
+        pendingBaseByToken.removeValue(forKey: tok)
+        pendingBaseExpByToken.removeValue(forKey: tok)
+        pendingBaseSatisfiedByToken.remove(tok)
+    }
+
+    private func clearLastTyped() {
+        lastTypedFocusRef = nil
+        lastTypedTargetRef = nil
+        lastTypedId = nil
+        lastTypedFullValue = nil
+        lastTypedMissingIdentity = false
+    }
+
+    private func lockFailedFocus(intended: AXUIElement?, liveFocus: AXUIElement?, explicit: Bool = false) {
+        // An implicit retry failure must NEVER overwrite an already-locked authorized owner,
+        // rejected focus ref, or unverified-focus lock with a rejected/drifted focus sample!
+        if !explicit && (lastSelectedFocusRef != nil || lastRejectedFocusRef != nil || lastClickFocusUnverified) {
+            if let lf = liveFocus {
+                if let sel = lastSelectedFocusRef {
+                    if !CFEqual(sel, lf) { lastRejectedFocusRef = lf }
+                } else {
+                    lastRejectedFocusRef = lf
+                }
+            }
+            return
+        }
+        if let intended {
+            lastSelectedFocusRef = intended
+            if let lf = liveFocus, !CFEqual(intended, lf) {
+                lastRejectedFocusRef = lf
+            } else {
+                lastRejectedFocusRef = nil
+            }
+            lastClickFocusUnverified = (liveFocus == nil)
+        } else {
+            lastSelectedFocusRef = nil
+            lastRejectedFocusRef = liveFocus
+            lastClickFocusUnverified = true
+        }
+    }
+
+    private func markFailedInitialSelection() async {
+        // When no prior field lock exists, any failed initial selection/switch
+        // (`click`/`double`/`press`/`select` failing due to stale obs gen, target remap,
+        // recheck mismatch, frontmost switch, missing target, or permission prompt) must
+        // leave focus unverified and reject the unrelated pre-existing focus until explicit
+        // reacquisition. Never weaken an already-established prior ownership lock.
+        let hasPriorLock = (lastSelectedFocusRef != nil || lastRejectedFocusRef != nil || lastClickFocusUnverified)
+        guard !hasPriorLock else { return }
+        let live = await onAX { self.ax.focusedElement() }
+        lastSelectedFocusRef = nil
+        lastRejectedFocusRef = live
+        lastClickFocusUnverified = true
+    }
+
+    private func finishSubmitFocus(owner: AXUIElement?) async {
+        // Retain the authorized owner across submit completions so immediate, unreadable-AX, or
+        // asynchronous post-submit auto-advance can never transfer implicit authority to another field.
+        if let owner {
+            lastSelectedFocusRef = owner
+            let postFocus = await onAX { self.ax.focusedElement() }
+            if let pf = postFocus, !CFEqual(owner, pf) {
+                lastRejectedFocusRef = pf
+            } else {
+                lastRejectedFocusRef = nil
+            }
+            lastClickFocusUnverified = false
+        } else {
+            lastSelectedFocusRef = nil
+            lastRejectedFocusRef = nil
+            lastClickFocusUnverified = true
+        }
+    }
+
     func act(_ b: [String: Any]) async -> [String: Any] {
         let op = b["op"] as? String ?? ""
         let id = b["id"] as? Int
+        if op != "release", Date().timeIntervalSince(abortStamp) < 0.25 {
+            return ["ok": false, "error": "aborted"]
+        }
         func pt() -> CGPoint? {
             if let x = b["x"] as? Double, let y = b["y"] as? Double { return CGPoint(x: x, y: y) }
             if let x = b["x"] as? Int, let y = b["y"] as? Int { return CGPoint(x: x, y: y) }
@@ -523,27 +658,154 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Input.lastActAt = Date()
         Input.acting = true
         defer { Input.acting = false; Input.lastActAt = Date() }
+        // Bind the intended AX element reference (or implicit focused input owner for `type`)
+        // BEFORE releasing input or running permission checks, honoring `expect_obs_gen` snapshot
+        // binding when provided so a concurrent /observe re-index or focus shift before or during
+        // release/permission checks cannot redirect an action to another field.
+        // Never release prior field ownership locks before stale-generation, recheck, and
+        // permission validation succeed on the target operation.
+        var verifiedTargetRef: AXUIElement? = nil
+        var earlyFocusRef: AXUIElement? = nil
+        var staleTargetErr: String? = nil
+        let isSubmitKeyString: (String) -> Bool = { raw in
+            let ws = CharacterSet(charactersIn: " \t")
+            let parts = raw.lowercased().split(separator: "+", omittingEmptySubsequences: false)
+                .map { String($0).trimmingCharacters(in: ws) }
+            var mods: Set<String> = []
+            var keys: [String] = []
+            for p in parts {
+                if ["cmd", "command", "meta", "super", "win", "ctrl", "control", "shift", "alt", "option", "opt"].contains(p) {
+                    mods.insert(p)
+                } else {
+                    keys.append(p)
+                }
+            }
+            guard keys == ["return"] || keys == ["enter"] else { return false }
+            return mods.isDisjoint(with: ["shift", "alt", "option", "opt"])
+        }
+        let bindId = id ?? ((op == "click" || op == "double") ? (b["expect_target_id"] as? Int) : nil)
+        if let bindId, ["press", "double", "right", "click", "type", "scroll", "hover", "select"].contains(op) {
+            let wantGen = b["expect_obs_gen"] as? Int
+            let early: (AXUIElement?, String?) = await onAX {
+                if let g = wantGen {
+                    guard let snapRef = self.ax.elemRef(atGen: g, id: bindId) else {
+                        return (nil, "stale: screen refreshed since element numbers were observed; wait for the new screen")
+                    }
+                    guard let curRef = self.ax.elem(bindId)?.ref, CFEqual(snapRef, curRef) else {
+                        return (snapRef, "keyboard focus left target field before typing")
+                    }
+                    return (snapRef, nil)
+                }
+                return (self.ax.elem(bindId)?.ref, nil)
+            }
+            verifiedTargetRef = early.0
+            staleTargetErr = early.1
+        } else if op == "type", id == nil, pt() == nil {
+            let tWant = b["text"] as? String ?? ""
+            let tRep = b["replace"] as? Bool == true
+            let tEnt = b["enter"] as? Bool == true
+            if tRep || !tWant.isEmpty || tEnt {
+                earlyFocusRef = await onAX { self.ax.focusedElement() }
+            }
+        } else if op == "key", isSubmitKeyString(b["combo"] as? String ?? "") {
+            earlyFocusRef = await onAX { self.ax.focusedElement() }
+        }
         if op != "drag" { Input.release() }  // anything else is done with a free hand
+        if let staleTargetErr {
+            if ["press", "click", "double", "select"].contains(op) {
+                await markFailedInitialSelection()
+            }
+            var fail: [String: Any] = ["ok": false, "error": staleTargetErr]
+            if op == "type" {
+                fail["secure"] = false
+                if let tok = fieldToken(verifiedTargetRef) { fail["field_token"] = tok }
+            }
+            return fail
+        }
         let front = NSWorkspace.shared.frontmostApplication
         // Element numbers come from the last screen read; if another app has come
         // to the front since, number 53 is something else entirely (focusing it
         // would even pull the old app back). Ask for a fresh look instead.
         if id != nil, ["press", "click", "double", "right", "type", "scroll"].contains(op),
            let f = front, ax.lastPid != 0, f.processIdentifier != ax.lastPid, f.processIdentifier != getpid() {
+            if ["press", "click", "double"].contains(op) {
+                await markFailedInitialSelection()
+            }
             return ["ok": false, "error": "stale: \(f.localizedName ?? "another app") is in front now, element numbers are from the previous screen; wait for the new screen"]
         }
-        // The element must still be the one the model saw (it may have moved).
-        if let id, ["press", "double", "right", "click", "type", "scroll", "hover", "select"].contains(op),
-           let why = await onAX({ self.ax.recheck(id) }) {
-            return ["ok": false, "error": why]
+        // The element must still be the one the model saw (it may have moved); confirm it still
+        // refers to `verifiedTargetRef` both before and after `recheck(id)` so any concurrent
+        // `/observe` remap during release or recheck is rejected immediately.
+        if let id, ["press", "double", "right", "click", "type", "scroll", "hover", "select"].contains(op) {
+            let checkRes: (String?, AXUIElement?) = await onAX {
+                if let expected = verifiedTargetRef {
+                    guard let cur = self.ax.elem(id)?.ref, CFEqual(expected, cur) else {
+                        return ("keyboard focus left target field before typing", expected)
+                    }
+                }
+                if let why = self.ax.recheck(id) { return (why, verifiedTargetRef) }
+                if let expected = verifiedTargetRef {
+                    guard let cur = self.ax.elem(id)?.ref, CFEqual(expected, cur) else {
+                        return ("target element changed before \(op)", expected)
+                    }
+                }
+                return (nil, verifiedTargetRef ?? self.ax.elem(id)?.ref)
+            }
+            if let why = checkRes.0 {
+                if ["press", "click", "double", "select"].contains(op) {
+                    await markFailedInitialSelection()
+                }
+                var fail: [String: Any] = ["ok": false, "error": why]
+                if op == "type" {
+                    fail["secure"] = false
+                    if let tok = fieldToken(checkRes.1) { fail["field_token"] = tok }
+                }
+                return fail
+            }
+            verifiedTargetRef = checkRes.1
         }
         // Permission prompts are answered by the user, never by Glide.
-        if ["press", "click", "double", "right", "drag", "type", "key"].contains(op) {
+        if ["press", "click", "double", "right", "drag", "type", "key", "select"].contains(op) {
             var at = pt()
             if at == nil, let id { at = await onAX { self.ax.center(id) } }
             if at == nil, let q = (b["path"] as? [[Double]])?.first, q.count == 2 { at = CGPoint(x: q[0], y: q[1]) }
             if Input.permissionPrompt(at: at) {
-                return ["ok": false, "error": "refused: this is a macOS permission prompt, only the user may answer it; tell them, or work around it if it is not in the way"]
+                var out: [String: Any] = ["ok": false, "error": "refused: this is a macOS permission prompt, only the user may answer it; tell them, or work around it if it is not in the way"]
+                let liveFocusPerm = await onAX { self.ax.focusedElement() }
+                let intendedPerm = verifiedTargetRef ?? earlyFocusRef
+                // A denied refocus/switch must NEVER overwrite an existing ownership lock, nor
+                // grant ownership to the denied target. When no prior lock exists, a denied first
+                // selection/switch (`click`/`double`/`press`/`select`) must leave focus unverified
+                // and reject the unrelated pre-existing focus until explicit reacquisition.
+                let hasPriorLock = (lastSelectedFocusRef != nil || lastRejectedFocusRef != nil || lastClickFocusUnverified)
+                if !hasPriorLock {
+                    if ["type", "key"].contains(op) {
+                        lockFailedFocus(intended: intendedPerm, liveFocus: liveFocusPerm, explicit: verifiedTargetRef != nil)
+                    } else if ["click", "double", "press", "select"].contains(op) {
+                        lastSelectedFocusRef = nil
+                        lastRejectedFocusRef = liveFocusPerm
+                        lastClickFocusUnverified = true
+                    }
+                }
+                if op == "type" {
+                    let tokRef: AXUIElement?
+                    if let v = verifiedTargetRef {
+                        tokRef = v
+                    } else if let ef = earlyFocusRef {
+                        tokRef = ef
+                    } else if let id {
+                        tokRef = await onAX { self.ax.elem(id)?.ref }
+                    } else {
+                        tokRef = liveFocusPerm
+                    }
+                    if let tok = fieldToken(tokRef) {
+                        out["field_token"] = tok
+                        if b["replace"] as? Bool != true && pendingBaseSatisfiedByToken.contains(tok) {
+                            clearPendingBase(tok)
+                        }
+                    }
+                }
+                return out
             }
         }
         // Keys and typing go to the app the task is working in, never to one that
@@ -556,7 +818,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch op {
         case "open":
             err = await onAX { Input.open(b["app"] as? String ?? "") }
-            if err == nil { return ["ok": true, "pid": Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)] }
+            if err == nil {
+                lastSelectedFocusRef = nil
+                lastRejectedFocusRef = nil
+                lastClickFocusUnverified = false
+                clearLastTyped()
+                return ["ok": true, "pid": Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)]
+            }
         case "url":
             // A web address in the default browser, restricted strictly to http/https.
             var u = (b["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)
@@ -564,15 +832,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let url = URL(string: u), let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
                let host = url.host, host.contains(".") {
                 let ok = await MainActor.run { NSWorkspace.shared.open(url) }
-                if !ok { err = "could not open \(u)" }
+                if ok {
+                    lastSelectedFocusRef = nil
+                    lastRejectedFocusRef = nil
+                    lastClickFocusUnverified = false
+                } else { err = "could not open \(u)" }
             } else { err = "not a web address: \(u)" }
         case "press":
             if let id {
-                err = await onAX { self.ax.press(id) }
-            } else if let p = pt() { Input.click(p) } else { err = "press needs id or x,y" }
+                let pressRes: (String?, Bool) = await onAX {
+                    if let expected = verifiedTargetRef {
+                        guard let cur = self.ax.elem(id)?.ref, CFEqual(expected, cur) else {
+                            return ("target element changed before press", false)
+                        }
+                    }
+                    let isIn = self.ax.isInput(id)
+                    return (self.ax.press(id), isIn)
+                }
+                err = pressRes.0
+                if err == nil {
+                    if pressRes.1 {
+                        lastSelectedFocusRef = verifiedTargetRef
+                        lastRejectedFocusRef = nil
+                        lastClickFocusUnverified = false
+                    } else {
+                        lastSelectedFocusRef = nil
+                        lastRejectedFocusRef = nil
+                        lastClickFocusUnverified = false
+                    }
+                } else {
+                    await markFailedInitialSelection()
+                }
+            } else if let p = pt() {
+                Input.click(p)
+                usleep(40_000)
+                let postState: (AXUIElement?, CGRect?) = await onAX {
+                    guard let f = self.ax.focusedElement() else { return (nil, nil) }
+                    return (f, self.ax.frame(f))
+                }
+                if let pf = postState.0, let pfr = postState.1, pfr.contains(p) {
+                    lastSelectedFocusRef = pf
+                    lastRejectedFocusRef = nil
+                    lastClickFocusUnverified = false
+                } else {
+                    lastSelectedFocusRef = nil
+                    lastRejectedFocusRef = postState.0
+                    lastClickFocusUnverified = true
+                }
+            } else {
+                await markFailedInitialSelection()
+                err = "press needs id or x,y"
+            }
         case "click", "double", "right":
             var p = pt()
-            if p == nil, let id { p = await onAX { self.ax.center(id) } }
+            let expectTargetId = (op != "right") ? (b["expect_target_id"] as? Int) : nil
+            var clickedInput = false
+            if p == nil, let id {
+                let resolved: (CGPoint?, Bool, String?) = await onAX {
+                    if let expected = verifiedTargetRef {
+                        guard let cur = self.ax.elem(id)?.ref, CFEqual(expected, cur) else {
+                            return (nil, false, "target element changed before \(op)")
+                        }
+                    }
+                    return (self.ax.center(id), self.ax.isInput(id), nil)
+                }
+                if let why = resolved.2 {
+                    if op != "right" { await markFailedInitialSelection() }
+                    return ["ok": false, "error": why]
+                }
+                p = resolved.0
+                clickedInput = resolved.1
+            } else if let etid = expectTargetId {
+                let targetState: (Bool, String?) = await onAX {
+                    if let expected = verifiedTargetRef {
+                        guard let cur = self.ax.elem(etid)?.ref, CFEqual(expected, cur) else {
+                            return (false, "target element changed before \(op)")
+                        }
+                    }
+                    return (self.ax.isInput(etid), nil)
+                }
+                if let why = targetState.1 {
+                    if op != "right" { await markFailedInitialSelection() }
+                    return ["ok": false, "error": why]
+                }
+                clickedInput = targetState.0
+            }
             if let p {
                 let covered = await MainActor.run { overlay.covers(p) }
                 if covered { await MainActor.run { overlay.setVisible(false) } }
@@ -581,7 +925,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     try? await Task.sleep(nanoseconds: 80_000_000)
                     await MainActor.run { overlay.setVisible(true) }
                 }
-            } else { err = "no target" }
+                if clickedInput && op != "right" {
+                    let targetId = id ?? expectTargetId
+                    if expectTargetId != nil, let targetId {
+                        usleep(40_000)
+                        let landedOnTarget = await onAX { () -> Bool in
+                            if let expected = verifiedTargetRef {
+                                guard let cur = self.ax.elem(targetId)?.ref, CFEqual(expected, cur) else { return false }
+                            }
+                            return self.ax.isFocused(targetId, expectPid: (b["expect_pid"] as? Int).map { pid_t($0) })
+                        }
+                        lastSelectedFocusRef = verifiedTargetRef
+                        lastRejectedFocusRef = nil
+                        lastClickFocusUnverified = false
+                        if !landedOnTarget {
+                            clearLastTyped()
+                            return ["ok": false, "error": "keyboard focus left target field after \(op)"]
+                        }
+                    } else {
+                        lastSelectedFocusRef = verifiedTargetRef
+                        lastRejectedFocusRef = nil
+                        lastClickFocusUnverified = false
+                    }
+                } else if id == nil && expectTargetId == nil && op != "right" {
+                    let expectAtPoint = b["expect_input_at_point"] as? Bool == true
+                    usleep(40_000)
+                    let postState: (AXUIElement?, CGRect?) = await onAX {
+                        guard let f = self.ax.focusedElement() else { return (nil, nil) }
+                        return (f, self.ax.frame(f))
+                    }
+                    if let pf = postState.0, let pfr = postState.1 {
+                        if pfr.contains(p) {
+                            lastSelectedFocusRef = pf
+                            lastRejectedFocusRef = nil
+                            lastClickFocusUnverified = false
+                        } else {
+                            // Focus landed outside the clicked point: mark ownership unverified
+                            // so neither the landed field nor any third field is implicitly eligible.
+                            lastRejectedFocusRef = pf
+                            lastSelectedFocusRef = nil
+                            lastClickFocusUnverified = true
+                            if expectAtPoint {
+                                clearLastTyped()
+                                return ["ok": false, "error": "keyboard focus did not land at clicked field"]
+                            }
+                        }
+                    } else {
+                        lastSelectedFocusRef = nil
+                        lastRejectedFocusRef = postState.0
+                        lastClickFocusUnverified = true
+                        if expectAtPoint {
+                            clearLastTyped()
+                            return ["ok": false, "error": "keyboard focus did not land at clicked field"]
+                        }
+                    }
+                } else {
+                    lastSelectedFocusRef = nil
+                    lastRejectedFocusRef = nil
+                    lastClickFocusUnverified = false
+                }
+            } else {
+                if op != "right" { await markFailedInitialSelection() }
+                err = "no target"
+            }
         case "release":
             Input.release()
         case "hold":
@@ -606,17 +1012,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let before = check ? (try? await withTimeout(2) { try await Shot.region(box, maxWidth: 600) })?["image"] as? String : nil
             let hold = b["hold"] as? Bool == true
             Input.drag(path, stepUs: useconds_t(b["step_us"] as? Int ?? 3_000), hold: hold)
+            lastSelectedFocusRef = nil
+            lastRejectedFocusRef = nil
+            lastClickFocusUnverified = false
             if covered { await MainActor.run { overlay.setVisible(true) } }
             if hold, Input.held != nil {
                 let mine = Input.heldCount
                 // Never leave the button down if nobody comes back for it.
                 Task { try? await Task.sleep(nanoseconds: 20_000_000_000); if Input.heldCount == mine { Input.release() } }
+                clearLastTyped()
                 return ["ok": true, "held": true]
             }
             if let before {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 let after = (try? await withTimeout(2) { try await Shot.region(box, maxWidth: 600) })?["image"] as? String
-                if let after { return ["ok": true, "marked": after != before] }
+                if let after {
+                    clearLastTyped()
+                    return ["ok": true, "marked": after != before]
+                }
             }
         case "mark":
             var p = pt()
@@ -631,12 +1044,161 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let r = radius == 0 ? 34 : radius
             await MainActor.run { marks.mark(at: p, radius: r, text: text, ttl: ttl) }
         case "type":
-            // Focus the field with a real click (Electron ignores AXFocused), select its
-            // text when asked to replace it, then paste.
+            let replace = b["replace"] as? Bool == true
+            let want = b["text"] as? String ?? ""
+            let enterFlag = b["enter"] as? Bool == true
+            if id == nil && !replace && want.isEmpty && !enterFlag {
+                return ["ok": true]
+            }
+            // Bare Enter-only type without an explicit refocus `id` is semantically a split Return:
+            // enforce exact field ownership & content verification before pressing Return.
+            if id == nil && pt() == nil && !replace && want.isEmpty && enterFlag {
+                let expectFocusId = b["expect_focus_id"] as? Int
+                let expectFocusedType = b["expect_focused_type"] as? Bool == true
+                let expPid = (b["expect_pid"] as? Int).map { pid_t($0) }
+                let expVal = b["expect_focus_value"] as? String
+                let expTrunc = b["expect_focus_truncated"] as? Bool == true
+                if let selRef = lastSelectedFocusRef {
+                    let selOk = await onAX { () -> Bool in
+                        guard let ef = earlyFocusRef, CFEqual(selRef, ef) else { return false }
+                        return self.ax.isFocused(nil, expectedRef: selRef, expectPid: expPid, requireExpectedRef: true)
+                    }
+                    if !selOk {
+                        return ["ok": false, "error": "keyboard focus left target field before Enter"]
+                    }
+                }
+                if lastClickFocusUnverified {
+                    return ["ok": false, "error": "keyboard focus left target field before Enter"]
+                }
+                if let rejRef = lastRejectedFocusRef {
+                    let rejHit = await onAX { () -> Bool in
+                        guard let ef = earlyFocusRef else { return true }
+                        return CFEqual(rejRef, ef)
+                    }
+                    if rejHit {
+                        return ["ok": false, "error": "keyboard focus left target field before Enter"]
+                    }
+                }
+                guard let ef = earlyFocusRef else {
+                    let live = await onAX { self.ax.focusedElement() }
+                    lockFailedFocus(intended: nil, liveFocus: live)
+                    return ["ok": false, "error": "keyboard focus left target field before Enter"]
+                }
+                let earlyStillOwned = await onAX {
+                    self.ax.isFocused(nil, expectedRef: ef, expectPid: expPid, requireExpectedRef: true)
+                }
+                if !earlyStillOwned {
+                    let live = await onAX { self.ax.focusedElement() }
+                    lockFailedFocus(intended: ef, liveFocus: live)
+                    return ["ok": false, "error": "keyboard focus left target field before Enter"]
+                }
+                let unresToksBare = b["unresolved_tokens"] as? [Int] ?? []
+                if !unresToksBare.isEmpty, let tok = fieldToken(ef), unresToksBare.contains(tok) {
+                    return ["ok": false, "error": "target field does not yet match all required edits before Enter"]
+                }
+                let checkFocus = (expectFocusId != nil || expectFocusedType || expVal != nil || lastTypedFocusRef != nil || lastTypedId != nil || lastTypedMissingIdentity)
+                if checkFocus {
+                    let effFocusId = expectFocusId ?? lastTypedId
+                    let savedRef = (effFocusId == nil && lastTypedId == nil) ? lastTypedFocusRef : nil
+                    let savedTargetRef = (effFocusId != nil && lastTypedId == effFocusId) ? lastTypedTargetRef : nil
+                    let savedFullVal = (effFocusId == lastTypedId) ? lastTypedFullValue : nil
+                    let stillOwned = await onAX { () -> Bool in
+                        if let fid = effFocusId {
+                            if let tref = savedTargetRef {
+                                guard let curElem = self.ax.elem(fid)?.ref, CFEqual(tref, curElem) else { return false }
+                            } else if let fref = self.lastTypedFocusRef {
+                                guard let curElem = self.ax.elem(fid)?.ref, CFEqual(fref, curElem) else { return false }
+                            } else if self.lastTypedMissingIdentity {
+                                return false
+                            }
+                            guard self.ax.isFocused(fid, expectPid: expPid) else { return false }
+                            if let expVal {
+                                let (curOpt, readFocus, _) = self.ax.textAndFocus(fid)
+                                guard let cur = curOpt, readFocus != nil else { return false }
+                                let normCur = cur.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                                let normExp = expVal.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                                if expTrunc {
+                                    guard String(normCur.prefix(400)) == normExp, let full = savedFullVal, normCur == full else { return false }
+                                } else if normCur != normExp {
+                                    return false
+                                }
+                                if let expectedRef = savedTargetRef ?? self.lastTypedFocusRef {
+                                    guard let curElem = self.ax.elem(fid)?.ref, CFEqual(expectedRef, curElem) else { return false }
+                                }
+                                return self.ax.isFocused(fid, expectPid: expPid)
+                            }
+                            return true
+                        } else if let ref = savedRef {
+                            if let expVal {
+                                let (curOpt, readFocus, _) = self.ax.textAndFocus(nil)
+                                guard let cur = curOpt, let rref = readFocus, CFEqual(ref, rref) else { return false }
+                                let normCur = cur.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                                let normExp = expVal.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                                if expTrunc {
+                                    guard String(normCur.prefix(400)) == normExp, let full = savedFullVal, normCur == full else { return false }
+                                } else if normCur != normExp {
+                                    return false
+                                }
+                                return self.ax.isFocused(nil, expectedRef: ref, expectPid: expPid, requireExpectedRef: true)
+                            }
+                            return self.ax.isFocused(nil, expectedRef: ref, expectPid: expPid, requireExpectedRef: true)
+                        } else {
+                            guard !self.lastTypedMissingIdentity, let expVal else { return false }
+                            let (curOpt, readFocus, _) = self.ax.textAndFocus(nil)
+                            guard let cur = curOpt, let rref = readFocus else { return false }
+                            let normCur = cur.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                            let normExp = expVal.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                            if expTrunc {
+                                guard String(normCur.prefix(400)) == normExp, let full = savedFullVal, normCur == full else { return false }
+                            } else if normCur != normExp {
+                                return false
+                            }
+                            return self.ax.isFocused(nil, expectedRef: rref, expectPid: expPid, requireExpectedRef: true)
+                        }
+                    }
+                    if !stillOwned {
+                        let live = await onAX { self.ax.focusedElement() }
+                        lockFailedFocus(intended: ef, liveFocus: live)
+                        return ["ok": false, "error": "keyboard focus left target field before Enter"]
+                    }
+                }
+                err = Input.key("return")
+                if err == nil {
+                    if let tok = fieldToken(lastTypedTargetRef ?? lastTypedFocusRef ?? lastSelectedFocusRef ?? earlyFocusRef) {
+                        lastTypedValueByToken.removeValue(forKey: tok)
+                        clearPendingBase(tok)
+                    }
+                    await finishSubmitFocus(owner: ef)
+                    clearLastTyped()
+                    return ["ok": true]
+                }
+                return ["ok": false, "error": err!]
+            }
+            // Verify the pre-validated AX element atomically with its click point before clicking
+            // (Electron ignores AXFocused) so a concurrent /observe during permission checks or
+            // the focus wait can never silently redirect clicks, edits, or Return to another field.
+            var initialTargetRef: AXUIElement? = verifiedTargetRef
             if let id {
-                guard let p = await onAX({ self.ax.center(id) }) else { return ["error": "no element \(id)"] }
-                if await onAX({ self.ax.frame(id).map { self.ax.uncovered($0) == nil } ?? false }) {
-                    guard await onAX({ self.ax.focus(id) }) else {
+                let prep: (CGPoint, AXUIElement, Bool, Bool, Bool)? = await onAX {
+                    guard let pt = self.ax.center(id), let ref = self.ax.elem(id)?.ref else { return nil }
+                    if let expected = verifiedTargetRef, !CFEqual(expected, ref) {
+                        return (pt, expected, false, false, true)
+                    }
+                    if self.ax.frame(id).map({ self.ax.uncovered($0) == nil }) ?? false {
+                        return (pt, ref, true, self.ax.focus(id), false)
+                    }
+                    return (pt, ref, false, true, false)
+                }
+                guard let (p, initRef, usedAXFocus, focusOK, reindexed) = prep else { return ["error": "no element \(id)"] }
+                if reindexed {
+                    clearLastTyped()
+                    var fail: [String: Any] = ["ok": false, "error": "keyboard focus left target field before typing", "secure": false]
+                    if let tok = fieldToken(initRef) { fail["field_token"] = tok }
+                    return fail
+                }
+                initialTargetRef = initRef
+                if usedAXFocus {
+                    guard focusOK else {
                         return ["ok": false, "error": "another app's floating window covers this field; move or close it, or use a shortcut"]
                     }
                 } else {
@@ -646,32 +1208,867 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if covered { await MainActor.run { overlay.setVisible(true) } }
                 }
                 usleep(40_000)
+            } else if let p = pt() {
+                let covered = await MainActor.run { overlay.covers(p) }
+                if covered { await MainActor.run { overlay.setVisible(false) } }
+                Input.click(p)
+                if covered { await MainActor.run { overlay.setVisible(true) } }
+                usleep(40_000)
+                let landed: (AXUIElement?, Bool) = await onAX {
+                    guard let f = self.ax.focusedElement() else { return (nil, false) }
+                    guard let fr = self.ax.frame(f) else { return (f, false) }
+                    return (f, fr.contains(p))
+                }
+                guard let landedRef = landed.0, landed.1 else {
+                    clearLastTyped()
+                    lastSelectedFocusRef = nil
+                    lastRejectedFocusRef = landed.0
+                    lastClickFocusUnverified = true
+                    return ["ok": false, "error": "keyboard focus did not land at click point before typing", "secure": false]
+                }
+                earlyFocusRef = landedRef
+                lastSelectedFocusRef = nil
+                lastRejectedFocusRef = nil
+                lastClickFocusUnverified = false
             }
-            if b["replace"] as? Bool == true { _ = Input.key("cmd+a") }
-            if b["keys"] as? Bool == true { Input.typeKeys(b["text"] as? String ?? "") } else { Input.paste(b["text"] as? String ?? "") }
+            if Input.abort { return ["ok": false, "error": "aborted"] }
+            // Refocused Enter-only type (`id != nil && !replace && want.isEmpty && enter`): verify
+            // focus on `id` and any expected content before pressing Return.
+            if let fid = id, !replace && want.isEmpty && enterFlag {
+                let expPid = (b["expect_pid"] as? Int).map { pid_t($0) }
+                let expVal = b["expect_focus_value"] as? String
+                let expTrunc = b["expect_focus_truncated"] as? Bool == true
+                let savedTargetRef = (fid == lastTypedId) ? lastTypedTargetRef : nil
+                let savedFullVal = (fid == lastTypedId || lastTypedId == nil) ? lastTypedFullValue : nil
+                let stillOwned = await onAX { () -> Bool in
+                    guard let initRef = initialTargetRef, let liveElem = self.ax.elem(fid)?.ref, CFEqual(initRef, liveElem) else { return false }
+                    if let tref = savedTargetRef {
+                        guard CFEqual(tref, liveElem) else { return false }
+                    } else if (fid == self.lastTypedId || self.lastTypedId == nil), let fref = self.lastTypedFocusRef {
+                        guard CFEqual(fref, liveElem) else { return false }
+                    } else if (fid == self.lastTypedId || self.lastTypedId == nil) && self.lastTypedMissingIdentity {
+                        return false
+                    }
+                    guard self.ax.isFocused(fid, expectPid: expPid) else { return false }
+                    if let expVal {
+                        let (curOpt, readFocus, _) = self.ax.textAndFocus(fid)
+                        guard let cur = curOpt, readFocus != nil else { return false }
+                        let normCur = cur.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                        let normExp = expVal.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                        if expTrunc {
+                            guard String(normCur.prefix(400)) == normExp, let full = savedFullVal, normCur == full else { return false }
+                        } else if normCur != normExp {
+                            return false
+                        }
+                        guard let curElem = self.ax.elem(fid)?.ref, CFEqual(initRef, curElem) else { return false }
+                        if let tref = savedTargetRef {
+                            guard CFEqual(tref, curElem) else { return false }
+                        } else if (fid == self.lastTypedId || self.lastTypedId == nil), let fref = self.lastTypedFocusRef {
+                            guard CFEqual(fref, curElem) else { return false }
+                        }
+                        return self.ax.isFocused(fid, expectPid: expPid)
+                    }
+                    return true
+                }
+                if !stillOwned {
+                    let live = await onAX { self.ax.focusedElement() }
+                    lockFailedFocus(intended: initialTargetRef, liveFocus: live, explicit: true)
+                    return ["ok": false, "error": "keyboard focus left target field before Enter"]
+                }
+                let unresToksRefoc = b["unresolved_tokens"] as? [Int] ?? []
+                if !unresToksRefoc.isEmpty, let tok = fieldToken(initialTargetRef), unresToksRefoc.contains(tok) {
+                    return ["ok": false, "error": "target field does not yet match all required edits before Enter"]
+                }
+                err = Input.key("return")
+                if err == nil {
+                    if let tok = fieldToken(initialTargetRef ?? lastTypedTargetRef ?? lastTypedFocusRef) {
+                        lastTypedValueByToken.removeValue(forKey: tok)
+                        clearPendingBase(tok)
+                    }
+                    await finishSubmitFocus(owner: initialTargetRef)
+                    clearLastTyped()
+                    return ["ok": true]
+                }
+                return ["ok": false, "error": err!]
+            }
+            let expPidBefore = (b["expect_pid"] as? Int).map { pid_t($0) }
+            let targetRefBefore: AXUIElement? = initialTargetRef
+            // Perform starting-owner verification (explicit or pre-release implicit), secure-field
+            // detection, pre-paste readback, and final post-read ownership re-check in a SINGLE
+            // atomic AX transaction so focus shifts before or during reads cannot redirect edits.
+            let preState: (owned: Bool, focusBefore: AXUIElement?, secure: Bool, beforeText: String?) = await onAX {
+                let fb: AXUIElement? = (id == nil) ? earlyFocusRef : nil
+                if let id {
+                    guard let tref = targetRefBefore, let cur = self.ax.elem(id)?.ref, CFEqual(tref, cur) else {
+                        return (false, nil, false, nil)
+                    }
+                    guard self.ax.isFocused(id, expectPid: expPidBefore) else {
+                        return (false, nil, false, nil)
+                    }
+                } else if let fb {
+                    if self.lastClickFocusUnverified {
+                        return (false, fb, false, nil)
+                    }
+                    if let selRef = self.lastSelectedFocusRef, !CFEqual(selRef, fb) {
+                        return (false, fb, false, nil)
+                    }
+                    if let rejRef = self.lastRejectedFocusRef, CFEqual(rejRef, fb) {
+                        return (false, fb, false, nil)
+                    }
+                    guard self.ax.isFocused(nil, expectedRef: fb, expectPid: expPidBefore, requireExpectedRef: true) else {
+                        return (false, fb, false, nil)
+                    }
+                } else if replace || !want.isEmpty {
+                    // Implicit edit without a positively captured starting owner MUST fail closed
+                    // before any select-all, delete, paste, or keystroke can touch another field.
+                    return (false, nil, false, nil)
+                }
+                let sec = self.ax.isSecure(id)
+                let needBeforeForReplace = (b["read_before"] as? Bool == true)
+                    || (b["expect_pending_appends"] as? String) != nil
+                    || !((b["expect_pending_appends_by_token"] as? [String: String])?.isEmpty ?? true)
+                    || !((b["unresolved_tokens"] as? [Int])?.isEmpty ?? true)
+                let btxt: String? = (replace && !sec && !needBeforeForReplace) ? nil : self.ax.text(id)
+                if let id {
+                    guard let tref = targetRefBefore, let cur = self.ax.elem(id)?.ref, CFEqual(tref, cur) else {
+                        return (false, fb, sec, nil)
+                    }
+                    guard self.ax.isFocused(id, expectPid: expPidBefore) else {
+                        return (false, fb, sec, nil)
+                    }
+                } else if let fb {
+                    guard self.ax.isFocused(nil, expectedRef: fb, expectPid: expPidBefore, requireExpectedRef: true) else {
+                        return (false, fb, sec, nil)
+                    }
+                }
+                return (true, fb, sec, btxt)
+            }
+            let focusBefore: AXUIElement? = preState.focusBefore
+            if !preState.owned {
+                clearLastTyped()
+                let liveFocus = await onAX { self.ax.focusedElement() }
+                let hadLock = (lastSelectedFocusRef != nil || lastRejectedFocusRef != nil || lastClickFocusUnverified)
+                lockFailedFocus(intended: targetRefBefore ?? focusBefore, liveFocus: liveFocus, explicit: targetRefBefore != nil)
+                var fail: [String: Any] = ["ok": false, "error": "keyboard focus left target field before typing", "secure": preState.secure]
+                // Never attribute a locked-out implicit edit to either the prior locked owner
+                // or the rejected focus element; only emit a token when an explicit target was bound
+                // or when no prior lock existed on an uncontested implicit failure.
+                let tokRef: AXUIElement? = targetRefBefore ?? (hadLock ? nil : focusBefore)
+                if let tok = fieldToken(tokRef) { fail["field_token"] = tok }
+                return fail
+            }
+            lastSelectedFocusRef = nil
+            lastRejectedFocusRef = nil
+            lastClickFocusUnverified = false
+            let secureBefore = preState.secure
+            let beforeText: String? = preState.beforeText
+            let checkOwnership: () -> Bool = {
+                self.syncAX {
+                    if let id {
+                        guard let tref = targetRefBefore, let cur = self.ax.elem(id)?.ref, CFEqual(tref, cur) else { return false }
+                        return self.ax.isFocused(id, expectPid: expPidBefore)
+                    }
+                    guard let fb = focusBefore else { return false }
+                    return self.ax.isFocused(nil, expectedRef: fb, expectPid: expPidBefore, requireExpectedRef: true)
+                }
+            }
+            var secureClearedEmpty = false
+            if replace {
+                if !checkOwnership() {
+                    clearLastTyped()
+                    let live = await onAX { self.ax.focusedElement() }
+                    lockFailedFocus(intended: targetRefBefore ?? focusBefore, liveFocus: live, explicit: targetRefBefore != nil)
+                    var fail: [String: Any] = ["ok": false, "error": "keyboard focus left target field before typing", "secure": secureBefore]
+                    if let tok = fieldToken(targetRefBefore ?? focusBefore) { fail["field_token"] = tok }
+                    return fail
+                }
+                _ = Input.key("cmd+a")
+                if Input.abort { return ["ok": false, "error": "aborted"] }
+                if secureBefore || want.isEmpty {
+                    if !checkOwnership() {
+                        clearLastTyped()
+                        let live = await onAX { self.ax.focusedElement() }
+                        lockFailedFocus(intended: targetRefBefore ?? focusBefore, liveFocus: live, explicit: targetRefBefore != nil)
+                        var fail: [String: Any] = ["ok": false, "error": "keyboard focus left target field before typing", "secure": secureBefore]
+                        if let tok = fieldToken(targetRefBefore ?? focusBefore) { fail["field_token"] = tok }
+                        return fail
+                    }
+                    _ = Input.key("delete")
+                    if secureBefore && !want.isEmpty {
+                        usleep(20_000)
+                        let (delOwned, afterDel) = await onAX { () -> (Bool, String?) in
+                            let txt = self.ax.text(id)
+                            if let id {
+                                guard let tref = targetRefBefore, let cur = self.ax.elem(id)?.ref, CFEqual(tref, cur),
+                                      self.ax.isFocused(id, expectPid: expPidBefore) else {
+                                    return (false, txt)
+                                }
+                            } else if let fb = focusBefore {
+                                guard self.ax.isFocused(nil, expectedRef: fb, expectPid: expPidBefore, requireExpectedRef: true) else {
+                                    return (false, txt)
+                                }
+                            }
+                            return (true, txt)
+                        }
+                        if !delOwned {
+                            clearLastTyped()
+                            let live = await onAX { self.ax.focusedElement() }
+                            lockFailedFocus(intended: targetRefBefore ?? focusBefore, liveFocus: live, explicit: targetRefBefore != nil)
+                            var fail: [String: Any] = ["ok": false, "error": "keyboard focus left target field before typing", "secure": true]
+                            if let tok = fieldToken(targetRefBefore ?? focusBefore) { fail["field_token"] = tok }
+                            return fail
+                        }
+                        secureClearedEmpty = (afterDel == "")
+                    }
+                }
+            }
+            if Input.abort { return ["ok": false, "error": "aborted"] }
+            if !(replace && want.isEmpty) {
+                let entered: Bool
+                if b["keys"] as? Bool == true && !want.contains("\n") && !want.contains("\r") {
+                    entered = Input.typeKeys(want, beforePaste: checkOwnership)
+                } else {
+                    entered = Input.paste(want, beforePaste: checkOwnership)
+                }
+                if !entered {
+                    clearLastTyped()
+                    let live = await onAX { self.ax.focusedElement() }
+                    lockFailedFocus(intended: targetRefBefore ?? focusBefore, liveFocus: live, explicit: targetRefBefore != nil)
+                    var fail: [String: Any] = ["ok": false, "error": "keyboard focus left target field before typing", "secure": secureBefore]
+                    if let tok = fieldToken(targetRefBefore ?? focusBefore) { fail["field_token"] = tok }
+                    return fail
+                }
+            }
             usleep(50_000)
-            let now = await onAX { self.ax.text(id) }
-            if b["enter"] as? Bool == true { usleep(30_000); err = Input.key("return") }
-            if err == nil { return ["ok": true, "value": now.map { String($0.prefix(400)) } as Any? ?? NSNull()] }
+            let (now, verifiedFocusRaw, secureAfter) = await onAX { self.ax.textAndFocus(id, expectedRef: id == nil ? focusBefore : targetRefBefore) }
+            let verifiedFocus: AXUIElement?
+            if id == nil {
+                verifiedFocus = (focusBefore != nil && verifiedFocusRaw != nil && CFEqual(focusBefore!, verifiedFocusRaw!)) ? verifiedFocusRaw : nil
+            } else {
+                verifiedFocus = verifiedFocusRaw
+            }
+            let secure = secureBefore || secureAfter
+            func normLF(_ s: String) -> String {
+                s.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            }
+            func sha256Hex(_ s: String) -> String {
+                let k: [UInt32] = [
+                    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+                    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+                    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+                    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+                    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+                    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+                    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+                    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+                ]
+                var h: [UInt32] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+                var m = Array(s.utf8)
+                let bitLen = UInt64(m.count) &* 8
+                m.append(0x80)
+                while (m.count % 64) != 56 { m.append(0) }
+                for shift in stride(from: 56, through: 0, by: -8) {
+                    m.append(UInt8(truncatingIfNeeded: bitLen >> shift))
+                }
+                func rotr(_ x: UInt32, _ n: UInt32) -> UInt32 { (x >> n) | (x << (32 - n)) }
+                var w = [UInt32](repeating: 0, count: 64)
+                for chunk in stride(from: 0, to: m.count, by: 64) {
+                    for i in 0..<16 {
+                        let j = chunk + i * 4
+                        w[i] = (UInt32(m[j]) << 24) | (UInt32(m[j + 1]) << 16) | (UInt32(m[j + 2]) << 8) | UInt32(m[j + 3])
+                    }
+                    for i in 16..<64 {
+                        let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)
+                        let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10)
+                        w[i] = w[i - 16] &+ s0 &+ w[i - 7] &+ s1
+                    }
+                    var a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7]
+                    for i in 0..<64 {
+                        let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+                        let ch = (e & f) ^ ((~e) & g)
+                        let t1 = hh &+ s1 &+ ch &+ k[i] &+ w[i]
+                        let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+                        let maj = (a & b) ^ (a & c) ^ (b & c)
+                        let t2 = s0 &+ maj
+                        hh = g; g = f; f = e; e = d &+ t1; d = c; c = b; b = a; a = t1 &+ t2
+                    }
+                    h[0] = h[0] &+ a; h[1] = h[1] &+ b; h[2] = h[2] &+ c; h[3] = h[3] &+ d
+                    h[4] = h[4] &+ e; h[5] = h[5] &+ f; h[6] = h[6] &+ g; h[7] = h[7] &+ hh
+                }
+                let hex = Array("0123456789abcdef".utf8)
+                var out = [UInt8]()
+                out.reserveCapacity(64)
+                for word in h {
+                    for shift in stride(from: 28, through: 0, by: -4) {
+                        out.append(hex[Int((word >> shift) & 0xF)])
+                    }
+                }
+                return String(decoding: out, as: UTF8.self)
+            }
+            let wantLF = normLF(want)
+            var fullVerified = false
+            var appendedAtEnd = false
+            let curFieldTok = fieldToken(targetRefBefore ?? verifiedFocus ?? focusBefore)
+            let beforeUnchanged: Bool = {
+                guard !secure, let prev = beforeText, let tok = curFieldTok, let saved = lastTypedValueByToken[tok] else { return false }
+                return normLF(prev) == saved
+            }()
+            // Require positive starting-owner identity (explicit element or captured pre-edit focus)
+            // before any post-paste text readback can establish verification.
+            if let cur = now, replace || !want.isEmpty, (id != nil || focusBefore != nil) {
+                let curLF = normLF(cur)
+                if secure {
+                    // Genuine AXSecureTextField NEVER exposes plaintext: require causal proof that
+                    // stale content was cleared to empty (or started empty) BEFORE mask length grew!
+                    let allMask = cur.allSatisfy { $0 == "*" || $0 == "\u{2022}" || $0 == "\u{25CF}" || $0 == "\u{2219}" }
+                    if replace {
+                        if want.isEmpty {
+                            fullVerified = cur.isEmpty
+                        } else {
+                            let provedEmpty = secureClearedEmpty || (beforeText == "")
+                            fullVerified = provedEmpty && !cur.isEmpty && cur.count == want.count && allMask
+                        }
+                    } else if let prev = beforeText {
+                        fullVerified = !cur.isEmpty && allMask && cur != prev && cur.count == prev.count + want.count
+                    }
+                } else if replace {
+                    fullVerified = curLF == wantLF
+                } else if let prev = beforeText {
+                    // Append mode: fail closed when pre-paste AX value is unavailable; require exact
+                    // insertion reconstruction (removing one occurrence of `wantLF` from `curLF` yields
+                    // `prevLF`) for every readable nonsecure field so an earlier match never masks a bad paste.
+                    let prevLF = normLF(prev)
+                    var inserted = false
+                    if curLF != prevLF && curLF.count == prevLF.count + wantLF.count {
+                        var search = curLF.startIndex
+                        while let r = curLF.range(of: wantLF, range: search..<curLF.endIndex) {
+                            if String(curLF[..<r.lowerBound]) + String(curLF[r.upperBound...]) == prevLF {
+                                inserted = true
+                                break
+                            }
+                            search = curLF.index(after: r.lowerBound)
+                        }
+                    }
+                    fullVerified = inserted
+                    appendedAtEnd = inserted && (curLF == prevLF + wantLF)
+                }
+            }
+            let expCompMap = b["expect_composed_by_token"] as? [String: String]
+            let expComp = curFieldTok.flatMap { expCompMap?[String($0)] } ?? (b["expect_composed_value"] as? String)
+            let unresToksInline = b["unresolved_tokens"] as? [Int] ?? []
+            let tokUnres = (expComp == nil) && (curFieldTok.map { unresToksInline.contains($0) } ?? false)
+            let expPendMap = b["expect_pending_appends_by_token"] as? [String: String]
+            let expPend = curFieldTok.flatMap { expPendMap?[String($0)] } ?? (b["expect_pending_appends"] as? String)
+            let expLastMap = b["expect_pending_last_by_token"] as? [String: String]
+            let expLast = curFieldTok.flatMap { expLastMap?[String($0)] } ?? (b["expect_pending_last"] as? String)
+            let expPartsMap = b["expect_pending_parts_by_token"] as? [String: [String]]
+            let expParts = curFieldTok.flatMap { expPartsMap?[String($0)] } ?? (b["expect_pending_parts"] as? [String]) ?? []
+            let expTailMap = b["expect_pending_allowed_tail_by_token"] as? [String: String]
+            let hasAllowedTailKey = (curFieldTok.flatMap { expTailMap?[String($0)] } != nil) || (b["expect_pending_allowed_tail"] as? String) != nil
+            let expAllowedTail = curFieldTok.flatMap { expTailMap?[String($0)] } ?? (b["expect_pending_allowed_tail"] as? String)
+            let hasPendingGuard = (expPend != nil && !expPend!.isEmpty) || tokUnres || (b["read_before"] as? Bool == true)
+            var pendingSatisfied = false
+            if let tok = curFieldTok, pendingBaseSatisfiedByToken.contains(tok) {
+                let sameObligation = !tokUnres && expPend != nil && !expPend!.isEmpty && pendingBaseExpByToken[tok] == expPend
+                if !sameObligation {
+                    clearPendingBase(tok)
+                }
+            }
+            if replace, !secure, hasPendingGuard {
+                if let tok = curFieldTok {
+                    if pendingBaseByToken[tok] == nil, let bt = beforeText {
+                        pendingBaseByToken[tok] = normLF(bt)
+                    }
+                    if let ep = expPend, !ep.isEmpty {
+                        pendingBaseExpByToken[tok] = ep
+                    }
+                }
+                let anchorBase: String? = curFieldTok.flatMap { pendingBaseByToken[$0] } ?? beforeText.map(normLF)
+                if !tokUnres, let expPend, !expPend.isEmpty, let cur = now, fullVerified, let baseLF = anchorBase {
+                    let expPendLF = normLF(expPend)
+                    let pref = baseLF + expPendLF
+                    let curLF = normLF(cur)
+                    if curLF == pref {
+                        pendingSatisfied = true
+                    } else if curLF.hasPrefix(pref) {
+                        let tail = String(curLF.dropFirst(pref.count))
+                        let lastFragLF = expLast.map(normLF) ?? expPendLF
+                        let noPartDup = expParts.allSatisfy { p in
+                            let pLF = normLF(p)
+                            return pLF.isEmpty || !tail.contains(pLF)
+                        }
+                        let noDup = !tail.contains(expPendLF) && !tail.contains(lastFragLF) && noPartDup
+                        if hasAllowedTailKey {
+                            let allowLF = normLF(expAllowedTail ?? "")
+                            pendingSatisfied = noDup && !allowLF.isEmpty && tail == allowLF
+                        } else {
+                            pendingSatisfied = false
+                        }
+                    }
+                }
+            } else if !replace, !secure, hasPendingGuard {
+                if let tok = curFieldTok {
+                    if pendingBaseByToken[tok] == nil, let bt = beforeText {
+                        pendingBaseByToken[tok] = normLF(bt)
+                    }
+                    if let ep = expPend, !ep.isEmpty {
+                        pendingBaseExpByToken[tok] = ep
+                    }
+                }
+                let anchorBase: String? = curFieldTok.flatMap { pendingBaseByToken[$0] } ?? beforeText.map(normLF)
+                if !tokUnres, let expPend, !expPend.isEmpty, let cur = now, fullVerified, appendedAtEnd, let baseLF = anchorBase {
+                    let expPendLF = normLF(expPend)
+                    if normLF(cur) == baseLF + expPendLF {
+                        pendingSatisfied = true
+                    }
+                }
+            }
+            if b["enter"] as? Bool == true {
+                if replace || !want.isEmpty {
+                    guard let cur = now else {
+                        await finishSubmitFocus(owner: targetRefBefore ?? verifiedFocus ?? focusBefore)
+                        clearLastTyped()
+                        return ["ok": false, "error": "cannot verify entered text before Enter (field value unreadable)", "secure": secure]
+                    }
+                    if id == nil && focusBefore == nil {
+                        lastTypedFocusRef = verifiedFocus ?? focusBefore
+                        lastTypedTargetRef = targetRefBefore
+                        lastTypedId = id
+                        lastTypedFullValue = !secure ? normLF(cur) : nil
+                        lastTypedMissingIdentity = true
+                        var fail: [String: Any] = ["ok": false, "error": "keyboard focus left target field before Enter", "value": String(cur.prefix(400)), "secure": secure]
+                        if cur.count > 400 { fail["truncated"] = true }
+                        return fail
+                    }
+                    if !fullVerified {
+                        await finishSubmitFocus(owner: targetRefBefore ?? verifiedFocus ?? focusBefore)
+                        clearLastTyped()
+                        var fail: [String: Any] = ["ok": false, "error": "text did not enter accurately before Enter", "value": String(cur.prefix(400)), "secure": secure]
+                        if cur.count > 400 { fail["truncated"] = true }
+                        if !secure { fail["value_sha256"] = sha256Hex(normLF(cur)) }
+                        if let beforeText {
+                            fail["before"] = String(beforeText.prefix(400))
+                            if beforeText.count > 400 { fail["before_truncated"] = true }
+                            if !secure { fail["before_sha256"] = sha256Hex(normLF(beforeText)) }
+                        }
+                        if let tok = curFieldTok { fail["field_token"] = tok }
+                        return fail
+                    }
+                    let makeGuardFail: () -> [String: Any] = {
+                        self.clearLastTyped()
+                        var fail: [String: Any] = ["ok": false, "error": "target field does not yet match all required edits before Enter", "value": String(cur.prefix(400)), "secure": secure]
+                        if cur.count > 400 { fail["truncated"] = true }
+                        if !secure { fail["value_sha256"] = sha256Hex(normLF(cur)) }
+                        if fullVerified { fail["verified"] = true }
+                        if appendedAtEnd { fail["appended_end"] = true }
+                        if let beforeText {
+                            fail["before"] = String(beforeText.prefix(400))
+                            if beforeText.count > 400 { fail["before_truncated"] = true }
+                            if !secure { fail["before_sha256"] = sha256Hex(normLF(beforeText)) }
+                        }
+                        if let tok = curFieldTok { fail["field_token"] = tok }
+                        return fail
+                    }
+                    if expComp != nil || tokUnres {
+                        guard let expComp, !secure, normLF(cur) == normLF(expComp) else {
+                            await finishSubmitFocus(owner: targetRefBefore ?? verifiedFocus ?? focusBefore)
+                            return makeGuardFail()
+                        }
+                    }
+                    if let expPend, !expPend.isEmpty {
+                        if !pendingSatisfied {
+                            await finishSubmitFocus(owner: targetRefBefore ?? verifiedFocus ?? focusBefore)
+                            return makeGuardFail()
+                        }
+                    }
+                }
+                usleep(30_000)
+                if Input.abort { return ["ok": false, "error": "aborted"] }
+                let expPid = (b["expect_pid"] as? Int).map { pid_t($0) }
+                let preEnterCheck: String? = await onAX {
+                    if let id {
+                        guard let tref = targetRefBefore, let curElem = self.ax.elem(id)?.ref, CFEqual(tref, curElem) else {
+                            return "keyboard focus left target field before Enter"
+                        }
+                    }
+                    guard self.ax.isFocused(id, expectedRef: verifiedFocus, expectPid: expPid, requireExpectedRef: true) else {
+                        return "keyboard focus left target field before Enter"
+                    }
+                    if replace || !want.isEmpty, let expectedNow = now {
+                        let (curNowOpt, readFocus, _) = self.ax.textAndFocus(id, expectedRef: id == nil ? verifiedFocus : targetRefBefore)
+                        if let id {
+                            guard let tref = targetRefBefore, let curElem = self.ax.elem(id)?.ref, CFEqual(tref, curElem) else {
+                                return "keyboard focus left target field before Enter"
+                            }
+                        }
+                        guard let curNow = curNowOpt, normLF(curNow) == normLF(expectedNow) else {
+                            return "text changed in target field before Enter"
+                        }
+                        if id == nil {
+                            guard let rref = readFocus, let vf = verifiedFocus, CFEqual(vf, rref) else {
+                                return "keyboard focus left target field before Enter"
+                            }
+                        } else if readFocus == nil {
+                            return "keyboard focus left target field before Enter"
+                        }
+                        guard self.ax.isFocused(id, expectedRef: verifiedFocus, expectPid: expPid, requireExpectedRef: true) else {
+                            return "keyboard focus left target field before Enter"
+                        }
+                    }
+                    return nil
+                }
+                if let failMsg = preEnterCheck {
+                    if failMsg == "keyboard focus left target field before Enter" {
+                        // Text verified before focus shifted: retain the exact verified AX field
+                        // identity and full untruncated value so neither a wrong field with equal
+                        // text nor a mutation past char 400 can ever be submitted after refocus.
+                        let savedFocusRef = verifiedFocus ?? focusBefore
+                        lastTypedFocusRef = savedFocusRef
+                        lastTypedTargetRef = targetRefBefore
+                        lastTypedId = id
+                        lastTypedFullValue = (!secure && now != nil) ? normLF(now!) : nil
+                        lastTypedMissingIdentity = (savedFocusRef == nil && targetRefBefore == nil)
+                        await finishSubmitFocus(owner: targetRefBefore ?? verifiedFocus ?? focusBefore)
+                    } else {
+                        if let tok = curFieldTok {
+                            lastTypedValueByToken.removeValue(forKey: tok)
+                            clearPendingBase(tok)
+                        }
+                        await finishSubmitFocus(owner: targetRefBefore ?? verifiedFocus ?? focusBefore)
+                        clearLastTyped()
+                    }
+                    var fail: [String: Any] = ["ok": false, "error": failMsg, "value": now.map { String($0.prefix(400)) } as Any? ?? NSNull(), "secure": secure]
+                    if let now, now.count > 400 { fail["truncated"] = true }
+                    return fail
+                }
+                err = Input.key("return")
+            }
+            if err == nil {
+                let expPid = (b["expect_pid"] as? Int).map { pid_t($0) }
+                let focusedAfter = await onAX { self.ax.isFocused(id, expectedRef: verifiedFocus, expectPid: expPid, requireExpectedRef: true) }
+                if replace || !want.isEmpty {
+                    if b["enter"] as? Bool != true {
+                        // Retain exact verified AX field identity (falling back to focusBefore when
+                        // a post-read focus lookup returns nil or shifts), carry ownership in
+                        // `lastSelectedFocusRef` across multi-step unsent edits, and keep the full
+                        // untruncated text so focus drift between edits can never touch another field.
+                        let savedFocusRef = verifiedFocus ?? focusBefore
+                        lastTypedFocusRef = savedFocusRef
+                        lastTypedTargetRef = targetRefBefore
+                        lastTypedId = id
+                        lastTypedFullValue = (fullVerified && !secure && now != nil) ? normLF(now!) : nil
+                        if let tok = curFieldTok {
+                            if fullVerified && !secure, let curNow = now {
+                                lastTypedValueByToken[tok] = normLF(curNow)
+                            } else {
+                                lastTypedValueByToken.removeValue(forKey: tok)
+                            }
+                            if pendingSatisfied {
+                                pendingBaseSatisfiedByToken.insert(tok)
+                                if let ep = expPend, !ep.isEmpty { pendingBaseExpByToken[tok] = ep }
+                            } else if !hasPendingGuard && fullVerified {
+                                clearPendingBase(tok)
+                            } else {
+                                pendingBaseSatisfiedByToken.remove(tok)
+                            }
+                        }
+                        lastTypedMissingIdentity = (savedFocusRef == nil && targetRefBefore == nil)
+                        await finishSubmitFocus(owner: targetRefBefore ?? verifiedFocus ?? focusBefore)
+                    } else {
+                        if let tok = curFieldTok {
+                            lastTypedValueByToken.removeValue(forKey: tok)
+                            clearPendingBase(tok)
+                        }
+                        await finishSubmitFocus(owner: targetRefBefore ?? verifiedFocus ?? focusBefore)
+                        clearLastTyped()
+                    }
+                }
+                var res: [String: Any] = ["ok": true, "value": now.map { String($0.prefix(400)) } as Any? ?? NSNull(), "secure": secure, "focused": focusedAfter]
+                if let now, now.count > 400 { res["truncated"] = true }
+                if !secure, let now { res["value_sha256"] = sha256Hex(normLF(now)) }
+                if fullVerified { res["verified"] = true }
+                if appendedAtEnd { res["appended_end"] = true }
+                if beforeUnchanged { res["before_unchanged"] = true }
+                let hasAnchoredBase = curFieldTok.flatMap { pendingBaseByToken[$0] } != nil
+                if !secure, ((expPend != nil && !expPend!.isEmpty) || tokUnres || hasAnchoredBase) {
+                    res["pending_appends_satisfied"] = pendingSatisfied
+                }
+                if let beforeText {
+                    res["before"] = String(beforeText.prefix(400))
+                    if beforeText.count > 400 { res["before_truncated"] = true }
+                    if !secure { res["before_sha256"] = sha256Hex(normLF(beforeText)) }
+                }
+                if let tok = curFieldTok { res["field_token"] = tok }
+                return res
+            }
+            if let tok = curFieldTok { lastTypedValueByToken.removeValue(forKey: tok) }
+            await finishSubmitFocus(owner: targetRefBefore ?? verifiedFocus ?? focusBefore)
+            clearLastTyped()
         case "key":
-            for i in 0..<max(1, min(100, b["times"] as? Int ?? 1)) where err == nil && !Input.abort {
+            let combo = b["combo"] as? String ?? ""
+            let expectFocusId = b["expect_focus_id"] as? Int
+            let expectFocusedType = b["expect_focused_type"] as? Bool == true
+            let checkFocus = (expectFocusId != nil || expectFocusedType)
+            let expPid = (b["expect_pid"] as? Int).map { pid_t($0) }
+            let expVal = b["expect_focus_value"] as? String
+            let expTrunc = b["expect_focus_truncated"] as? Bool == true
+            let savedRef = (expectFocusId == nil && lastTypedId == nil) ? lastTypedFocusRef : nil
+            let savedTargetRef = (expectFocusId != nil && lastTypedId == expectFocusId) ? lastTypedTargetRef : nil
+            let savedFullValue = (expectFocusId == lastTypedId || lastTypedId == nil) ? lastTypedFullValue : nil
+            let times = max(1, min(100, b["times"] as? Int ?? 1))
+            let isSubmitKey = isSubmitKeyString(combo)
+            var focusFailed = false
+            var executedCount = 0
+            for i in 0..<times where err == nil && !Input.abort {
                 if i > 0 { usleep(25_000) }
-                err = Input.key(b["combo"] as? String ?? "")
+                if let selRef = lastSelectedFocusRef {
+                    let selStillOwned = await onAX {
+                        self.ax.isFocused(nil, expectedRef: selRef, expectPid: expPid, requireExpectedRef: true)
+                    }
+                    if !selStillOwned {
+                        focusFailed = true
+                        err = "keyboard focus left target field before \(combo)"
+                        break
+                    }
+                }
+                if let rejRef = lastRejectedFocusRef {
+                    let rejHit = await onAX { () -> Bool in
+                        guard let cur = self.ax.focusedElement() else { return true }
+                        return CFEqual(rejRef, cur)
+                    }
+                    if rejHit {
+                        focusFailed = true
+                        err = "keyboard focus left target field before \(combo)"
+                        break
+                    }
+                }
+                let isNonMutatingNavKey: (String) -> Bool = { raw in
+                    let ws = CharacterSet(charactersIn: " \t\r\n")
+                    let parts = raw.lowercased().split(separator: "+", omittingEmptySubsequences: false)
+                        .map { String($0).trimmingCharacters(in: ws) }
+                        .filter { !$0.isEmpty }
+                    var mods: Set<String> = []
+                    var keys: [String] = []
+                    for p in parts {
+                        if ["cmd", "command", "meta", "super", "win", "ctrl", "control", "shift", "alt", "option", "opt"].contains(p) {
+                            mods.insert(p)
+                        } else {
+                            keys.append(p)
+                        }
+                    }
+                    guard keys.count == 1, let k = keys.first else { return false }
+                    if ["esc", "escape"].contains(k) { return mods.isEmpty }
+                    if ["left", "right", "up", "down", "pageup", "pagedown", "home", "end"].contains(k) {
+                        return mods.isSubset(of: ["shift"])
+                    }
+                    if k == "c" && !mods.isDisjoint(with: ["cmd", "command", "meta", "super", "win"]) && mods.isDisjoint(with: ["ctrl", "control", "alt", "option", "opt", "shift"]) {
+                        return true
+                    }
+                    return false
+                }
+                if !isNonMutatingNavKey(combo) && lastClickFocusUnverified {
+                    focusFailed = true
+                    err = "keyboard focus left target field before \(combo)"
+                    break
+                }
+                if isSubmitKey {
+                    if let ef = earlyFocusRef {
+                        let earlyStillOwned = await onAX { () -> Bool in
+                            if let expPid, let f = NSWorkspace.shared.frontmostApplication, f.processIdentifier != expPid { return false }
+                            guard let cur = self.ax.focusedElement() else { return false }
+                            return CFEqual(ef, cur)
+                        }
+                        if !earlyStillOwned {
+                            focusFailed = true
+                            err = "keyboard focus left target field before \(combo)"
+                            break
+                        }
+                    } else if expPid != nil {
+                        focusFailed = true
+                        err = "keyboard focus left target field before \(combo)"
+                        break
+                    }
+                }
+                if isSubmitKey {
+                    let unresToksKey = b["unresolved_tokens"] as? [Int] ?? []
+                    if !unresToksKey.isEmpty {
+                        let curFocusRef = await onAX { self.ax.focusedElement() }
+                        if let tok = fieldToken(curFocusRef), unresToksKey.contains(tok) {
+                            focusFailed = true
+                            err = "target field does not yet match all required edits before Enter"
+                            break
+                        }
+                    }
+                }
+                if checkFocus {
+                    let stillOwned = await onAX { () -> Bool in
+                        if let fid = expectFocusId {
+                            if let tref = savedTargetRef {
+                                guard let curElem = self.ax.elem(fid)?.ref, CFEqual(tref, curElem) else { return false }
+                            } else if let fref = self.lastTypedFocusRef {
+                                guard let curElem = self.ax.elem(fid)?.ref, CFEqual(fref, curElem) else { return false }
+                            } else if self.lastTypedMissingIdentity {
+                                return false
+                            }
+                            guard self.ax.isFocused(fid, expectPid: expPid) else { return false }
+                            if let expVal {
+                                let (curOpt, readFocus, _) = self.ax.textAndFocus(fid)
+                                guard let cur = curOpt, readFocus != nil else { return false }
+                                let normCur = cur.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                                let normExp = expVal.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                                if expTrunc {
+                                    guard String(normCur.prefix(400)) == normExp, let full = savedFullValue, normCur == full else { return false }
+                                } else if normCur != normExp {
+                                    return false
+                                }
+                                if let expectedRef = savedTargetRef ?? self.lastTypedFocusRef {
+                                    guard let curElem = self.ax.elem(fid)?.ref, CFEqual(expectedRef, curElem) else { return false }
+                                }
+                                return self.ax.isFocused(fid, expectPid: expPid)
+                            }
+                            return true
+                        } else if let ref = savedRef {
+                            if let expVal {
+                                let (curOpt, readFocus, _) = self.ax.textAndFocus(nil)
+                                guard let cur = curOpt, let rref = readFocus, CFEqual(ref, rref) else { return false }
+                                let normCur = cur.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                                let normExp = expVal.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                                if expTrunc {
+                                    guard String(normCur.prefix(400)) == normExp, let full = savedFullValue, normCur == full else { return false }
+                                } else if normCur != normExp {
+                                    return false
+                                }
+                                return self.ax.isFocused(nil, expectedRef: ref, expectPid: expPid, requireExpectedRef: true)
+                            }
+                            return self.ax.isFocused(nil, expectedRef: ref, expectPid: expPid, requireExpectedRef: true)
+                        } else {
+                            guard !self.lastTypedMissingIdentity, let expVal else { return false }
+                            let (curOpt, readFocus, _) = self.ax.textAndFocus(nil)
+                            guard let cur = curOpt, let rref = readFocus else { return false }
+                            let normCur = cur.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                            let normExp = expVal.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                            if expTrunc {
+                                guard String(normCur.prefix(400)) == normExp, let full = savedFullValue, normCur == full else { return false }
+                            } else if normCur != normExp {
+                                return false
+                            }
+                            return self.ax.isFocused(nil, expectedRef: rref, expectPid: expPid, requireExpectedRef: true)
+                        }
+                    }
+                    if !stillOwned {
+                        focusFailed = true
+                        err = "keyboard focus left target field before Enter"
+                        break
+                    }
+                }
+                err = Input.key(combo)
+                if err == nil { executedCount += 1 }
+            }
+            if isSubmitKey && focusFailed {
+                let live = await onAX { self.ax.focusedElement() }
+                lockFailedFocus(intended: lastSelectedFocusRef ?? earlyFocusRef, liveFocus: live, explicit: false)
+                if executedCount > 0 {
+                    return ["ok": false, "error": err ?? "keyboard focus left target field before \(combo)", "executed": executedCount]
+                }
+            }
+            // Clear lastTyped* ONLY when a guarded submit key succeeded (never on a rejected submit
+            // or a non-focusing navigation key like Left arrow).
+            if isSubmitKey && !focusFailed && err == nil {
+                if let tok = fieldToken(lastSelectedFocusRef ?? earlyFocusRef) {
+                    clearPendingBase(tok)
+                }
+                await finishSubmitFocus(owner: lastSelectedFocusRef ?? earlyFocusRef)
+            }
+            if checkFocus && !focusFailed && err == nil {
+                if let tok = fieldToken(lastTypedTargetRef ?? lastTypedFocusRef) {
+                    lastTypedValueByToken.removeValue(forKey: tok)
+                    clearPendingBase(tok)
+                }
+                clearLastTyped()
             }
         case "scroll":
             var p = pt()
-            if p == nil, let id { p = await onAX { self.ax.center(id) } }
+            if p == nil, let id {
+                let resolved: (CGPoint?, String?) = await onAX {
+                    if let expected = verifiedTargetRef {
+                        guard let cur = self.ax.elem(id)?.ref, CFEqual(expected, cur) else {
+                            return (nil, "target element changed before scroll")
+                        }
+                    }
+                    return (self.ax.center(id), nil)
+                }
+                if let why = resolved.1 { return ["ok": false, "error": why] }
+                p = resolved.0
+            }
             if p == nil { p = await onAX { self.ax.windowCenter() } ?? CGEvent(source: nil)?.location }
             Input.scroll(p ?? .zero, dy: b["dy"] as? Int ?? -5)
         case "select":
             // Select the text of an element by dragging over it, end to end.
             let last = b["to_id"] as? Int ?? id
-            guard let id, let last, let f = await onAX({ self.ax.frame(id) }), let g = await onAX({ self.ax.frame(last) })
-            else { return ["ok": false, "error": "no element"] }
-            if last == id, await onAX({ self.ax.isInput(id) }) {  // all of a field, seen or not
+            guard let id, let last else {
+                await markFailedInitialSelection()
+                return ["ok": false, "error": "no element"]
+            }
+            let wantGenSel = b["expect_obs_gen"] as? Int
+            let selInfo: (CGRect?, CGRect?, Bool, String?) = await onAX {
+                if let expected = verifiedTargetRef {
+                    guard let cur = self.ax.elem(id)?.ref, CFEqual(expected, cur) else {
+                        return (nil, nil, false, "target element changed before select")
+                    }
+                }
+                if last != id, let g = wantGenSel {
+                    guard let snapLast = self.ax.elemRef(atGen: g, id: last),
+                          let curLast = self.ax.elem(last)?.ref,
+                          CFEqual(snapLast, curLast) else {
+                        return (nil, nil, false, "target element changed before select")
+                    }
+                }
+                guard let f = self.ax.frame(id), let g = self.ax.frame(last) else {
+                    return (nil, nil, false, "no element")
+                }
+                let isIn = (last == id) && self.ax.isInput(id)
+                return (f, g, isIn, nil)
+            }
+            if let why = selInfo.3 {
+                await markFailedInitialSelection()
+                return ["ok": false, "error": why]
+            }
+            guard let f = selInfo.0, let g = selInfo.1 else {
+                await markFailedInitialSelection()
+                return ["ok": false, "error": "no element"]
+            }
+            if selInfo.2 {  // all of a field, seen or not
                 Input.click(CGPoint(x: f.midX, y: f.midY))
                 usleep(80_000)
+                let selOwned = await onAX { () -> Bool in
+                    if let expected = verifiedTargetRef {
+                        guard let cur = self.ax.elem(id)?.ref, CFEqual(expected, cur) else { return false }
+                    }
+                    return self.ax.isFocused(id, expectPid: (b["expect_pid"] as? Int).map { pid_t($0) })
+                }
+                if !selOwned {
+                    let live = await onAX { self.ax.focusedElement() }
+                    lockFailedFocus(intended: verifiedTargetRef, liveFocus: live, explicit: true)
+                    return ["ok": false, "error": "keyboard focus left target field before select"]
+                }
                 err = Input.key("cmd+a")
+                if err == nil {
+                    let postSelOwned = await onAX { () -> Bool in
+                        if let expected = verifiedTargetRef {
+                            guard let cur = self.ax.elem(id)?.ref, CFEqual(expected, cur) else { return false }
+                        }
+                        return self.ax.isFocused(id, expectPid: (b["expect_pid"] as? Int).map { pid_t($0) })
+                    }
+                    if !postSelOwned {
+                        let live = await onAX { self.ax.focusedElement() }
+                        lockFailedFocus(intended: verifiedTargetRef, liveFocus: live, explicit: true)
+                        clearLastTyped()
+                        return ["ok": false, "error": "keyboard focus left target field after select"]
+                    }
+                    lastSelectedFocusRef = verifiedTargetRef
+                    lastRejectedFocusRef = nil
+                    lastClickFocusUnverified = false
+                }
                 break
             }
             let line = min(f.height, 24) / 2
@@ -679,7 +2076,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         CGPoint(x: g.maxX - 1, y: g.maxY - line)])
         case "hover":
             var p = pt()
-            if p == nil, let id { p = await onAX { self.ax.center(id) } }
+            if p == nil, let id {
+                let resolved: (CGPoint?, String?) = await onAX {
+                    if let expected = verifiedTargetRef {
+                        guard let cur = self.ax.elem(id)?.ref, CFEqual(expected, cur) else {
+                            return (nil, "target element changed before hover")
+                        }
+                    }
+                    return (self.ax.center(id), nil)
+                }
+                if let why = resolved.1 { return ["ok": false, "error": why] }
+                p = resolved.0
+            }
             guard let p else { return ["ok": false, "error": "no target"] }
             if b["quick"] as? Bool == true {
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.glidePost()
@@ -696,8 +2104,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let h = CGFloat(b["height"] as? Double ?? Double(b["height"] as? Int ?? 512))
             let expectPid = b["expect_pid"] as? Int ?? 0
             err = Input.pasteImage(svg: svg, pngBase64: png, width: w, height: h, expectPid: expectPid)
+            if err == nil {
+                lastSelectedFocusRef = nil
+                lastRejectedFocusRef = nil
+                lastClickFocusUnverified = false
+            }
         default:
             err = "unknown op \(op)"
+        }
+        if err == nil && !["type", "key", "hover", "mark", "scroll", "release", "hold", "capture_window"].contains(op) {
+            if ["click", "double", "right", "press", "select"].contains(op) {
+                // Explicit switch to a different element ID clears the prior typed field;
+                // refocusing the same field (by ID or coordinates) preserves exact AX field
+                // identity and full value so an unrelated field with equal text is never submitted.
+                if let cid = id, let tid = lastTypedId, cid != tid {
+                    clearLastTyped()
+                } else if let cid = id, lastTypedId == nil, let fref = lastTypedFocusRef {
+                    let clickedRef = await onAX { self.ax.elem(cid)?.ref }
+                    if let clickedRef, CFEqual(fref, clickedRef) {
+                        lastTypedId = cid
+                        lastTypedTargetRef = clickedRef
+                    }
+                }
+            } else {
+                clearLastTyped()
+            }
         }
         return err == nil ? ["ok": true] : ["ok": false, "error": err!]
     }

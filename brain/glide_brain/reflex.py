@@ -233,6 +233,11 @@ class Reflex:
             self.kept_off[kind] += 1
             return None
         async with self.lock:
+            gate = getattr(self.front, "_audio_gate", None)
+            while gate is not None and not gate.is_set():
+                await gate.wait()
+            if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                return None
             if n < self.applied:
                 return None
             self.applied = n
@@ -270,11 +275,23 @@ class Reflex:
                     return None
                 if self._keep_off(at):
                     return None
+                while gate is not None and not gate.is_set():
+                    await gate.wait()
+                if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                    return None
                 await self.hands.act({"op": "click", "x": at[0], "y": at[1], "quick": True})
             elif kind == "move":
+                while gate is not None and not gate.is_set():
+                    await gate.wait()
+                if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                    return None
                 await self.hands.act({"op": "hover", "x": at[0], "y": at[1], "quick": True})
             else:
                 if self._keep_off(at):
+                    return None
+                while gate is not None and not gate.is_set():
+                    await gate.wait()
+                if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
                     return None
                 await self.hands.act({"op": "drag", "path": pts, "step_us": 1500})
             self._note(kind, at, t0, {"click": "Click", "move": "Move", "drag": "Drag"}[kind] + f" ({v[0]:.0f}, {v[1]:.0f})")
@@ -414,9 +431,18 @@ class Repeat:
     async def run(self) -> None:
         pid = {"expect_pid": self.front.work_pid} if self.front.work_pid else {}
         looks_like, off, due = None, 0, time.perf_counter()
+        gate = getattr(self.front, "_audio_gate", None)
         while not self.times or self.acts < self.times:
+            while gate is not None and not gate.is_set():
+                await gate.wait()
+            if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                return
             if self.at:
                 now = await self.front._patch({"x": self.at[0], "y": self.at[1]})
+                while gate is not None and not gate.is_set():
+                    await gate.wait()
+                if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                    return
                 if looks_like and now and self.front._moved(looks_like, now, 40) > len(now) * 0.6:
                     off += 1
                     if off >= 2:
@@ -424,10 +450,18 @@ class Repeat:
                         return
                 else:
                     off = 0
+                    while gate is not None and not gate.is_set():
+                        await gate.wait()
+                    if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                        return
                     r = await self.hands.act({"op": "click", "x": self.at[0], "y": self.at[1], "quick": self.acts > 0})
                     if self.acts == 1:
                         looks_like = now
             else:
+                while gate is not None and not gate.is_set():
+                    await gate.wait()
+                if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                    return
                 r = await self.hands.act({"op": "key", "combo": self.act["do"]["combo"], **pid})
             if not off:
                 if not r.get("ok"):

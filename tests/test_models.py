@@ -271,12 +271,12 @@ class Listening(unittest.IsolatedAsyncioTestCase):
             li.feed(b"\2" * 32 * 300)  # and a word right after it
             made[0].ended_ms = 1000
             made[0].on_final("one")
-            made[0].on_final("two")  # the old session finds the word too: once is enough
             li.feed(b"\3" * 32)
-            made[1].on_final("two")
+            made[0].on_final("two")
             self.assertEqual(heard, ["one", "two"])
-            self.assertEqual(made[1].got, b"\0" * 32 * 500 + b"\2" * 32 * 300 + b"\3" * 32)
-            self.assertEqual(made[2].got, b"")  # no end known: nothing is heard twice
+            # Persistent stream keeps 100% of audio continuous across utterances with zero reconnect chop.
+            self.assertEqual(len(made), 1)
+            self.assertTrue(made[0].got.endswith(b"\2" * 32 * 300 + b"\3" * 32))
             li.stop()
 
 

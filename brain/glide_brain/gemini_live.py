@@ -170,7 +170,7 @@ class GeminiLiveFront(RealtimeFront):
             return
         if it := (sc.get("inputTranscription") or {}).get("text"):
             turn_v = await self.semantic_gate.classify_turn(
-                it, active_task=self.request, last_spoken=self.last_said
+                it, active_task=self.request, last_spoken=self._recent_last_said()
             )
             cls = turn_v.interruption_kind
             if cls == "stop":
@@ -178,6 +178,7 @@ class GeminiLiveFront(RealtimeFront):
                 await self.hands.status("stopped", "Stopped", self.steps)
                 return
             if cls != "ignore":
+                self._audio_stopped = False
                 self.said = it
                 self.news += 1
         mt = sc.get("modelTurn") or {}
@@ -194,10 +195,17 @@ class GeminiLiveFront(RealtimeFront):
                 for fc in tc.get("functionCalls") or []
             ]
             if calls:
+                if self._audio_stopped and not self.continuous:
+                    for c in calls:
+                        self._output(c["call_id"], "Stopped")
+                    self._gemini_text = ""
+                    return
                 if self.exec_task and not self.exec_task.done():
                     self.exec_task.cancel()
                 self.exec_task = asyncio.create_task(self._execute(calls, self._gemini_text))
                 self._gemini_text = ""
         elif sc.get("turnComplete") and self._gemini_text.strip():
             txt, self._gemini_text = self._gemini_text.strip(), ""
+            if self._audio_stopped and not self.continuous:
+                return
             self.exec_task = asyncio.create_task(self._execute([], txt))

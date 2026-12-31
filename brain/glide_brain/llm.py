@@ -13,7 +13,7 @@ import httpx
 from . import config
 from .text_utils import strip_code_fences
 
-THINK_S = 18
+THINK_S = 9
 TOO_LONG = f"still thinking after {THINK_S} s"
 RAMBLING = 800
 
@@ -274,8 +274,11 @@ class LLM:
                             )
                             body = {**base_body, "messages": [*plain["messages"], {"role": "user", "content": nudge.strip()}]}
                     elif err == TOO_LONG:
+                        fast_plain = dict(plain)
+                        if "reasoning_effort" in fast_plain or "reasoning_effort" in (self.spec.get("extra") or {}):
+                            fast_plain["reasoning_effort"] = "none"
                         body = {
-                            **plain,
+                            **fast_plain,
                             "messages": [*plain["messages"], {"role": "user", "content": "Stop reasoning and reply now with ONLY the JSON action plan."}],
                         }
                 if not tries and sent < 4:

@@ -257,6 +257,13 @@ class VisionController:
                         if not self._screen_reader.same_scene(frame):
                             self.gone += 1
                             continue
+                # Respect parent speech gate & stop state before dispatching any actuator command!
+                if op in ("move", "down", "up", "key_down", "key_up", "type", "scroll"):
+                    gate = getattr(self.front, "_audio_gate", None)
+                    while gate is not None and not gate.is_set():
+                        await gate.wait()
+                    if getattr(self.front, "_audio_stopped", False) and not getattr(self.front, "continuous", False):
+                        continue
                 try:
                     if op == "move":
                         x, y = float(cmd["x"]), float(cmd["y"])

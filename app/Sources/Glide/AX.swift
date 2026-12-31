@@ -32,6 +32,8 @@ final class AXReader {
     private(set) var last: [Elem] = []
     /// The app the element list was read from: numbers mean nothing in another app.
     private(set) var lastPid: pid_t = 0
+    private(set) var generation: Int = 0
+    private var snapshots: [(gen: Int, elems: [Elem])] = []
     private var primed = Set<pid_t>()
 
     static let inputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
@@ -217,9 +219,13 @@ final class AXReader {
         let texts = hidden.filter { $0.role == "AXStaticText" || $0.role == "AXHeading" }
         out += (controls.prefix(50) + texts.prefix(25)).sorted { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
         last = out
+        generation += 1
+        snapshots.append((gen: generation, elems: out))
+        if snapshots.count > 8 { snapshots.removeFirst(snapshots.count - 8) }
         let ms = Int(Date().timeIntervalSince(t0) * 1000)
         return [
             "app": front.localizedName ?? "", "bundle": front.bundleIdentifier ?? "", "window": title, "pid": Int(pid),
+            "obs_gen": generation,
             "elements": out.enumerated().map { $0.element.json($0.offset + 1) },
             "read_ms": ms, "visited": visited,
             "frame": winFrame.map { [$0.minX, $0.minY, $0.width, $0.height] } ?? [],
@@ -309,8 +315,13 @@ final class AXReader {
     /// The text now in element `id`, or in whatever has the keyboard.
     func text(_ id: Int?) -> String? {
         // A number box (<input type=number>, a stepper) holds a number, not text.
-        func said(_ v: CFTypeRef) -> String? { (v as? String) ?? (v as? NSNumber)?.stringValue }
-        if let id, let e = elem(id) { return attr(e.ref, kAXValueAttribute).map { said($0) ?? "" } }
+        func said(_ v: CFTypeRef) -> String? {
+            if let s = v as? String { return s }
+            if let a = v as? NSAttributedString { return a.string }
+            if let n = v as? NSNumber, CFGetTypeID(v) != CFBooleanGetTypeID() { return n.stringValue }
+            return nil
+        }
+        if let id, let e = elem(id) { return attr(e.ref, kAXValueAttribute).flatMap(said) }
         guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
         let app = AXUIElementCreateApplication(front.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.5)
@@ -318,6 +329,94 @@ final class AXReader {
         let e = f as! AXUIElement
         guard Self.inputRoles.contains(str(e, kAXRoleAttribute)) else { return nil }
         return attr(e, kAXValueAttribute).flatMap(said)
+    }
+
+    /// Atomically read the text, focus owner, and secure state for `id` (or the focused input)
+    /// in a single AX transaction, confirming ownership against `expectedRef` (when supplied)
+    /// and confirming focus did not shift during the value read.
+    func textAndFocus(_ id: Int?, expectedRef: AXUIElement? = nil) -> (text: String?, focus: AXUIElement?, secure: Bool) {
+        func said(_ v: CFTypeRef) -> String? {
+            if let s = v as? String { return s }
+            if let a = v as? NSAttributedString { return a.string }
+            if let n = v as? NSNumber, CFGetTypeID(v) != CFBooleanGetTypeID() { return n.stringValue }
+            return nil
+        }
+        guard let front = NSWorkspace.shared.frontmostApplication else {
+            if let id, let e = elem(id) {
+                if let expectedRef, !CFEqual(e.ref, expectedRef) { return (nil, nil, str(e.ref, kAXSubroleAttribute) == "AXSecureTextField") }
+                return (attr(e.ref, kAXValueAttribute).flatMap(said), nil, str(e.ref, kAXSubroleAttribute) == "AXSecureTextField")
+            }
+            return (nil, nil, false)
+        }
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        if let id {
+            guard let e = elem(id) else {
+                let cur = attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+                return (nil, cur, false)
+            }
+            let sec = str(e.ref, kAXSubroleAttribute) == "AXSecureTextField"
+            if let expectedRef, !CFEqual(e.ref, expectedRef) {
+                let cur = attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+                return (nil, cur, sec)
+            }
+            let val = attr(e.ref, kAXValueAttribute).flatMap(said)
+            let cur = attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+            return (val, cur, sec)
+        }
+        guard let f0 = attr(app, kAXFocusedUIElementAttribute) else { return (nil, nil, false) }
+        let e0 = f0 as! AXUIElement
+        let sec = str(e0, kAXSubroleAttribute) == "AXSecureTextField"
+        if let expectedRef, !CFEqual(e0, expectedRef) { return (nil, e0, sec) }
+        guard Self.inputRoles.contains(str(e0, kAXRoleAttribute)) else { return (nil, e0, sec) }
+        let val = attr(e0, kAXValueAttribute).flatMap(said)
+        guard let f1 = attr(app, kAXFocusedUIElementAttribute) else { return (val, nil, sec) }
+        let e1 = f1 as! AXUIElement
+        guard CFEqual(e0, e1) else { return (val, nil, sec) }
+        return (val, e1, sec)
+    }
+
+    /// True only when element `id` (or the focused input) is a native secure password field.
+    func isSecure(_ id: Int?) -> Bool {
+        if let id, let e = elem(id) { return str(e.ref, kAXSubroleAttribute) == "AXSecureTextField" }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let f = attr(app, kAXFocusedUIElementAttribute) else { return false }
+        return str(f as! AXUIElement, kAXSubroleAttribute) == "AXSecureTextField"
+    }
+
+    /// The AX element that currently owns keyboard focus in the frontmost application.
+    func focusedElement() -> AXUIElement? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        return attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+    }
+
+    /// True only when the expected process and target element `id` (or previously verified
+    /// focused input `expectedRef`) still own keyboard focus right before Return.
+    func isFocused(_ id: Int?, expectedRef: AXUIElement? = nil, expectPid: pid_t? = nil, requireExpectedRef: Bool = false) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        if let expectPid, front.processIdentifier != expectPid { return false }
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let f = attr(app, kAXFocusedUIElementAttribute) else { return false }
+        var cur = f as! AXUIElement
+        if let id {
+            guard let e = elem(id) else { return false }
+            if lastPid != 0 && front.processIdentifier != lastPid { return false }
+            if CFEqual(cur, e.ref) { return true }
+            for _ in 0..<5 {
+                guard let up = attr(cur, kAXParentAttribute) else { break }
+                cur = up as! AXUIElement
+                if CFEqual(cur, e.ref) { return true }
+            }
+            return false
+        }
+        guard Self.inputRoles.contains(str(cur, kAXRoleAttribute)) else { return false }
+        if let expectedRef { return CFEqual(cur, expectedRef) }
+        return !requireExpectedRef
     }
 
     /// Does a click at `p` reach element `e` (not something drawn over it)?
@@ -336,6 +435,11 @@ final class AXReader {
     }
 
     func elem(_ id: Int) -> Elem? { id >= 1 && id <= last.count ? last[id - 1] : nil }
+
+    func elemRef(atGen gen: Int, id: Int) -> AXUIElement? {
+        guard id >= 1, let snap = snapshots.last(where: { $0.gen == gen }), id <= snap.elems.count else { return nil }
+        return snap.elems[id - 1].ref
+    }
 
     /// A real click when one reaches the element (menus, web pages and drag
     /// sources react to the mouse, not to AXPress), AXPress when it is covered

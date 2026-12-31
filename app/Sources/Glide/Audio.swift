@@ -46,6 +46,7 @@ final class Mic {
         let fmt = input.outputFormat(forBus: 0)
         onInfo("mic: \(name), \(Int(fmt.sampleRate)) Hz, \(fmt.channelCount) ch")
         guard fmt.sampleRate > 0, let conv = AVAudioConverter(from: fmt, to: target) else {
+            running = false
             onInfo("mic: no usable input format")
             return
         }
@@ -63,6 +64,8 @@ final class Mic {
         do {
             try engine.start()
         } catch {
+            running = false
+            end()
             onInfo("mic: \(error)")
         }
     }
