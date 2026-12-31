@@ -10,7 +10,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>Glide</AssemblyName>
-    <Version>0.4.1</Version>
+    <Version>0.4.2</Version>
     <ApplicationIcon>Glide.ico</ApplicationIcon>
     <SatelliteResourceLanguages>en;zh-Hans</SatelliteResourceLanguages>
     <RootNamespace>Glide</RootNamespace>

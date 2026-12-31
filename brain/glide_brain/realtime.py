@@ -311,7 +311,7 @@ class RealtimeFront:
             # Only whoever is talking to Glide needs the session, and has to know.
             late = asyncio.get_running_loop().call_later(4, lambda: self.line.say("session", RECONNECTING if self.listening else ""))
             try:
-                async with websockets.connect(url, additional_headers=headers, proxy=None, open_timeout=15,
+                async with websockets.connect(url, additional_headers=headers, proxy=None, open_timeout=15, ssl=config.tls(url),
                                               max_size=None) as ws:
                     await ws.recv()  # session.created
                     await ws.send(_ev("session.update", session={
@@ -1413,12 +1413,12 @@ class RealtimeFront:
         self.interrupt()
         self.set_aside = None
         self.t_served = time.perf_counter()
-        ok = True
+        ok, r = True, {}
         if not already:
             r = await self.hands.act({"op": "open", "app": app})
             ok = bool(r.get("ok"))
             self.t_last_act = time.perf_counter()
-        say = f"已打开{app}" if ok else f"没找到{app}"
+        say = f"已打开{app}" if ok else f"没能打开{app}" + ("，屏幕锁着" if "is locked" in str(r.get("error")) else "")
         self.log(f"realtime: instant open {app!r} -> {'ok' if ok else 'failed'}; done in "
                  f"{time.perf_counter() - t:.1f} s after speech end, 0 round(s): {say}")
         self.outbox.put_nowait(_ev("conversation.item.create", item={

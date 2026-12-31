@@ -367,7 +367,7 @@ async def check() -> None:
         import websockets
         t0 = time.perf_counter()
         try:
-            async with websockets.connect(f"{rt['url']}?model={rt['model']}", proxy=None, open_timeout=10,
+            async with websockets.connect(f"{rt['url']}?model={rt['model']}", proxy=None, open_timeout=10, ssl=config.tls(rt['url']),
                                           additional_headers={"Authorization": "Bearer " + (config.secret(rt["key"]) or "")}) as ws:
                 ev = json.loads(await asyncio.wait_for(ws.recv(), 10))
             line(ev.get("type") == "session.created", f"realtime {rt['model']}",

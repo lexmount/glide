@@ -23,10 +23,13 @@ sealed class Ui
         {
             using var p = Process.GetProcessById((int)Pid(h));
             if (p.ProcessName == "ApplicationFrameHost") return Title(h);
-            var d = p.MainModule?.FileVersionInfo.FileDescription; return string.IsNullOrWhiteSpace(d) ? p.ProcessName : d.Trim();
+            if (Apps.Listed(Pid(h)) is string known) return known;
+            var d = Described(h); return string.IsNullOrWhiteSpace(d) ? p.ProcessName : d.Trim();
         }
         catch { return Title(h); }
     }
+
+    public static string? Described(nint h) { try { return FileVersionInfo.GetVersionInfo(Exe(Pid(h))).FileDescription; } catch (FileNotFoundException) { return null; } }
 
     static CacheRequest Want()
     {

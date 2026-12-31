@@ -45,6 +45,7 @@ static class Program
     static string S(JsonElement b, string k) => b.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
     static bool B(JsonElement b, string k) => b.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.True;
     static double[] L(JsonElement b, string k) => b.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.Array ? [.. v.EnumerateArray().Select(x => x.GetDouble())] : [];
+    static Point? L2(JsonElement b) => b.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.Array && p.GetArrayLength() > 0 ? new((int)p[0][0].GetDouble(), (int)p[0][1].GetDouble()) : null;
     static Rectangle? R(JsonElement b) => L(b, "rect") is [var x, var y, var w, var h] ? new((int)x, (int)y, (int)w, (int)h) : null;
     static Point? M(JsonElement b) => L(b, "mark") is [var x, var y] ? new((int)x, (int)y) : null;
 
@@ -76,6 +77,7 @@ static class Program
     {
         string op = S(b, "op"); int? id = (int?)N(b, "id"); string? err = null; Input.Abort = false; if (op != "drag") Input.Release();
         object Fail(string e) => new { ok = false, error = e };
+        if (op != "release" && Locked()) return Fail("refused: the screen is locked, or Windows waits for the user's permission. Only the user can go on from here: tell them");
         uint front = Pid(Front());
         if (id != null && op is "press" or "click" or "double" or "right" or "type" or "scroll" or "hover" or "select")
         {
@@ -85,6 +87,8 @@ static class Program
         if (op is "type" or "key" or "hold" && N(b, "expect_pid") is double want && want != 0 && front != (uint)want && Exe(front) != Exe((uint)want)) return Fail("refused: another app is in front, not the one you were working in; open_app the app you mean to type in first");
         if (op == "type" && id == null && N(b, "x") == null && Class(Front()) == "#32770" && Ui.OnButton()) return Fail("refused: a dialog is open with the keyboard on one of its buttons, there is no field for this text; look at the dialog first");
         Point? at = N(b, "x") is double x && N(b, "y") is double y ? new((int)x, (int)y) : id is int n ? ui.Center(n) : null;
+        var under = op is "press" or "click" or "double" or "right" or "scroll" or "drag" or "select" ? op == "drag" && L2(b) is Point from ? At(from) : at != null ? At(at.Value) : Front() : op is "type" or "key" or "hold" ? Front() : 0;
+        if (under != 0 && Above(under)) return Fail("refused: this window runs as administrator, and Windows lets no other program operate it. Work in another app, or tell the user that they have to do this part themselves");
         switch (op)
         {
             case "open": err = Apps.Open(S(b, "app")); if (err == null) return new { ok = true, pid = (int)Pid(GetForegroundWindow()) }; break;

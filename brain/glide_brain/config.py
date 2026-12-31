@@ -12,10 +12,13 @@ import functools
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+
+import certifi
 
 DEFAULTS = {
     # Text-only planner: reads the accessibility element list. Fast.
@@ -110,6 +113,19 @@ CONFIG_PATH = Path.home() / ".config" / "glide" / "config.json"
 CONF_PATH = Path.home() / ".config" / "glide" / "glide.conf"
 WINDOWS = sys.platform == "win32"
 SUPPORT_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "Glide" if WINDOWS else Path.home() / "Library" / "Application Support" / "Glide"
+
+
+@functools.cache
+def _trusted() -> ssl.SSLContext:
+    tls = ssl.create_default_context()
+    tls.load_verify_locations(certifi.where())
+    return tls
+
+
+def tls(url: str) -> ssl.SSLContext | None:
+    """Whom to trust: the system's certificates and the usual ones. A new Windows PC
+    has few of them; its own programs fetch a missing one when they need it."""
+    return _trusted() if url.startswith("wss:") else None
 
 
 def native(text: str) -> str:
