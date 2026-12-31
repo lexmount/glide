@@ -50,7 +50,7 @@ class Lexicon:
 
     def _load(self) -> None:
         try:
-            d = json.loads(CACHE.read_text())
+            d = json.loads(CACHE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
         self.feishu = d.get("feishu", [])
@@ -61,7 +61,7 @@ class Lexicon:
         CACHE.parent.mkdir(parents=True, exist_ok=True)
         CACHE.touch(mode=0o600)
         CACHE.write_text(json.dumps({"feishu": self.feishu, "feishu_at": self.feishu_at, "screen": self.screen},
-                                    ensure_ascii=False))
+                                    ensure_ascii=False), encoding="utf-8")
         CACHE.chmod(0o600)  # names of people
 
     async def refresh_feishu(self, log=print) -> None:

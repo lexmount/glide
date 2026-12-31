@@ -12,10 +12,13 @@ import functools
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+
+import certifi
 
 DEFAULTS = {
     # Text-only planner: reads the accessibility element list. Fast.
@@ -119,7 +122,30 @@ SETS = {
 
 CONFIG_PATH = Path.home() / ".config" / "glide" / "config.json"
 CONF_PATH = Path.home() / ".config" / "glide" / "glide.conf"
-SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Glide"
+WINDOWS = sys.platform == "win32"
+SUPPORT_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "Glide" if WINDOWS else Path.home() / "Library" / "Application Support" / "Glide"
+
+
+@functools.cache
+def _trusted() -> ssl.SSLContext:
+    tls = ssl.create_default_context()
+    tls.load_verify_locations(certifi.where())
+    return tls
+
+
+def tls(url: str) -> ssl.SSLContext | None:
+    """Whom to trust: the system's certificates and the usual ones. A new Windows PC
+    has few of them; its own programs fetch a missing one when they need it."""
+    return _trusted() if url.startswith("wss:") else None
+
+
+def native(text: str) -> str:
+    """What the models are told, in the words of the system Glide runs on."""
+    if not WINDOWS:
+        return text
+    for a, b in (("这台 Mac", "这台 Windows 电脑"), ("程序坞/启动台", "任务栏/开始菜单"), ("cmd+", "ctrl+")):
+        text = text.replace(a, b)
+    return text
 
 
 def _merge(into: dict, layer: dict, deep: bool = False) -> None:
@@ -135,7 +161,7 @@ def _merge(into: dict, layer: dict, deep: bool = False) -> None:
 
 def _read(path: Path) -> dict:
     try:
-        return (tomllib.loads if path.suffix == ".conf" else json.loads)(path.read_text())
+        return (tomllib.loads if path.suffix == ".conf" else json.loads)(path.read_text(encoding="utf-8-sig"))  # Windows editors may put a mark in front
     except ValueError as exc:
         raise ValueError(f"{path.name}: {exc}") from exc
 
@@ -298,7 +324,7 @@ def why_off(cfg: dict, what: str) -> str:
     gone = cfg.get("off", {}).get(what)
     if not gone:
         return ""
-    why = "这个安装包没有配好" if managed() else f"没有配置 {'、'.join(gone)}（菜单栏 ◉ → 设置）"
+    why = "这个安装包没有配好" if managed() else f"没有配置 {'、'.join(gone)}（{'浮条 ⋯' if WINDOWS else '菜单栏 ◉'} → 设置）"
     if what == "tasks":
         return f"还不能做任务：{why}"
     return f"语音用不了：{why}" + ("" if "tasks" in cfg["off"] else "。可以照常打字")

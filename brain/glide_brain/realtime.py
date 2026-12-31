@@ -92,6 +92,8 @@ OPEN_VERB = re.compile(r"^(?:请|麻烦|帮我|给我)*(?:打开|切到|切换�
 
 
 UNREACHABLE = "网络有问题，连不上模型服务，请检查网络后再试。如果模型服务在内网，还要连上 VPN，并在 系统设置 → 隐私与安全性 → 本地网络 里打开 Glide"
+if config.WINDOWS:  # (it has no such switch)
+    UNREACHABLE = "网络有问题，连不上模型服务，请检查网络后再试。如果模型服务在内网，还要连上 VPN"
 TOO_SLOW = "网络连接太慢，没等到结果，请稍后再试"
 
 
@@ -338,17 +340,17 @@ class RealtimeFront:
             # Only whoever is talking to Glide needs the session, and has to know.
             late = asyncio.get_running_loop().call_later(4, lambda: self.line.say("session", RECONNECTING if self.listening else ""))
             try:
-                async with websockets.connect(url, additional_headers=headers, proxy=None, open_timeout=15,
+                async with websockets.connect(url, additional_headers=headers, proxy=None, open_timeout=15, ssl=config.tls(url),
                                               max_size=None) as ws:
                     await ws.recv()  # session.created
                     await ws.send(_ev("session.update", session={
-                        "type": "realtime", "instructions": INSTRUCTIONS, "output_modalities": ["text"],
+                        "type": "realtime", "instructions": config.native(INSTRUCTIONS), "output_modalities": ["text"],
                         "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000},
                                             "turn_detection": {"type": "server_vad",
                                                                "silence_duration_ms": int(self.rt.get("silence_ms", 500)),
                                                                "create_response": False,
                                                                "interrupt_response": False}}},
-                        "tools": TOOLS, "tool_choice": "auto", "max_output_tokens": 600,
+                        "tools": json.loads(config.native(json.dumps(TOOLS, ensure_ascii=False))), "tool_choice": "auto", "max_output_tokens": 600,
                         "reasoning": {"effort": self.rt.get("reasoning", "minimal")}}))
                     self._fresh_session()
                     self.ws = ws
@@ -441,7 +443,7 @@ class RealtimeFront:
             text = "".join(x for x in text.splitlines(True) if not x.startswith('{"type": "reflex"'))
         if self.system2_cfg.get("allow_shell"):
             text = text + '\n{"type": "shell", "cmd": "…"}（桌面终端可用：执行一条本机 shell 命令并返回输出，适合文件处理、批量整理、查配置或运行脚本）'
-        return places.reword(text, self.precise.spec)
+        return config.native(places.reword(text, self.precise.spec))
 
     def _poll_audio(self) -> str | None:
         """Poll desktop audio feed for live speech/notes; returns 'stop', 'redirect', or None."""
@@ -1574,8 +1576,12 @@ class RealtimeFront:
         ok = bool(r.get("ok"))
         if ok and op["op"] == "open" and r.get("pid"):
             self.work_pid = int(r["pid"])
-        elif ok and op["op"] in ("press", "click", "double", "right"):
-            await self._follow_front()  # a deliberate click may bring another app forward
+        # A deliberate click may bring another app forward; on Windows so may the Windows key, Return and Esc.
+        keys = str(op.get("combo") or "").lower().split("+")
+        brings = ok and (op["op"] in ("press", "click", "double", "right")
+                         or config.WINDOWS and bool(op.get("enter") or {"win", "enter", "return", "esc", "escape"} & set(keys)))
+        if brings:
+            await self._follow_front()
         self.steps.append(label + ("" if ok else f"（失败：{r.get('error')}）"))
         if not ok:
             self.notes.append(f"{label}：失败，{r.get('error')}")
@@ -1586,8 +1592,10 @@ class RealtimeFront:
             await self._settle(0.25 if self.continuous else 1.5)
         elif op["op"] == "scroll":
             await self._settle(0.35 if self.continuous else 2.5, close=True)  # it glides to a stop, maybe in a small box
-        elif op["op"] not in ("type", "mark", "capture_window") and op.get("combo") not in ("esc", "escape"):
+        elif op["op"] not in ("type", "mark", "capture_window") and (config.WINDOWS or op.get("combo") not in ("esc", "escape")):
             await self._settle(0.18 if self.continuous else 0.8)
+        if brings and config.WINDOWS:  # it takes a moment there
+            await self._follow_front()
         self.faint = False
         if before and op["op"] in ("click", "press", "double", "right", "key", "scroll"):
             pointed = op["op"] not in ("key", "scroll")
@@ -1939,12 +1947,12 @@ class RealtimeFront:
         self.interrupt()
         self.set_aside = None
         self.t_served = time.perf_counter()
-        ok = True
+        ok, r = True, {}
         if not already:
             r = await self.hands.act({"op": "open", "app": app})
             ok = bool(r.get("ok"))
             self.t_last_act = time.perf_counter()
-        say = f"已打开{app}" if ok else f"没找到{app}"
+        say = f"已打开{app}" if ok else f"没能打开{app}" + ("，屏幕锁着" if "is locked" in str(r.get("error")) else "")
         self.log(f"realtime: instant open {app!r} -> {'ok' if ok else 'failed'}; done in "
                  f"{time.perf_counter() - t:.1f} s after speech end, 0 round(s): {say}")
         self.outbox.put_nowait(_ev("conversation.item.create", item={
@@ -2149,6 +2157,8 @@ class RealtimeFront:
     def hush(self) -> None:
         if self.voice and self.voice.returncode is None:
             self.voice.terminate()
+        if config.WINDOWS and self.speaking:
+            asyncio.create_task(self.hands.call("/hush"))
 
     async def speak(self, text: str) -> None:
         """Read the reply aloud with macOS say. The microphone is not forwarded
@@ -2160,9 +2170,12 @@ class RealtimeFront:
         self.last_said = text
         self.speaking = True
         try:
-            self.voice = await asyncio.create_subprocess_exec(
-                "/usr/bin/say", "-v", self.rt.get("voice", "Tingting"), "-r", str(self.rt.get("rate", 230)), "--", text[:400])
-            await self.voice.wait()
+            if config.WINDOWS:  # the app has the voices; it answers when the last word is out
+                await self.hands.http.post("/say", json={"text": text[:400]}, timeout=70)
+            else:
+                self.voice = await asyncio.create_subprocess_exec(
+                    "/usr/bin/say", "-v", self.rt.get("voice", "Tingting"), "-r", str(self.rt.get("rate", 230)), "--", text[:400])
+                await self.voice.wait()
             await asyncio.sleep(0.25)  # room echo
         finally:
             self.speaking = False

@@ -130,7 +130,9 @@ class GeminiLiveFront(RealtimeFront):
             model = "models/" + model
         while not self.closed:
             try:
-                async with websockets.connect(url, additional_headers=headers, open_timeout=15, max_size=None) as ws:
+                async with websockets.connect(
+                    url, additional_headers=headers, open_timeout=15, ssl=config.tls(url), max_size=None
+                ) as ws:
                     setup: dict = {
                         "model": model,
                         "generationConfig": {"responseModalities": ["TEXT"]},
