@@ -1349,6 +1349,23 @@ class TestPR52ReviewFixes(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(seen_limits[1], 4096)
         await client.http.aclose()
 
+    def test_parse_json_recovers_dsml_invoke_blocks(self):
+        from glide_brain.llm import parse_json
+
+        dsml = (
+            '<｜DSML｜function_calls>'
+            '<｜DSML｜invoke name="click">'
+            '<｜DSML｜parameter name="x" string="false">420</｜DSML｜parameter>'
+            '<｜DSML｜parameter name="y" string="false">310</｜DSML｜parameter>'
+            '<｜DSML｜parameter name="label" string="true">OK</｜DSML｜parameter>'
+            '</｜DSML｜invoke>'
+            '</｜DSML｜function_calls>'
+        )
+        self.assertEqual(
+            parse_json(dsml),
+            {"actions": [{"type": "click", "x": 420, "y": 310, "label": "OK"}]},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

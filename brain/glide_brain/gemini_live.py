@@ -175,8 +175,7 @@ class GeminiLiveFront(RealtimeFront):
         if it := (sc.get("inputTranscription") or {}).get("text"):
             verdict = classify_utterance(it, last_spoken=self.last_said)
             if verdict == "stop":
-                self.halt()
-                await self.hands.status("stopped", "已停止", self.steps)
+                await self.hands.status("stopped", self.halt(), self.steps)
                 return
             if verdict != "ignore":
                 self.said = it

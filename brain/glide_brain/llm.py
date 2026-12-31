@@ -312,4 +312,25 @@ def parse_json(text: str) -> dict | None:
             return obj if isinstance(obj, dict) else None
         except ValueError:
             continue
+    # Fallback for DeepSeek XML/DSML tool-call blocks emitted instead of JSON.
+    if "DSML" in text and "invoke" in text:
+        acts = []
+        for inv in re.finditer(r'invoke\s+name="([^"]+)"[^>]*>(.*?)</[^>]*invoke>', text, re.S):
+            act: dict[str, object] = {"type": inv.group(1).strip()}
+            for pm in re.finditer(
+                r'parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?[^>]*>(.*?)</[^>]*parameter>',
+                inv.group(2),
+                re.S,
+            ):
+                k, is_str, raw_v = pm.group(1).strip(), pm.group(2), pm.group(3).strip()
+                if is_str == "false":
+                    try:
+                        act[k] = json.loads(raw_v)
+                    except ValueError:
+                        act[k] = raw_v
+                else:
+                    act[k] = raw_v
+            acts.append(act)
+        if acts:
+            return {"actions": acts}
     return None
