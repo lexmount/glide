@@ -304,8 +304,7 @@ async def serve() -> None:
             asyncio.create_task(front.reset())
         elif kind == "stop":
             if front:
-                front.halt()
-                asyncio.create_task(hands.status("stopped", "已停止", front.steps))
+                asyncio.create_task(hands.status("stopped", front.halt(), front.steps))
             if busy():
                 running.cancel()
                 log("stopped by Esc")

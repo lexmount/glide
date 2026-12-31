@@ -105,8 +105,7 @@ class CaptionFront(RealtimeFront):
         if STOP_ONLY.match(text.strip()) or STOP_ONLY.match(self.so_far.strip()) and len(bare(text)) == len(bare(self.so_far)):
             # (The final pass likes to rewrite so short a sentence: "停下" comes back as "听下".)
             self.log(f"realtime: {text!r}, stopping")
-            self.halt()
-            asyncio.create_task(self.hands.status("stopped", "已停止", self.steps))
+            asyncio.create_task(self.hands.status("stopped", self.halt(), self.steps))
             return
         self._speech_stopped()
         self.unjudged = True
@@ -138,8 +137,7 @@ class CaptionFront(RealtimeFront):
             kind = await intent(self.checker, self.said or self.request, doing, past, self.log)
             self.log(f"realtime: {self.said or self.request!r} is a {kind} ({self.checker.last_ms:.0f} ms)")
             if kind == "stop":
-                self.halt()
-                await self.hands.status("stopped", "已停止", self.steps)
+                await self.hands.status("stopped", self.halt(), self.steps)
                 return
             if kind == "chat":
                 await self._not_for_us()
