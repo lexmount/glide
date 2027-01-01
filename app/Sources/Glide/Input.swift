@@ -752,4 +752,172 @@ enum Input {
         }
         return "\(name) did not come to the front"
     }
+
+    /// Fast read-only Spotlight file search scoped to the user's home directory,
+    /// falling back to a bounded directory scan of Desktop/Documents/Downloads when Spotlight has no hits.
+    static func findFiles(query: String, ext: String, dir: String, limit: Int) -> [[String: Any]] {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        let cap = max(1, min(40, limit))
+        let trimmedDir = dir.trimmingCharacters(in: .whitespacesAndNewlines)
+        var scopeDir = home
+        if !trimmedDir.isEmpty {
+            let expanded = (trimmedDir as NSString).expandingTildeInPath
+            let candidate = expanded.hasPrefix("/") ? expanded : (home as NSString).appendingPathComponent(expanded)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: candidate, isDirectory: &isDir), isDir.boolValue {
+                scopeDir = candidate
+            }
+        }
+        let exts: [String] = ext
+            .split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace })
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() }
+            .filter { !$0.isEmpty && $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) } }
+        let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func escapeMD(_ s: String) -> String {
+            s.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "'", with: "\\'")
+                .replacingOccurrences(of: "*", with: "")
+        }
+
+        var predicates: [String] = []
+        if !exts.isEmpty {
+            let parts = exts.map { "kMDItemFSName == '*.\($0)'cd" }
+            predicates.append("(" + parts.joined(separator: " || ") + ")")
+        }
+        if !cleanQuery.isEmpty {
+            let q = escapeMD(cleanQuery)
+            if !q.isEmpty {
+                predicates.append("(kMDItemDisplayName == '*\(q)*'cd || kMDItemFSName == '*\(q)*'cd)")
+            }
+        }
+
+        let skipFragments = [
+            "/.git/", "/node_modules/", "/Library/", "/.venv/", "/.Trash/",
+            "/__pycache__/", "/.cache/", "/.npm/", "/.cargo/", "/.gradle/",
+        ]
+        func isNoise(_ p: String) -> Bool {
+            skipFragments.contains(where: { p.contains($0) })
+        }
+
+        var foundPaths: [String] = []
+        if !predicates.isEmpty {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
+            p.arguments = ["-onlyin", scopeDir, predicates.joined(separator: " && ")]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = FileHandle.nullDevice
+            do {
+                try p.run()
+                let deadline = Date().addingTimeInterval(2.5)
+                while p.isRunning && Date() < deadline { usleep(20_000) }
+                if p.isRunning { p.terminate() }
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                let out = String(data: data, encoding: .utf8) ?? ""
+                for line in out.split(separator: "\n") {
+                    let s = String(line)
+                    if !s.isEmpty && !isNoise(s) {
+                        foundPaths.append(s)
+                        if foundPaths.count >= 400 { break }
+                    }
+                }
+            } catch {}
+        }
+
+        // Bounded local scan fallback when Spotlight returns nothing or no predicate was given.
+        if foundPaths.isEmpty {
+            let roots: [String] = trimmedDir.isEmpty
+                ? ["Desktop", "Documents", "Downloads"].map { (home as NSString).appendingPathComponent($0) }
+                : [scopeDir]
+            let qLow = cleanQuery.lowercased()
+            var scanned = 0
+            for root in roots {
+                guard let en = fm.enumerator(atPath: root) else { continue }
+                while let rel = en.nextObject() as? String {
+                    scanned += 1
+                    if scanned > 2000 || foundPaths.count >= 200 { break }
+                    let depth = rel.split(separator: "/").count
+                    if depth > 4 { en.skipDescendants(); continue }
+                    let full = (root as NSString).appendingPathComponent(rel)
+                    if isNoise(full) { en.skipDescendants(); continue }
+                    let name = (rel as NSString).lastPathComponent
+                    if name.hasPrefix(".") { continue }
+                    let lowName = name.lowercased()
+                    let extOK = exts.isEmpty || exts.contains(where: { lowName.hasSuffix("." + $0) })
+                    let qOK = qLow.isEmpty || lowName.contains(qLow)
+                    if extOK && qOK {
+                        var isDir: ObjCBool = false
+                        if fm.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue {
+                            foundPaths.append(full)
+                        }
+                    }
+                }
+            }
+        }
+
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withFullDate, .withTime, .withColonSeparatorInTime]
+        var items: [(date: Date, dict: [String: Any])] = []
+        var seen = Set<String>()
+        for path in foundPaths {
+            if seen.contains(path) { continue }
+            seen.insert(path)
+            guard let attrs = try? fm.attributesOfItem(atPath: path) else { continue }
+            if (attrs[.type] as? FileAttributeType) == .typeDirectory && !exts.isEmpty { continue }
+            let mdate = (attrs[.modificationDate] as? Date) ?? Date.distantPast
+            let sizeBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            let name = (path as NSString).lastPathComponent
+            items.append((
+                mdate,
+                [
+                    "path": path,
+                    "name": name,
+                    "size_kb": max(0, Int((sizeBytes + 512) / 1024)),
+                    "modified": fmt.string(from: mdate),
+                ]
+            ))
+        }
+        items.sort { $0.date > $1.date }
+        return Array(items.prefix(cap).map(\.dict))
+    }
+
+    /// Open a local file/folder or reveal it in Finder.
+    static func openPath(_ rawPath: String, reveal: Bool, appName: String) -> (err: String?, pid: Int, path: String) {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("missing path", 0, "") }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        guard FileManager.default.fileExists(atPath: expanded) else {
+            return ("file not found: \(expanded)", 0, expanded)
+        }
+        let url = URL(fileURLWithPath: expanded)
+        if reveal {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            usleep(180_000)
+            let pid = Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+            return (nil, pid, expanded)
+        }
+        if !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let appUrl = appURL(appName) {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            let sem = DispatchSemaphore(value: 0)
+            var openErr: Error?
+            NSWorkspace.shared.open([url], withApplicationAt: appUrl, configuration: cfg) { _, e in
+                openErr = e
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 4)
+            if let openErr { return (openErr.localizedDescription, 0, expanded) }
+            usleep(180_000)
+            let pid = Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+            return (nil, pid, expanded)
+        }
+        if NSWorkspace.shared.open(url) {
+            usleep(180_000)
+            let pid = Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+            return (nil, pid, expanded)
+        }
+        return ("could not open \(expanded)", 0, expanded)
+    }
 }

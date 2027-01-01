@@ -43,6 +43,8 @@ class CaptionFront(RealtimeFront):
         self.unjudged = False
         self.lost: asyncio.TimerHandle | None = None
         self._speech_frozen = False
+        self._soft_bg_speech = False
+        self._bg_unfreeze_task: asyncio.Task | None = None
         self._frozen_task: asyncio.Task | None = None
         self._midtask_q: asyncio.Queue[tuple[str, str, float, float | None, float]] = asyncio.Queue()
         self._midtask_worker: asyncio.Task | None = None
@@ -93,7 +95,7 @@ class CaptionFront(RealtimeFront):
             and self._midtask_worker is not cur
         )
         return (
-            self.talking
+            (self.talking and not self._soft_bg_speech)
             or not self._midtask_q.empty()
             or self._pending_timeout_checks > 0
             or getattr(self, "_audio_feed_busy", 0) > 0
@@ -261,6 +263,10 @@ class CaptionFront(RealtimeFront):
         self._midtask_worker = None
         self._frozen_task = None
         self._speech_frozen = False
+        self._soft_bg_speech = False
+        if self._bg_unfreeze_task and not self._bg_unfreeze_task.done():
+            self._bg_unfreeze_task.cancel()
+        self._bg_unfreeze_task = None
         self._audio_gate.set()
         super().halt(rotate_listener=False)
 
@@ -292,6 +298,10 @@ class CaptionFront(RealtimeFront):
         self._midtask_worker = None
         self._frozen_task = None
         self._speech_frozen = False
+        self._soft_bg_speech = False
+        if self._bg_unfreeze_task and not self._bg_unfreeze_task.done():
+            self._bg_unfreeze_task.cancel()
+        self._bg_unfreeze_task = None
         self._audio_gate.set()
         await super().reset(rotate_listener=False)
 
@@ -338,6 +348,93 @@ class CaptionFront(RealtimeFront):
         self._pcm_ring.append(rms)
         if self.talking and rms > 0.004:
             self._utt_rms.append(rms)
+            if self._soft_bg_speech and self._fg_rms > 0.0:
+                live_db = self._live_recent_rel_db()
+                if live_db is not None and live_db > -9.5 and self._is_task_busy():
+                    self._soft_bg_speech = False
+                    self._speech_frozen = True
+                    self._partial_speech_gen = self._gen
+                    self._audio_gate.clear()
+                    self.t_speech_start = time.perf_counter()
+                    self.log(f"realtime: foreground speech escalated (rel_db={live_db:.1f}; actuation gated)")
+                    self._schedule_bg_unfreeze(self._gen)
+
+    def _is_task_busy(self) -> bool:
+        return bool(
+            (self.exec_task and not self.exec_task.done() and self.task_open and self.request)
+            or self._speech_frozen
+            or self._pending_timeout_checks > 0
+        )
+
+    def _live_recent_rel_db(self) -> float | None:
+        if self._fg_rms <= 0.0:
+            return None
+        recent = [v for v in (self._utt_rms[-10:] or list(self._pcm_ring)[-10:]) if v > 0.004]
+        if not recent:
+            return None
+        recent.sort()
+        rms = recent[int(0.75 * (len(recent) - 1))]
+        return 20.0 * math.log10(max(rms, 1e-6) / max(self._fg_rms, 1e-6))
+
+    def _cancel_bg_unfreeze(self) -> None:
+        if self._bg_unfreeze_task and not self._bg_unfreeze_task.done():
+            self._bg_unfreeze_task.cancel()
+        self._bg_unfreeze_task = None
+
+    def _schedule_bg_unfreeze(self, gen0: int) -> None:
+        self._cancel_bg_unfreeze()
+        if self._fg_rms <= 0.0:
+            return
+        self._bg_unfreeze_task = asyncio.create_task(self._maybe_unfreeze_long_chatter(gen0))
+
+    async def _maybe_unfreeze_long_chatter(self, gen0: int) -> None:
+        """Unfreeze actuation early when long (>2.2s) off-axis room chatter is clearly not addressed to Glide."""
+        try:
+            await asyncio.sleep(2.2)
+            if (
+                self.closed
+                or not self.talking
+                or not self._speech_frozen
+                or self._gen != gen0
+                or self._audio_stopped
+            ):
+                return
+            live_db = self._live_recent_rel_db()
+            partial_txt = (self.so_far or "").strip()
+            if live_db is None or live_db > -5.5 or not bare_alnum(partial_txt):
+                return
+            verdict = await self._classify_utterance(
+                partial_txt,
+                active_task=self.request,
+                partial_hint=partial_txt,
+                awaiting_answer=self.asked,
+                acoustic_rel_db=live_db,
+            )
+            if self.closed or self._gen != gen0 or self._audio_stopped or not self.talking:
+                return
+            if (verdict.intent == "STOP" and verdict.addressed) or verdict.uncertain or verdict.intent == "UNCERTAIN":
+                self.log(f"realtime: long partial {partial_txt!r} -> {verdict.intent}; halting safely")
+                self._clear_midtask_queue()
+                self._speech_frozen = False
+                self._soft_bg_speech = False
+                self.halt()
+                await self.hands.status("stopped", "Stopped", self.steps)
+                return
+            if not verdict.addressed and verdict.intent in ("BACKGROUND", "SIDE_TALK"):
+                # Re-check loudness right before releasing in case the foreground user just spoke up.
+                now_db = self._live_recent_rel_db()
+                if now_db is not None and now_db <= -5.5:
+                    self._speech_frozen = False
+                    self._soft_bg_speech = True
+                    self._try_release_audio_gate()
+                    self.log(
+                        f"realtime: long off-axis chatter -> {verdict.intent} "
+                        f"(rel_db={now_db:.1f}); releasing actuation gate early"
+                    )
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
 
     def _measure_utterance_rel_db(self) -> tuple[float | None, float]:
         """Compute utterance speech RMS and relative dB vs calibrated foreground user."""
@@ -372,22 +469,30 @@ class CaptionFront(RealtimeFront):
             if self._pending_timer:
                 self._pending_timer.cancel()
                 self._pending_timer = None
-            busy = bool(
-                (self.exec_task and not self.exec_task.done() and self.task_open and self.request)
-                or self._speech_frozen
-                or self._pending_timeout_checks > 0
-            )
+            busy = self._is_task_busy()
             if busy:
-                # Full-duplex freeze-actuation-preserve-inference: immediately lock desktop
-                # actuation so ZERO clicks/keys fire during speech, while letting read-only
-                # VLM planning finish so backchannels/side-talk incur 0 ms wasted replanning!
-                self._speech_frozen = True
-                self._partial_speech_gen = self._gen
-                self._audio_gate.clear()
-                self.t_speech_start = self._utt_start_at
-                self.log("realtime: speech started (actuation gated, preserving inference)")
+                live_db = self._live_recent_rel_db()
+                if live_db is not None and live_db <= -11.0 and not self._speech_frozen:
+                    # Clearly far-field background voice (>3.5x quieter than calibrated foreground):
+                    # keep desktop actuation fluid while still classifying on final or escalating if louder.
+                    self._soft_bg_speech = True
+                    self._partial_speech_gen = self._gen
+                    self.t_speech_start = self._utt_start_at
+                    self.log(f"realtime: distant speech started (rel_db={live_db:.1f}; keeping actuation active)")
+                else:
+                    # Full-duplex freeze-actuation-preserve-inference: immediately lock desktop
+                    # actuation so ZERO clicks/keys fire during speech, while letting read-only
+                    # VLM planning finish so backchannels/side-talk incur 0 ms wasted replanning!
+                    self._soft_bg_speech = False
+                    self._speech_frozen = True
+                    self._partial_speech_gen = self._gen
+                    self._audio_gate.clear()
+                    self.t_speech_start = self._utt_start_at
+                    self.log("realtime: speech started (actuation gated, preserving inference)")
+                    self._schedule_bg_unfreeze(self._gen)
             else:
                 self._speech_frozen = False
+                self._soft_bg_speech = False
                 self._partial_speech_gen = -1
                 self._speech_started()
         if self.lost:
@@ -397,18 +502,21 @@ class CaptionFront(RealtimeFront):
     def _end(self) -> None:
         self.talking = False
         self._partial_speech_gen = -1
+        self._cancel_bg_unfreeze()
         if self.lost:
             self.lost.cancel()
             self.lost = None
 
     def _never_ended(self) -> None:
         partial_txt = (self.so_far or "").strip()
+        was_soft_bg = self._soft_bg_speech
+        self._soft_bg_speech = False
         self.log("realtime: utterance timed out, handling partial safely")
         p_gen = int(getattr(self, "_partial_speech_gen", -1))
         same_partial_yield = p_gen >= 0 and (
             self._is_same_task_yield(p_gen) if hasattr(self, "_is_same_task_yield") else (self._gen == p_gen)
         )
-        if (self._speech_frozen or same_partial_yield) and bare_alnum(partial_txt):
+        if (self._speech_frozen or was_soft_bg or same_partial_yield) and bare_alnum(partial_txt):
             # Register a generation-scoped pending token BEFORE clearing `self.talking` so neither
             # a waiting resume loop nor a retired older generation's cleanup can open the gate.
             gen0 = p_gen if p_gen >= 0 else self._gen
@@ -511,7 +619,9 @@ class CaptionFront(RealtimeFront):
             self.exec_task = asyncio.create_task(self._not_for_us())
             return
 
-        if self._speech_frozen:
+        was_soft_bg = self._soft_bg_speech
+        self._soft_bg_speech = False
+        if self._speech_frozen or (was_soft_bg and self._is_task_busy()):
             # NEVER cancel an in-flight mid-task classification when trailing background noise
             # arrives: serialize in FIFO order stamped with enqueue-time `self._gen`, per-utterance
             # RMS, and listener epoch so queued Task A speech can NEVER be attributed to newer Task C!

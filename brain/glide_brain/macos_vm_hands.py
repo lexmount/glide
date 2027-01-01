@@ -650,6 +650,8 @@ class MacOSVMHands:
         max_width: int = 1280,
         quality: float = 0.7,
         ruler: bool = False,
+        ruler_mode: str = "",
+        som: bool = False,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         if screenshot:

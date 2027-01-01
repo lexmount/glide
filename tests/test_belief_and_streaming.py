@@ -1409,6 +1409,147 @@ class TestBeliefAndStreaming(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_p0_som_ruler_native_tools_think_norm_and_soft_bg_audio(self) -> None:
+        import array
+        from glide_brain import captions, config, realtime
+        from glide_brain.semantic_gate import TurnVerdict
+
+        async def _run() -> None:
+            observed_calls: list[dict] = []
+            act_calls: list[dict] = []
+            screenshot_calls: list[dict] = []
+
+            class _H:
+                async def observe(self, **kw):
+                    observed_calls.append(dict(kw))
+                    return {
+                        "app": "Finder",
+                        "window": "Recents",
+                        "pid": 42,
+                        "elements": [{"id": 1, "role": "SearchField", "name": "Search", "x": 200, "y": 40, "w": 120, "h": 24}],
+                        "screenshot": {
+                            "image": "AAAA",
+                            "width": 1600,
+                            "height": 1000,
+                            "origin_x": 0.0,
+                            "origin_y": 0.0,
+                            "pt_per_px": 1.0,
+                        },
+                    }
+
+                async def call(self, path, body=None):
+                    if path == "/screenshot":
+                        screenshot_calls.append(dict(body or {}))
+                        return {"image": "ZOOMED_RETINA", "width": 1280, "height": 800}
+                    if path == "/grid":
+                        return {}
+                    return {"pid": 42, "apps": ["Finder", "Google Chrome"], "own_pid": 1}
+
+                async def act(self, op):
+                    act_calls.append(dict(op))
+                    if op.get("op") == "find_files":
+                        return {
+                            "ok": True,
+                            "count": 1,
+                            "files": [{"path": "/Users/test/Documents/report.xlsx", "name": "report.xlsx", "size_kb": 42, "modified": "2026-12-30T10:00:00Z"}],
+                        }
+                    if op.get("op") in ("url", "open_path"):
+                        return {"ok": True, "pid": 99}
+                    return {"ok": True}
+
+                async def status(self, *a, **kw):
+                    pass
+
+                async def note(self, *a, **kw):
+                    pass
+
+            cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
+            cfg["realtime"].update(model="", speak=False, stream=False, head_start=False, fast_route=False)
+            f = captions.CaptionFront(cfg, _H(), log=lambda *_: None)
+
+            # 1) _observe_safely enables crisp 1600px + SoM + pixel ruler mode!
+            obs = await f._observe_safely()
+            self.assertEqual(observed_calls[-1]["max_width"], 1600)
+            self.assertEqual(observed_calls[-1]["ruler_mode"], "px")
+            self.assertTrue(observed_calls[-1]["som"])
+            f.obs, f.shot = obs, obs["screenshot"]
+
+            # 2) Native find_files, open_path, open_url, and native high-DPI zoom dispatch cleanly!
+            lbl, note, bad = await f._drive_act({"type": "find_files", "ext": "xlsx", "query": "report"})
+            self.assertFalse(bad)
+            self.assertIn("report.xlsx", note)
+            self.assertEqual(act_calls[-1]["op"], "find_files")
+
+            lbl, note, bad = await f._drive_act({"type": "open_path", "path": "/Users/test/Documents/report.xlsx", "reveal": True})
+            self.assertFalse(bad)
+            self.assertEqual(act_calls[-1]["op"], "open_path")
+            self.assertTrue(act_calls[-1]["reveal"])
+            self.assertEqual(f.work_pid, 99)
+
+            lbl, note, bad = await f._drive_act({"type": "open_url", "url": "https://www.chess.com"})
+            self.assertFalse(bad)
+            self.assertEqual(act_calls[-1]["op"], "url")
+            self.assertEqual(act_calls[-1]["url"], "https://www.chess.com")
+
+            lbl, note, bad = await f._drive_act({"type": "zoom", "rect": [200, 100, 400, 300]})
+            self.assertFalse(bad)
+            self.assertEqual(len(screenshot_calls), 1)
+            self.assertEqual(screenshot_calls[0]["ruler_mode"], "px")
+            self.assertEqual(screenshot_calls[0]["ruler_bounds"], [200.0, 100.0, 600.0, 400.0])
+            self.assertEqual(f.zoom_region.image_b64, "ZOOMED_RETINA")
+
+            # 3) Mistaken {"type": "think", "value": true} inside actions normalizes to top-level self.think!
+            async def _fake_act(*a, **kw):
+                return {"actions": [{"type": "think", "value": True}, {"type": "wait", "ms": 200}]}
+
+            f.precise.act = _fake_act  # type: ignore[assignment]
+            f.request = "test"
+            acts = await f._think("test", obs=obs)
+            self.assertTrue(f.think)
+            self.assertEqual(acts, [{"type": "wait", "ms": 200}])
+
+            # 4) Calibrated far-field background chatter (rel_db <= -11 dB) does NOT freeze actuation,
+            #    while foreground voice escalation (> -9.5 dB) freezes immediately!
+            f.task_open = True
+            f.request = "play chess"
+            f.exec_task = asyncio.create_task(asyncio.sleep(5))
+            try:
+                f._fg_rms = 0.20  # calibrated foreground user loudness
+                quiet_pcm = array.array("h", [int(0.03 * 32767)] * 400).tobytes()  # ~ -16.5 dB
+                loud_pcm = array.array("h", [int(0.18 * 32767)] * 400).tobytes()   # ~ -0.9 dB
+                for _ in range(4):
+                    f.feed(quiet_pcm)
+                f.partial("background conversation far away")
+                self.assertTrue(f._soft_bg_speech)
+                self.assertFalse(f._speech_frozen)
+                self.assertTrue(f._audio_gate.is_set())
+
+                # Foreground user speaks up -> immediately escalates and freezes actuation!
+                for _ in range(4):
+                    f.feed(loud_pcm)
+                self.assertFalse(f._soft_bg_speech)
+                self.assertTrue(f._speech_frozen)
+                self.assertFalse(f._audio_gate.is_set())
+
+                # Still routes final transcript to mid-task queue cleanly
+                seen_v: list[str] = []
+
+                async def _fake_cls(said, **kw):
+                    seen_v.append(said)
+                    return TurnVerdict(intent="BACKGROUND", addressed=False)
+
+                f._classify_utterance = _fake_cls  # type: ignore[assignment]
+                f.heard("just talking nearby")
+                if f._midtask_worker:
+                    await asyncio.wait_for(f._midtask_worker, timeout=2.0)
+                self.assertEqual(seen_v, ["just talking nearby"])
+                self.assertTrue(f._audio_gate.is_set())
+            finally:
+                f.exec_task.cancel()
+                await asyncio.gather(f.exec_task, return_exceptions=True)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

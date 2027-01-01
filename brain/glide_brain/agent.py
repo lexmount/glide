@@ -90,6 +90,17 @@ def describe(a: dict, obs: dict) -> str:
     op = a.get("op")
     if op == "open":
         return f"Open {a.get('app')}"
+    if op == "url":
+        return f"Open URL {str(a.get('url') or '')[:48]}"
+    if op == "find_files":
+        q = str(a.get("query") or "").strip()
+        ext = str(a.get("ext") or "").strip()
+        tag = " ".join(x for x in (q, f"*.{ext}" if ext else "") if x) or "recent"
+        return f"Find files ({tag[:32]})"
+    if op == "open_path":
+        p = str(a.get("path") or "").strip()
+        name = p.rsplit("/", 1)[-1] or p
+        return ("Reveal " if a.get("reveal") else "Open ") + name[:36]
     if op in ("press", "right", "click", "double"):
         verb = {"right": "Right-click", "double": "Double-click"}.get(op, "Click")
         return f"{verb} {a.get('name_hint') or names.get(a.get('id')) or a.get('id') or 'screen point'}"

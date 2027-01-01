@@ -17,9 +17,15 @@ enum Shot {
         return rep.representation(using: .jpeg, properties: [.compressionFactor: quality])
     }
 
-    /// The display under the frontmost app's window, at most `maxWidth` px
-    /// wide. `origin` and `pt_per_px` map image pixels back to screen points.
-    static func display(maxWidth: Int = 1280, mark: CGPoint? = nil, ruler: Bool = false) async throws -> [String: Any] {
+    struct Captured {
+        let image: CGImage
+        let origin: CGPoint
+        let ptPerPx: Double
+        let dispOrigin: CGPoint
+        let dispSize: CGSize
+    }
+
+    static func displayRaw(maxWidth: Int = 1280) async throws -> Captured {
         let content = try await shareable(false)
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let frontWin = content.windows.first { $0.owningApplication?.processID == frontPid && $0.isOnScreen && $0.frame.width > 100 }
@@ -29,31 +35,17 @@ enum Shot {
         let mine = content.windows.filter { $0.owningApplication?.processID == getpid() }
         let filter = SCContentFilter(display: disp, excludingWindows: mine)
         let cfg = SCStreamConfiguration()
-        let w = min(maxWidth, Int(disp.frame.width))
+        let scale = (NSScreen.screens.first { $0.frame.width == disp.frame.width }?.backingScaleFactor) ?? 2
+        let w = min(maxWidth, Int(disp.frame.width * scale))
         cfg.width = w
         cfg.height = Int(Double(w) * disp.frame.height / disp.frame.width)
         cfg.showsCursor = true  // the model sees where the pointer is, like a person would
-        var img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
         let k = disp.frame.width / Double(img.width)
-        if ruler, let ruled = drawRuler(img, x0: 0, y0: 0, x1: 1000, y1: 1000) {
-            img = ruled
-        }
-        if let mark, let marked = crosshair(img, at: CGPoint(x: (mark.x - disp.frame.minX) / k, y: (mark.y - disp.frame.minY) / k)) {
-            img = marked
-        }
-        guard let data = jpeg(img) else { throw NSError(domain: "glide", code: 1) }
-        return [
-            "image": data.base64EncodedString(), "width": img.width, "height": img.height,
-            "origin_x": disp.frame.minX, "origin_y": disp.frame.minY, "pt_per_px": k,
-            "disp_origin_x": disp.frame.minX, "disp_origin_y": disp.frame.minY,
-            "display_w": disp.frame.width, "display_h": disp.frame.height,
-            "ruler": ruler,
-        ]
+        return Captured(image: img, origin: disp.frame.origin, ptPerPx: k, dispOrigin: disp.frame.origin, dispSize: disp.frame.size)
     }
 
-    /// Just a screen rectangle (global points), sharper than the display shot:
-    /// what the locator sees when it must find something in the front window.
-    static func region(_ r: CGRect, maxWidth: Int = 1280, mark: CGPoint? = nil, quality: CGFloat = 0.8, ruler: Bool = false) async throws -> [String: Any] {
+    static func regionRaw(_ r: CGRect, maxWidth: Int = 1280, showCursor: Bool = false) async throws -> Captured {
         let content = try await shareable(false)
         let center = CGPoint(x: r.midX, y: r.midY)
         let bestOverlap = content.displays.max(by: {
@@ -77,45 +69,101 @@ enum Shot {
         let w = min(maxWidth, Int(rect.width * scale))
         cfg.width = w
         cfg.height = Int(Double(w) * rect.height / rect.width)
-        cfg.showsCursor = mark != nil
-        var img = try await SCScreenshotManager.captureImage(
+        cfg.showsCursor = showCursor
+        let img = try await SCScreenshotManager.captureImage(
             contentFilter: SCContentFilter(display: disp, excludingWindows: mine), configuration: cfg)
         let k = rect.width / Double(img.width)
-        if ruler {
-            let nx0 = (rect.minX - disp.frame.minX) / disp.frame.width * 1000.0
-            let ny0 = (rect.minY - disp.frame.minY) / disp.frame.height * 1000.0
-            let nx1 = (rect.maxX - disp.frame.minX) / disp.frame.width * 1000.0
-            let ny1 = (rect.maxY - disp.frame.minY) / disp.frame.height * 1000.0
-            if let ruled = drawRuler(img, x0: nx0, y0: ny0, x1: nx1, y1: ny1) {
-                img = ruled
-            }
-        }
-        if let mark, let marked = crosshair(img, at: CGPoint(x: (mark.x - rect.minX) / k, y: (mark.y - rect.minY) / k)) {
-            img = marked
-        }
-        guard let data = jpeg(img, quality: quality) else { throw NSError(domain: "glide", code: 1) }
-        return [
-            "image": data.base64EncodedString(), "width": img.width, "height": img.height,
-            "origin_x": rect.minX, "origin_y": rect.minY, "pt_per_px": k,
-            "disp_origin_x": disp.frame.minX, "disp_origin_y": disp.frame.minY,
-            "display_w": disp.frame.width, "display_h": disp.frame.height,
-            "ruler": ruler,
-        ]
+        return Captured(image: img, origin: rect.origin, ptPerPx: k, dispOrigin: disp.frame.origin, dispSize: disp.frame.size)
     }
 
-    /// What the front app shows: its windows, menus and popovers together. A
-    /// small picture of just this answers the model a second sooner than the
-    /// whole display does.
-    static func front(maxWidth: Int, quality: CGFloat, mark: CGPoint?, ruler: Bool = false) async throws -> [String: Any] {
+    static func frontRaw(maxWidth: Int, showCursor: Bool = true) async throws -> Captured {
         let content = try await shareable(true)
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let wins = content.windows.filter { $0.owningApplication?.processID == pid && $0.isOnScreen && $0.frame.width > 40 && $0.frame.height > 30 }
         guard let main = wins.first(where: { $0.windowLayer == 0 && $0.frame.width > 200 }) ?? wins.first,
               let disp = content.displays.first(where: { $0.frame.contains(CGPoint(x: main.frame.midX, y: main.frame.midY)) })
-        else { return try await display(mark: mark, ruler: ruler) }
+        else { return try await displayRaw(maxWidth: maxWidth) }
         let box = wins.filter { $0.frame.intersects(disp.frame) && ($0.windowLayer > 0 || $0.frame.intersects(main.frame)) }
             .reduce(main.frame) { $0.union($1.frame) }.insetBy(dx: -4, dy: -4).intersection(disp.frame)
-        return try await region(box, maxWidth: maxWidth, mark: mark ?? CGPoint(x: -1, y: -1), quality: quality, ruler: ruler)
+        return try await regionRaw(box, maxWidth: maxWidth, showCursor: showCursor)
+    }
+
+    static func finalize(
+        _ cap: Captured,
+        quality: CGFloat = 0.75,
+        mark: CGPoint? = nil,
+        rulerMode: String = "",
+        rulerBounds: [Double]? = nil,
+        somElements: [Elem] = []
+    ) -> [String: Any]? {
+        var img = cap.image
+        let k = cap.ptPerPx
+        let somCount: Int
+        if !somElements.isEmpty, let res = drawSoM(img, elements: somElements, origin: cap.origin, ptPerPx: k) {
+            img = res.0
+            somCount = res.1
+        } else {
+            somCount = 0
+        }
+        let rm = rulerMode.lowercased()
+        if let rb = rulerBounds, rb.count == 4, rb[2] > rb[0], rb[3] > rb[1] {
+            if let ruled = drawRuler(img, x0: rb[0], y0: rb[1], x1: rb[2], y1: rb[3]) {
+                img = ruled
+            }
+        } else if rm == "px" || rm == "pixel" || rm == "pixels" {
+            if let ruled = drawRuler(img, x0: 0, y0: 0, x1: Double(img.width), y1: Double(img.height)) {
+                img = ruled
+            }
+        } else if rm == "1000" {
+            let nx0 = (cap.origin.x - cap.dispOrigin.x) / max(1.0, cap.dispSize.width) * 1000.0
+            let ny0 = (cap.origin.y - cap.dispOrigin.y) / max(1.0, cap.dispSize.height) * 1000.0
+            let nx1 = (cap.origin.x + Double(img.width) * k - cap.dispOrigin.x) / max(1.0, cap.dispSize.width) * 1000.0
+            let ny1 = (cap.origin.y + Double(img.height) * k - cap.dispOrigin.y) / max(1.0, cap.dispSize.height) * 1000.0
+            if let ruled = drawRuler(img, x0: nx0, y0: ny0, x1: nx1, y1: ny1) {
+                img = ruled
+            }
+        }
+        if let mark, let marked = crosshair(img, at: CGPoint(x: (mark.x - cap.origin.x) / k, y: (mark.y - cap.origin.y) / k)) {
+            img = marked
+        }
+        guard let data = jpeg(img, quality: quality) else { return nil }
+        return [
+            "image": data.base64EncodedString(), "width": img.width, "height": img.height,
+            "origin_x": cap.origin.x, "origin_y": cap.origin.y, "pt_per_px": k,
+            "disp_origin_x": cap.dispOrigin.x, "disp_origin_y": cap.dispOrigin.y,
+            "display_w": cap.dispSize.width, "display_h": cap.dispSize.height,
+            "ruler": !rm.isEmpty || (rulerBounds?.count == 4),
+            "ruler_mode": rm,
+            "som_count": somCount,
+        ]
+    }
+
+    /// The display under the frontmost app's window, at most `maxWidth` px
+    /// wide. `origin` and `pt_per_px` map image pixels back to screen points.
+    static func display(maxWidth: Int = 1280, mark: CGPoint? = nil, ruler: Bool = false, rulerMode: String = "") async throws -> [String: Any] {
+        let cap = try await displayRaw(maxWidth: maxWidth)
+        let rm = rulerMode.isEmpty ? (ruler ? "1000" : "") : rulerMode
+        guard let out = finalize(cap, quality: 0.75, mark: mark, rulerMode: rm) else { throw NSError(domain: "glide", code: 1) }
+        return out
+    }
+
+    /// Just a screen rectangle (global points), sharper than the display shot:
+    /// what the locator sees when it must find something in the front window.
+    static func region(_ r: CGRect, maxWidth: Int = 1280, mark: CGPoint? = nil, quality: CGFloat = 0.8, ruler: Bool = false, rulerMode: String = "", rulerBounds: [Double]? = nil) async throws -> [String: Any] {
+        let cap = try await regionRaw(r, maxWidth: maxWidth, showCursor: mark != nil)
+        let rm = rulerMode.isEmpty ? (ruler ? "1000" : "") : rulerMode
+        guard let out = finalize(cap, quality: quality, mark: mark, rulerMode: rm, rulerBounds: rulerBounds) else { throw NSError(domain: "glide", code: 1) }
+        return out
+    }
+
+    /// What the front app shows: its windows, menus and popovers together. A
+    /// small picture of just this answers the model a second sooner than the
+    /// whole display does.
+    static func front(maxWidth: Int, quality: CGFloat, mark: CGPoint?, ruler: Bool = false, rulerMode: String = "") async throws -> [String: Any] {
+        let cap = try await frontRaw(maxWidth: maxWidth, showCursor: true)
+        let rm = rulerMode.isEmpty ? (ruler ? "1000" : "") : rulerMode
+        guard let out = finalize(cap, quality: quality, mark: mark ?? CGPoint(x: -1, y: -1), rulerMode: rm) else { throw NSError(domain: "glide", code: 1) }
+        return out
     }
 
     /// The display (or a rectangle of it) as a coarse grey grid, one byte per
@@ -167,8 +215,90 @@ enum Shot {
         ]
     }
 
-    /// Draw subtle normalized 0-1000 coordinate ticks along the top and left edges
-    /// so native omni vision models can ground clicks directly on any monitor size.
+    /// Draw non-overlapping Set-of-Marks (SoM) numbered badges over interactive AX controls
+    /// so VLMs can bind element IDs visually without confusing adjacent items.
+    static func drawSoM(_ img: CGImage, elements: [Elem], origin: CGPoint, ptPerPx: Double) -> (CGImage, Int)? {
+        let w = img.width, h = img.height
+        guard w >= 120, h >= 120, ptPerPx > 0, !elements.isEmpty,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let interactiveRoles: Set<String> = [
+            "AXButton", "AXLink", "AXTextField", "AXTextArea", "AXSearchField",
+            "AXComboBox", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
+            "AXMenuButton", "AXMenuItem", "AXTab", "AXSlider", "AXDisclosureTriangle",
+        ]
+        let gc = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = gc
+        let font = NSFont.monospacedDigitSystemFont(ofSize: max(9.5, min(11.5, CGFloat(w) / 135.0)), weight: .bold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white]
+        let webBorder = CGColor(red: 0.14, green: 0.72, blue: 0.96, alpha: 0.55)
+        let appBorder = CGColor(red: 0.96, green: 0.65, blue: 0.14, alpha: 0.55)
+        let pillBg = CGColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.88)
+        var placedPills: [CGRect] = []
+        var tagged = 0
+        for (idx, e) in elements.enumerated() {
+            if tagged >= 90 { break }
+            if e.off { continue }
+            guard interactiveRoles.contains(e.role) || e.canPress else { continue }
+            let bx = (e.frame.minX - origin.x) / ptPerPx
+            let by = (e.frame.minY - origin.y) / ptPerPx
+            let bw = e.frame.width / ptPerPx
+            let bh = e.frame.height / ptPerPx
+            if bw < 8 || bh < 8 { continue }
+            if bw > Double(w) * 0.65 && bh > Double(h) * 0.65 { continue }
+            if bx + bw < 4 || by + bh < 4 || bx > Double(w) - 4 || by > Double(h) - 4 { continue }
+
+            let id = idx + 1
+            let label = "\(id)" as NSString
+            let sz = label.size(withAttributes: attrs)
+            let pw = sz.width + 6
+            let ph = sz.height + 2
+            let candidates: [CGPoint] = [
+                CGPoint(x: max(22, min(CGFloat(w) - pw - 2, CGFloat(bx))), y: max(18, min(CGFloat(h) - ph - 2, CGFloat(by)))),
+                CGPoint(x: max(22, min(CGFloat(w) - pw - 2, CGFloat(bx + bw) - pw)), y: max(18, min(CGFloat(h) - ph - 2, CGFloat(by)))),
+                CGPoint(x: max(22, min(CGFloat(w) - pw - 2, CGFloat(bx))), y: max(18, min(CGFloat(h) - ph - 2, CGFloat(by + bh) - ph))),
+            ]
+            var chosen: CGRect? = nil
+            for cand in candidates {
+                let rTop = CGRect(x: cand.x, y: cand.y, width: pw, height: ph)
+                if !placedPills.contains(where: { $0.insetBy(dx: -2, dy: -1).intersects(rTop) }) {
+                    chosen = rTop
+                    break
+                }
+            }
+            guard let pillTop = chosen else { continue }
+            placedPills.append(pillTop)
+
+            let borderColor = e.web ? webBorder : appBorder
+            let boxCG = CGRect(
+                x: max(0, CGFloat(bx)),
+                y: max(0, CGFloat(h) - CGFloat(by + bh)),
+                width: min(CGFloat(w), CGFloat(bw)),
+                height: min(CGFloat(h), CGFloat(bh))
+            )
+            ctx.setStrokeColor(borderColor)
+            ctx.setLineWidth(1.2)
+            ctx.stroke(boxCG)
+
+            let pillCG = CGRect(x: pillTop.minX, y: CGFloat(h) - pillTop.maxY, width: pillTop.width, height: pillTop.height)
+            ctx.setFillColor(pillBg)
+            ctx.fill(pillCG)
+            ctx.setStrokeColor(borderColor)
+            ctx.setLineWidth(1.0)
+            ctx.stroke(pillCG)
+            label.draw(at: CGPoint(x: pillCG.minX + 3, y: pillCG.minY + 1), withAttributes: attrs)
+            tagged += 1
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        guard let out = ctx.makeImage() else { return nil }
+        return (out, tagged)
+    }
+
+    /// Draw subtle coordinate ticks and hairline grid along top/left edges so vision models
+    /// can ground clicks directly in exact screenshot pixels or normalized 0-1000 space.
     static func drawRuler(_ img: CGImage, x0: Double, y0: Double, x1: Double, y1: Double) -> CGImage? {
         let w = img.width, h = img.height
         guard w >= 120, h >= 120, x1 > x0, y1 > y0,
@@ -179,19 +309,19 @@ enum Shot {
         let gc = NSGraphicsContext(cgContext: ctx, flipped: false)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = gc
-        let font = NSFont.monospacedDigitSystemFont(ofSize: max(10, min(13, CGFloat(w) / 95.0)), weight: .bold)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: max(10, min(12, CGFloat(w) / 115.0)), weight: .bold)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white]
-        let pillBg = CGColor(red: 0.08, green: 0.11, blue: 0.18, alpha: 0.78)
-        let gridStroke = CGColor(red: 0.55, green: 0.63, blue: 0.75, alpha: 0.18)
+        let pillBg = CGColor(red: 0.08, green: 0.11, blue: 0.18, alpha: 0.80)
+        let gridStroke = CGColor(red: 0.55, green: 0.63, blue: 0.75, alpha: 0.16)
 
         let spanX = x1 - x0
         let spanY = y1 - y0
-        let stepX: Double = spanX <= 300 ? 50 : 100
-        let stepY: Double = spanY <= 300 ? 50 : 100
+        let stepX: Double = spanX <= 220 ? 40 : (spanX <= 480 ? 50 : 100)
+        let stepY: Double = spanY <= 220 ? 40 : (spanY <= 480 ? 50 : 100)
         var vx = ceil(x0 / stepX) * stepX
         while vx < x1 {
             let px = CGFloat((vx - x0) / spanX) * CGFloat(w)
-            if px > 28 && px < CGFloat(w) - 24 {
+            if px > 32 && px < CGFloat(w) - 24 {
                 ctx.setStrokeColor(gridStroke)
                 ctx.setLineWidth(1)
                 ctx.move(to: CGPoint(x: px, y: 0))
@@ -199,7 +329,7 @@ enum Shot {
                 ctx.strokePath()
                 let label = "\(Int(round(vx)))" as NSString
                 let sz = label.size(withAttributes: attrs)
-                let box = CGRect(x: px - sz.width / 2 - 3, y: CGFloat(h) - sz.height - 4, width: sz.width + 6, height: sz.height + 2)
+                let box = CGRect(x: px - sz.width / 2 - 3, y: CGFloat(h) - sz.height - 3, width: sz.width + 6, height: sz.height + 2)
                 ctx.setFillColor(pillBg)
                 ctx.fill(box)
                 label.draw(at: CGPoint(x: box.minX + 3, y: box.minY + 1), withAttributes: attrs)

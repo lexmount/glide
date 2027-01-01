@@ -508,25 +508,28 @@ class RealtimeFront(ActionExecutorMixin):
 
     DRIVE_PROMPT = """You are Glide, a real-time full-duplex voice + vision desktop assistant with native live microphone ASR input, TTS voice output, screen perception, and keyboard/mouse control.
 When the user greets you or asks whether you can hear them, confirm warmly and concisely in the user's language (never claim you lack a microphone). Observe the screen, act decisively, verify the outcome, and adapt until the user's request is complete.
-Each turn provides: the user's request, recent action feedback, the frontmost window screenshot (with pointer and red crosshair at the previous target), and accessibility elements.
+Each turn provides: the user's request, recent action feedback, the frontmost window screenshot (with numbered Set-of-Marks [id] badges on interactive controls, top/left coordinate ruler ticks with faint gridlines, pointer, and red crosshair at the previous target), and accessibility elements.
 
 Reply ONLY with a single raw JSON object: {"actions": [{...}, ...]} with no extra prose.
-For long multi-round workflows (spreadsheets, documents, forms, coding, research, multi-turn games), include "memo": "..." before actions to keep a concise checklist of completed vs remaining steps so you never stop halfway; omit for short tasks.
-For tasks requiring one turn of deeper spatial, geometric, or multi-constraint reasoning, set "think": true before actions (applies to the next turn only; avoid overuse to keep speed crisp).
+For long multi-round workflows (spreadsheets, documents, forms, coding, research, multi-turn games), include top-level "memo": "..." beside "actions" to keep a concise checklist of completed vs remaining steps so you never stop halfway; omit for short tasks.
+For tasks requiring one turn of deeper spatial, geometric, or multi-constraint reasoning, set top-level "think": true beside "actions" (NEVER put {"type": "think"} inside actions; applies to the next turn only; avoid overuse to keep speed crisp).
 Batch deterministic multi-step sequences on the current screen in ONE turn (up to 12 actions) — including trailing `done` when the final step unambiguously finishes the request. Never emit `done` right after typing a URL or submitting a form without verifying the destination actually loaded. Pause only before steps depending on unloaded UI or irreversible external side effects. Every step re-verifies targets before acting.
-Visual precision rule: prefer element ids whenever listed; when targeting visual elements without an element id, aim accurately at the center of the intended control/cell from the 1280px screenshot and avoid unrelated footers, chrome, or margins. Reserve `zoom` strictly for genuinely unreadable tiny text/controls — NEVER call `zoom` repeatedly back-to-back.
+Visual precision rule: prefer element ids (matching the visual [id] badge on screen) whenever listed; when targeting visual elements or canvas squares without an element id, read exact coordinates from the top/left coordinate ruler ticks and gridlines and aim accurately at the center of the intended control/cell. Reserve `zoom` strictly for genuinely unreadable tiny text/controls — NEVER call `zoom` repeatedly back-to-back.
 
 Actions (prefer element ids when listed; otherwise use screenshot pixel coordinates x,y):
 {"type": "click", "id": 3} or {"type": "click", "x": 0, "y": 0} (optional "double": true, "right": true)
 {"type": "type", "id": 3, "text": "...", "replace": true, "enter": false} (id focuses field, or x,y; omit if already focused. replace clears first; "keystrokes": true types key-by-key where paste is ignored)
 {"type": "key", "combo": "right", "times": 3} (shortcut or single key; use cmd+w to close current tab/window, never cmd+q unless asked)
 {"type": "scroll", "id": 3, "dy": -5} (or x,y for region; negative scrolls down, 5 ~ half screen, -200 to bottom)
-{"type": "drag", "path": [[x, y], [x, y]]} (press at first point, drag smoothly through path, release at last point)
-{"type": "draw", "strokes": [{"ellipse": [cx, cy, rx, ry], "arc": [start_deg, end_deg]}, {"points": [[x, y], ...], "closed": false}]} (direct pointer strokes on an active freehand drawing canvas after selecting a drawing tool; up to 24 strokes per call)
+{"type": "drag", "path": [[x, y], [x, y]]} (press at first point, drag smoothly through path, release at last point; use for moving board pieces, sliders, or drag-and-drop)
+{"type": "draw", "strokes": [{"ellipse": [cx, cy, rx, ry], "arc": [start_deg, end_deg]}, {"points": [[x, y], ...], "closed": false}]} (ONLY for freehand ink strokes on a drawing canvas after selecting a pen/brush tool — NEVER use draw to move game pieces or drag UI; up to 24 strokes per call)
 {"type": "paste_svg", "svg": "<svg xmlns='http://www.w3.org/2000/svg' width='512' height='512' viewBox='0 0 512 512'>...</svg>"} (renders clean vector SVG locally to a crisp bitmap and pastes it into the focused rich-text/document/note/message editor; use this when asked to draw/illustrate/diagram inside an app that has no native pointer-drawing canvas instead of switching away from the user's requested app)
 {"type": "select", "id": 3, "to_id": 5} (select text span from id to to_id; to_id optional)
 {"type": "hover", "id": 3} or x,y (move pointer and pause without clicking)
 {"type": "open", "app": "AppName"}
+{"type": "open_url", "url": "https://example.com"} (open any website directly in the browser in one step instead of clicking address bars)
+{"type": "find_files", "query": "budget", "ext": "xlsx,xls", "dir": "", "limit": 15} (instant Spotlight file search in the user's home folder sorted by most recently modified; prefer this over clicking through Finder/Spotlight to locate local files)
+{"type": "open_path", "path": "/Users/.../file.xlsx", "reveal": false} (open a local file/folder directly, or set "reveal": true to select it in Finder; optional "app": "AppName")
 {"type": "point", "id": 3, "text": "note"} or x,y (highlight on screen for the user without clicking)
 {"type": "copy_window", "app": "AppName"} (copy that app window screenshot to clipboard)
 {"type": "wait", "ms": 500}
@@ -544,7 +547,7 @@ Core operating principles:
 - For unambiguous single-step requests or single-panel forms where all controls are visible and non-irreversible, batch the actions together with `done` in one turn; do not insert redundant `wait` calls after clicks that already succeeded.
 - Stay in the application the user requested: never silently switch to another app. Inside rich-text/document/note/chat editors without a native drawing canvas, focus the editable body (moving past any title line if needed) and use `paste_svg` to insert a clean, complete, well-proportioned vector illustration in one turn. On true freehand canvases, select a drawing tool first, batch strokes with `draw`, and never press delete/esc in a way that erases finished strokes.
 - On interactive visual boards, games, or non-AX canvases: confirm the active session has started (click Start/Play first rather than acting on a preview); prefer clean click-source -> click-destination moves when supported or single clean drags; act directly from the 1280px board view (use at most one `zoom` only if pieces/squares are unreadable); when asked to play a multi-turn game, continue playing turn-by-turn after opponent responses until completion or user stop.
-- When searching for people, files, or items, inspect search results before pressing Enter and open the exact match; report honestly if absent.
+- When locating local files (Excel, PDF, Word, documents, downloads), use `find_files` first (instant native Spotlight search) and then `open_path` to open or reveal the best match instead of fighting Finder/Spotlight UI; report honestly if absent. When opening a website directly, prefer `open_url` + `wait` over clicking browser address bars.
 - When asked to create something new, never overwrite existing content. Enter dictated text verbatim without embellishing.
 - Set `"irreversible": true` ONLY for genuinely irreversible external side effects (sending external messages/emails, permanent deletion, payments); never flag local navigation or closing a tab as irreversible.
 - Keyboard shortcuts apply only to the frontmost window (`open` first if needed). Use `cmd+w` to close a tab or window; never send `cmd+q` (blocked by macOS safety layer). Never close unrelated windows or delete files unless explicitly asked. When opening a web URL or search in a browser whose active tab already holds content, press `cmd+t` first; never pass an empty shortcut combo.
@@ -702,8 +705,11 @@ Core operating principles:
             return [{"type": "done", "outcome": "stopped", "say": "Stopped"}]
         self.looks += 1
         self.seen_news = self.news
-        # Capture ONCE at full planning resolution (1280px) instead of taking a 768px shot + a second 1280px shot.
-        obs = dict(obs) if obs else await self._observe_safely(shot_px=int(self.rt.get("plan_shot_px", 1280)), quality=0.65)
+        # Capture ONCE at full crisp planning resolution (1600px, quality 0.80) with SoM + pixel ruler.
+        obs = dict(obs) if obs else await self._observe_safely(
+            shot_px=int(self.rt.get("plan_shot_px", 1600)),
+            quality=float(self.rt.get("plan_shot_quality", 0.80)),
+        )
         if self._gen != think_gen or self.closed:
             return [{"type": "done", "outcome": "stopped", "say": "Stopped"}]
         if obs.get("observe_failed"):
@@ -805,13 +811,13 @@ Core operating principles:
         )
         self.belief.update_screen(str(obs.get("app") or ""), str(obs.get("window") or ""))
         parting, self.parting = self.parting if shot else None, None
-        hard = self.think or (self.precise.spec.get("think_extra") and (again or spatial_rut or self._repeats() > 2))
+        hard = self.think or (self.precise.spec.get("think_extra") and (again >= 2 or spatial_rut or self._repeats() > 2))
         self.think = False  # one-shot deeper thinking so a single turn never slows all remaining turns
         act_kwargs: dict = {"before": parting[1]["image"] if parting else None}
         if extra_images:
             act_kwargs["extra_images"] = extra_images
         if hard:
-            act_kwargs.update(max_tokens=2600, effort=self.rt.get("think_effort", "low"), late_s=6.5)
+            act_kwargs.update(max_tokens=3000, effort=self.rt.get("think_effort", "low"), late_s=7.5)
 
         prompt_sys = self._drive_prompt()
         prompt_user = places.reword(text, self.precise.spec, places.CARRY)
@@ -836,7 +842,10 @@ Core operating principles:
             kv_imgs = [x for x in (img_main, before_img, *(extra_images or ())) if x]
         if use_kv:
             if self._kv_window is None or self._kv_window.system_prompt != prompt_sys:
-                self._kv_window = SharedKVWindow(prompt_sys)
+                self._kv_window = SharedKVWindow(
+                    prompt_sys,
+                    max_live_images=max(1, int(self.rt.get("kv_live_images", 3))),
+                )
             max_kv_imgs = max(1, int(getattr(self._kv_window, "max_live_images", 2)))
             if before_img and img_main and max_kv_imgs >= 2 and extra_images:
                 prompt_user += "\n(Note: extra onset attachments omitted to keep before + current screen.)"
@@ -867,6 +876,10 @@ Core operating principles:
         acts = []
         for x in r.get("actions") or []:
             if not isinstance(x, dict):
+                continue
+            if str(x.get("type") or "").strip().lower() == "think":
+                if _strict_bool(x.get("value", True), True):
+                    r = {**r, "think": True}
                 continue
             if not x.get("type"):
                 r = {**{k: x[k] for k in ("memo", "think") if k in x}, **r}
@@ -1358,7 +1371,7 @@ Core operating principles:
                     idle = max(0.0, idle - 0.5)
                 elif kind != "wait":
                     consec_zooms = 0
-                    if kind in ("solve", "recall"):
+                    if kind in ("solve", "recall", "find_files"):
                         idle = max(0.0, idle - 0.5)
                 t_act_start = self.clock.now()
                 if not self.arbiter.valid("s2_planner", drive_epoch):
@@ -2678,12 +2691,13 @@ Core operating principles:
             gen = self._gen
         if gen != self._gen or _route_retired():
             return
-        # Immediate UI responsiveness + speculative parallel 1280px screen capture alongside SemanticGate routing!
-        plan_px = int(self.rt.get("plan_shot_px", 1280))
+        # Immediate UI responsiveness + speculative parallel crisp screen capture alongside SemanticGate routing!
+        plan_px = int(self.rt.get("plan_shot_px", 1600))
+        plan_q = float(self.rt.get("plan_shot_quality", 0.80))
         spec_obs: asyncio.Task | None = None
         if self.rt.get("fast_route", True):
             asyncio.create_task(self.hands.status("thinking", text, []))
-            spec_obs = asyncio.create_task(self._observe_safely(shot_px=plan_px, quality=0.65))
+            spec_obs = asyncio.create_task(self._observe_safely(shot_px=plan_px, quality=plan_q))
             spec_obs.add_done_callback(lambda tk: tk.cancelled() or tk.exception())
             try:
                 route = await self.semantic_gate.route_fast(
@@ -2831,8 +2845,9 @@ Core operating principles:
         self._gen += 1
         gen = self._gen
         asyncio.create_task(self.hands.status("thinking", said, []))
-        plan_px = int(self.rt.get("plan_shot_px", 1280))
-        spec_obs = asyncio.create_task(self._observe_safely(shot_px=plan_px, quality=0.65))
+        plan_px = int(self.rt.get("plan_shot_px", 1600))
+        plan_q = float(self.rt.get("plan_shot_quality", 0.80))
+        spec_obs = asyncio.create_task(self._observe_safely(shot_px=plan_px, quality=plan_q))
         spec_obs.add_done_callback(lambda tk: tk.cancelled() or tk.exception())
         try:
             if "classify_turn" in self.semantic_gate.__dict__:
@@ -3382,8 +3397,10 @@ Core operating principles:
             return
         self._put_obs(obs)
 
-    async def _observe_safely(self, *, shot_px: int | None = None, quality: float = 0.6) -> dict:
-        width = shot_px or int(self.rt.get("shot_px", 1024))
+    async def _observe_safely(self, *, shot_px: int | None = None, quality: float = 0.80) -> dict:
+        width = shot_px or int(self.rt.get("plan_shot_px", 1600))
+        ruler_mode = "1000" if places.scaled(self.precise.spec) else str(self.rt.get("ruler_mode", "px"))
+        want_som = bool(self.rt.get("som", True))
         try:
             return await asyncio.wait_for(
                 self.hands.observe(
@@ -3393,6 +3410,8 @@ Core operating principles:
                     front_only=True,
                     max_width=width,
                     quality=quality,
+                    ruler_mode=ruler_mode,
+                    som=want_som,
                 ),
                 6,
             )
@@ -3721,7 +3740,10 @@ Core operating principles:
             if self._gen != gen_start or getattr(self, "_listen_epoch", 0) != listen_epoch_start:
                 return
             if not self.obs or not self.obs.get("screenshot") or (time.perf_counter() - self.obs_at) > 1.8:
-                obs = await self._observe_safely(shot_px=int(self.rt.get("plan_shot_px", 1280)), quality=0.65)
+                obs = await self._observe_safely(
+                    shot_px=int(self.rt.get("plan_shot_px", 1600)),
+                    quality=float(self.rt.get("plan_shot_quality", 0.80)),
+                )
                 if self._gen != gen_start or getattr(self, "_listen_epoch", 0) != listen_epoch_start:
                     return
                 if obs.get("pid"):

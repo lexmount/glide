@@ -827,11 +827,17 @@ class ActionExecutorMixin:
         self.t_last_act = time.perf_counter()
         self.last_point = self._landing(op)
         ok = bool(r.get("ok"))
-        if ok and op["op"] == "open" and r.get("pid"):
+        if ok and op["op"] in ("open", "url", "open_path") and r.get("pid"):
             self.work_pid = int(r["pid"])
             # Update observed PID immediately so subsequent shortcuts in the same batch target the newly opened app!
             if isinstance(self.obs, dict):
-                self.obs = {**self.obs, "pid": self.work_pid, "app": op.get("app") or self.obs.get("app")}
+                self.obs = {**self.obs, "pid": self.work_pid, **({"app": op["app"]} if op.get("app") else {})}
+        elif ok and op["op"] == "key" and str(op.get("combo") or "").strip().lower() in ("cmd+space", "command+space", "super+space", "meta+space"):
+            # Spotlight spawns an out-of-process overlay; pause briefly and drop prior app PID lock.
+            await asyncio.sleep(0.22)
+            self.work_pid = 0
+            if isinstance(self.obs, dict):
+                self.obs = {**self.obs, "pid": 0}
         elif ok and op["op"] in ("press", "click", "double", "right"):
             await self._follow_front()
             if _preempted():
@@ -904,29 +910,132 @@ class ActionExecutorMixin:
             if not isinstance(rect, list) or len(rect) != 4:
                 return "Zoom", "requires rect=[left, top, width, height]", True
             try:
+                rx, ry, rw, rh = (float(v) for v in rect)
+                if rw < 16 or rh < 16:
+                    return "Zoom", "zoom rect too small (min 16x16)", True
+                ring = getattr(self.hands, "ring", None)
+                bf = ring.latest() if ring is not None else None
+                # Prefer a true native high-DPI region capture on macOS so small UI/boards get real Retina pixels!
+                if bf is None and self.shot and self.shot.get("pt_per_px"):
+                    s = self.shot
+                    k = float(s["pt_per_px"])
+                    ox, oy = float(s.get("origin_x") or 0.0), float(s.get("origin_y") or 0.0)
+                    sw, sh = float(s.get("width") or 1600), float(s.get("height") or 1000)
+                    rx = max(0.0, min(sw - 16.0, rx))
+                    ry = max(0.0, min(sh - 16.0, ry))
+                    rw = max(16.0, min(sw - rx, rw))
+                    rh = max(16.0, min(sh - ry, rh))
+                    screen_rect = [ox + rx * k, oy + ry * k, rw * k, rh * k]
+                    ruler_bounds = [rx, ry, rx + rw, ry + rh]
+                    try:
+                        native_crop = await asyncio.wait_for(
+                            self.hands.call(
+                                "/screenshot",
+                                {
+                                    "rect": screen_rect,
+                                    "max_width": 1280,
+                                    "quality": 0.85,
+                                    "ruler_mode": "px",
+                                    "ruler_bounds": ruler_bounds,
+                                },
+                            ),
+                            3.0,
+                        )
+                    except Exception:
+                        native_crop = None
+                    if isinstance(native_crop, dict) and native_crop.get("image"):
+                        from .zoom import ZoomRegion
+
+                        self.zoom_region = ZoomRegion(
+                            x=int(round(rx)),
+                            y=int(round(ry)),
+                            w=int(round(rw)),
+                            h=int(round(rh)),
+                            screen_w=int(round(sw)),
+                            screen_h=int(round(sh)),
+                            image_b64=str(native_crop["image"]),
+                            out_w=int(native_crop.get("width") or 1280),
+                            out_h=int(native_crop.get("height") or 800),
+                        )
+                        return f"Zoom {rect}", "Captured native high-DPI magnified crop with full-screenshot pixel ticks; act directly in screenshot coordinates", False
                 import cv2
                 import numpy as np
 
                 rgb = None
-                ring = getattr(self.hands, "ring", None)
-                bf = ring.latest() if ring is not None else None
                 if bf is not None:
                     rgb = bf.rgb
                     s = self.shot or {}
                     k = float(s.get("pt_per_px") or 1.0)
                     ox, oy = float(s.get("origin_x") or 0.0), float(s.get("origin_y") or 0.0)
-                    rect_native = [ox + float(rect[0]) * k, oy + float(rect[1]) * k, float(rect[2]) * k, float(rect[3]) * k]
+                    rect_native = [ox + rx * k, oy + ry * k, rw * k, rh * k]
                 elif self.shot and self.shot.get("image"):
                     arr = cv2.imdecode(np.frombuffer(base64.b64decode(self.shot["image"]), np.uint8), cv2.IMREAD_COLOR)
                     if arr is not None:
                         rgb = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
-                    rect_native = [float(v) for v in rect]
+                    rect_native = [rx, ry, rw, rh]
                 if rgb is None:
                     return "Zoom", "no image available", True
                 self.zoom_region = make_zoom(rgb, rect_native)
                 return f"Zoom {rect}", "Captured magnified crop with full-screen coordinate ticks; inspect before acting", False
             except Exception as exc:
                 return "Zoom", f"failed: {exc}", True
+        if kind == "find_files":
+            op = {
+                "op": "find_files",
+                "query": str(act.get("query") or "").strip(),
+                "ext": str(act.get("ext") or "").strip(),
+                "dir": str(act.get("dir") or "").strip(),
+                "limit": max(1, min(40, int(act.get("limit") or 15))),
+            }
+            label = describe(op, self.obs)
+            r = await self.hands.act(op)
+            if getattr(self, "_gen", 0) != exec_gen or getattr(self, "_audio_stopped", False):
+                return label, "Stopped", False
+            if not r.get("ok"):
+                err = str(r.get("error") or "file search failed")
+                self.steps.append(f"{label} (failed: {err})")
+                self.notes.append(f"{label}: failed, {err}")
+                return label, f"failed: {err}", True
+            files = r.get("files") or []
+            if not files:
+                note = "No matching files found in user home directories"
+            else:
+                lines = [
+                    f"- {f.get('path')} ({f.get('size_kb', 0)} KB, modified {f.get('modified', '')})"
+                    for f in files[:20]
+                    if isinstance(f, dict) and f.get("path")
+                ]
+                note = f"Found {len(files)} file(s) (most recent first):\n" + "\n".join(lines)
+            self.steps.append(label)
+            self.notes.append(f"{label}: {note}")
+            return label, note, False
+        if kind == "open_url":
+            url = str(act.get("url") or "").strip()
+            if not url:
+                return "Open URL", "missing url; not executed", True
+            op = {"op": "url", "url": url}
+            self._perform_origin = (exec_gen, exec_lease)
+            try:
+                ok, note, dead = await self._perform(op, False)
+            finally:
+                self._perform_origin = None
+            return describe(op, self.obs), note, dead or not ok
+        if kind == "open_path":
+            path = str(act.get("path") or "").strip()
+            if not path:
+                return "Open path", "missing path; not executed", True
+            op = {
+                "op": "open_path",
+                "path": path,
+                "reveal": _strict_bool(act.get("reveal"), False),
+                **({"app": str(act["app"]).strip()} if act.get("app") else {}),
+            }
+            self._perform_origin = (exec_gen, exec_lease)
+            try:
+                ok, note, dead = await self._perform(op, False)
+            finally:
+                self._perform_origin = None
+            return describe(op, self.obs), note, dead or not ok
         if kind == "recall":
             q = str(act.get("query") or "all_speech").strip()
             res = self.history_store.recall(q, max_frames=3)

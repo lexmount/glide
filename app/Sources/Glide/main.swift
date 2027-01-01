@@ -469,18 +469,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let frontOnly = b["front_only"] as? Bool == true
             let width = b["max_width"] as? Int ?? 1280
             let quality = CGFloat(b["quality"] as? Double ?? 0.7)
-            let ruler = b["ruler"] as? Bool == true
-            async let shot: [String: Any]? = wantShot
+            let rulerMode = (b["ruler_mode"] as? String) ?? ((b["ruler"] as? Bool == true) ? "1000" : "")
+            let wantSoM = b["som"] as? Bool == true
+            async let rawShot: Shot.Captured? = wantShot
                 ? (try? await withTimeout(3) {
                     frontOnly
-                        ? try await Shot.front(maxWidth: width, quality: quality, mark: mark, ruler: ruler)
-                        : try await Shot.display(maxWidth: width, mark: mark, ruler: ruler)
+                        ? try await Shot.frontRaw(maxWidth: width, showCursor: true)
+                        : try await Shot.displayRaw(maxWidth: width)
                 }) : nil
             var out = await onAX { self.ax.observe(budget: budget) }
+            let somElems: [Elem] = wantSoM ? await onAX { self.ax.last } : []
             out["apps"] = NSWorkspace.shared.runningApplications
                 .filter { $0.activationPolicy == .regular }.compactMap(\.localizedName)
             if wantShot {
-                if let s = await shot { out["screenshot"] = s } else { out["screenshot_error"] = "capture failed or timed out" }
+                if let cap = await rawShot,
+                   let s = Shot.finalize(cap, quality: quality, mark: mark, rulerMode: rulerMode, somElements: somElems) {
+                    out["screenshot"] = s
+                } else {
+                    out["screenshot_error"] = "capture failed or timed out"
+                }
             }
             return out
         case "/grid":
@@ -494,18 +501,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "/apps":
             return ["apps": Input.installedApps(), "own_pid": Int(getpid())]
         case "/screenshot":
-            let ruler = b["ruler"] as? Bool == true
+            let rulerMode = (b["ruler_mode"] as? String) ?? ((b["ruler"] as? Bool == true) ? "1000" : "")
+            let rulerBounds = b["ruler_bounds"] as? [Double]
+            let quality = CGFloat(b["quality"] as? Double ?? 0.8)
             if let f = b["rect"] as? [Double], f.count == 4 {
                 let r = CGRect(x: f[0], y: f[1], width: f[2], height: f[3])
                 let m = b["mark"] as? [Double] ?? []
                 let mark: CGPoint? = m.count == 2 ? CGPoint(x: m[0], y: m[1]) : nil
                 let w = b["max_width"] as? Int ?? 1280
-                do { return try await withTimeout(3) { try await Shot.region(r, maxWidth: w, mark: mark, ruler: ruler) } } catch { return ["error": "\(error)"] }
+                do {
+                    return try await withTimeout(3) {
+                        try await Shot.region(r, maxWidth: w, mark: mark, quality: quality, ruler: !rulerMode.isEmpty, rulerMode: rulerMode, rulerBounds: rulerBounds)
+                    }
+                } catch { return ["error": "\(error)"] }
             }
             let m = b["mark"] as? [Double] ?? []
             let mark: CGPoint? = m.count == 2 ? CGPoint(x: m[0], y: m[1]) : nil
             let w = b["max_width"] as? Int ?? 1280
-            do { return try await Shot.display(maxWidth: w, mark: mark, ruler: ruler) } catch { return ["error": "\(error)"] }
+            do {
+                return try await withTimeout(3) {
+                    try await Shot.display(maxWidth: w, mark: mark, ruler: !rulerMode.isEmpty, rulerMode: rulerMode)
+                }
+            } catch { return ["error": "\(error)"] }
         case "/audio/play":
             guard let b64 = b["pcm_f32"] as? String, let pcm = Data(base64Encoded: b64) else {
                 return ["error": "missing pcm_f32"]
@@ -893,11 +910,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                let host = url.host, host.contains(".") {
                 let ok = await MainActor.run { NSWorkspace.shared.open(url) }
                 if ok {
+                    usleep(180_000)
                     lastSelectedFocusRef = nil
                     lastRejectedFocusRef = nil
                     lastClickFocusUnverified = false
+                    clearLastTyped()
+                    return ["ok": true, "url": u, "pid": Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)]
                 } else { err = "could not open \(u)" }
             } else { err = "not a web address: \(u)" }
+        case "find_files":
+            let query = b["query"] as? String ?? ""
+            let ext = b["ext"] as? String ?? ""
+            let dir = b["dir"] as? String ?? ""
+            let limit = b["limit"] as? Int ?? 15
+            let files: [[String: Any]] = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    cont.resume(returning: Input.findFiles(query: query, ext: ext, dir: dir, limit: limit))
+                }
+            }
+            return ["ok": true, "files": files, "count": files.count]
+        case "open_path":
+            let rawPath = b["path"] as? String ?? ""
+            let reveal = b["reveal"] as? Bool == true
+            let appName = b["app"] as? String ?? ""
+            let res = await MainActor.run { Input.openPath(rawPath, reveal: reveal, appName: appName) }
+            if let e = res.err {
+                err = e
+            } else {
+                lastSelectedFocusRef = nil
+                lastRejectedFocusRef = nil
+                lastClickFocusUnverified = false
+                clearLastTyped()
+                return ["ok": true, "path": res.path, "pid": res.pid]
+            }
         case "press":
             if let id {
                 let pressRes: (String?, Bool) = await onAX {
@@ -1291,7 +1336,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     Input.click(p)
                     if covered { await MainActor.run { overlay.setVisible(true) } }
                 }
-                usleep(40_000)
+                let settleExpPid = (b["expect_pid"] as? Int).map { pid_t($0) }
+                for attempt in 0..<5 {
+                    usleep(40_000)
+                    if Input.abort || Task.isCancelled { break }
+                    let ready = await onAX { self.ax.isFocused(id, expectPid: settleExpPid) }
+                    if ready { break }
+                    if attempt == 2 {
+                        let _ = await onAX { self.ax.focus(id) }
+                    }
+                }
             } else if let p = pt() {
                 let covered = await MainActor.run { overlay.covers(p) }
                 if covered { await MainActor.run { overlay.setVisible(false) } }
@@ -1937,59 +1991,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let savedFullValue = (expectFocusId == lastTypedId || lastTypedId == nil) ? lastTypedFullValue : nil
             let times = max(1, min(100, b["times"] as? Int ?? 1))
             let isSubmitKey = isSubmitKeyString(combo)
+            let classifyNavShortcut: (String) -> (safe: Bool, shiftsFocus: Bool) = { raw in
+                let ws = CharacterSet(charactersIn: " \t\r\n")
+                let parts = raw.lowercased().split(separator: "+", omittingEmptySubsequences: false)
+                    .map { String($0).trimmingCharacters(in: ws) }
+                    .filter { !$0.isEmpty }
+                var mods: Set<String> = []
+                var keys: [String] = []
+                for p in parts {
+                    if ["cmd", "command", "meta", "super", "win", "ctrl", "control", "shift", "alt", "option", "opt"].contains(p) {
+                        mods.insert(p)
+                    } else {
+                        keys.append(p)
+                    }
+                }
+                guard keys.count == 1, let k = keys.first else { return (false, false) }
+                let hasCmd = !mods.isDisjoint(with: ["cmd", "command", "meta", "super", "win"])
+                let hasCtrl = !mods.isDisjoint(with: ["ctrl", "control"])
+                let hasAlt = !mods.isDisjoint(with: ["alt", "option", "opt"])
+                let hasShift = mods.contains("shift")
+                if ["esc", "escape"].contains(k) && mods.isEmpty {
+                    return (true, true)
+                }
+                if ["left", "right", "up", "down", "pageup", "pagedown", "home", "end"].contains(k) && mods.isSubset(of: ["shift"]) {
+                    return (true, false)
+                }
+                if k == "tab" && hasCtrl && !hasCmd && !hasAlt {
+                    return (true, true)
+                }
+                if hasCmd && !hasCtrl && !hasAlt {
+                    if !hasShift {
+                        if ["c", "r", "[", "]", "=", "-", "+", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ","].contains(k) {
+                            return (true, false)
+                        }
+                        if ["f", "l", "k", "t", "n", "o", "w", "space", "tab"].contains(k) {
+                            return (true, true)
+                        }
+                    } else if ["g", "f", "t", "n", "[", "]"].contains(k) {
+                        return (true, true)
+                    }
+                }
+                return (false, false)
+            }
+            let navClass = classifyNavShortcut(combo)
             var focusFailed = false
             var executedCount = 0
             for i in 0..<times where err == nil && !Input.abort {
                 if i > 0 { usleep(25_000) }
-                if let selRef = lastSelectedFocusRef {
-                    let selStillOwned = await onAX {
-                        self.ax.isFocused(nil, expectedRef: selRef, expectPid: expPid, requireExpectedRef: true)
-                    }
-                    if !selStillOwned {
-                        focusFailed = true
-                        err = "keyboard focus left target field before \(combo)"
-                        break
-                    }
-                }
-                if let rejRef = lastRejectedFocusRef {
-                    let rejHit = await onAX { () -> Bool in
-                        guard let cur = self.ax.focusedElement() else { return true }
-                        return CFEqual(rejRef, cur)
-                    }
-                    if rejHit {
-                        focusFailed = true
-                        err = "keyboard focus left target field before \(combo)"
-                        break
-                    }
-                }
-                let isNonMutatingNavKey: (String) -> Bool = { raw in
-                    let ws = CharacterSet(charactersIn: " \t\r\n")
-                    let parts = raw.lowercased().split(separator: "+", omittingEmptySubsequences: false)
-                        .map { String($0).trimmingCharacters(in: ws) }
-                        .filter { !$0.isEmpty }
-                    var mods: Set<String> = []
-                    var keys: [String] = []
-                    for p in parts {
-                        if ["cmd", "command", "meta", "super", "win", "ctrl", "control", "shift", "alt", "option", "opt"].contains(p) {
-                            mods.insert(p)
-                        } else {
-                            keys.append(p)
+                if !navClass.safe {
+                    if let selRef = lastSelectedFocusRef {
+                        let selStillOwned = await onAX {
+                            self.ax.isFocused(nil, expectedRef: selRef, expectPid: expPid, requireExpectedRef: true)
+                        }
+                        if !selStillOwned {
+                            focusFailed = true
+                            err = "keyboard focus left target field before \(combo)"
+                            break
                         }
                     }
-                    guard keys.count == 1, let k = keys.first else { return false }
-                    if ["esc", "escape"].contains(k) { return mods.isEmpty }
-                    if ["left", "right", "up", "down", "pageup", "pagedown", "home", "end"].contains(k) {
-                        return mods.isSubset(of: ["shift"])
+                    if let rejRef = lastRejectedFocusRef {
+                        let rejHit = await onAX { () -> Bool in
+                            guard let cur = self.ax.focusedElement() else { return true }
+                            return CFEqual(rejRef, cur)
+                        }
+                        if rejHit {
+                            focusFailed = true
+                            err = "keyboard focus left target field before \(combo)"
+                            break
+                        }
                     }
-                    if k == "c" && !mods.isDisjoint(with: ["cmd", "command", "meta", "super", "win"]) && mods.isDisjoint(with: ["ctrl", "control", "alt", "option", "opt", "shift"]) {
-                        return true
+                    if lastClickFocusUnverified {
+                        focusFailed = true
+                        err = "keyboard focus left target field before \(combo)"
+                        break
                     }
-                    return false
-                }
-                if !isNonMutatingNavKey(combo) && lastClickFocusUnverified {
-                    focusFailed = true
-                    err = "keyboard focus left target field before \(combo)"
-                    break
                 }
                 if isSubmitKey {
                     if let ef = earlyFocusRef {
@@ -2104,6 +2179,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     clearPendingBase(tok)
                 }
                 await finishSubmitFocus(owner: lastSelectedFocusRef ?? earlyFocusRef)
+            } else if navClass.shiftsFocus && !focusFailed && err == nil {
+                lastSelectedFocusRef = nil
+                lastRejectedFocusRef = nil
+                lastClickFocusUnverified = false
+                clearLastTyped()
             }
             if checkFocus && !focusFailed && err == nil {
                 if let tok = fieldToken(lastTypedTargetRef ?? lastTypedFocusRef) {

@@ -312,6 +312,47 @@ final class AXReader {
         return nil
     }
 
+    func isSameWindow(_ a: AXUIElement, _ b: AXUIElement) -> Bool {
+        var pidA: pid_t = 0
+        var pidB: pid_t = 0
+        AXUIElementGetPid(a, &pidA)
+        AXUIElementGetPid(b, &pidB)
+        if pidA != 0 && pidB != 0 && pidA != pidB { return false }
+        if let wa = attr(a, kAXWindowAttribute), let wb = attr(b, kAXWindowAttribute) {
+            return CFEqual(wa, wb)
+        }
+        return pidA != 0 && pidA == pidB
+    }
+
+    func isToolbarDescendant(_ e: AXUIElement) -> Bool {
+        var cur = e
+        for _ in 0..<6 {
+            let r = str(cur, kAXRoleAttribute)
+            if r == kAXToolbarRole || r == "AXSearchField" { return true }
+            guard let up = attr(cur, kAXParentAttribute) else { break }
+            cur = up as! AXUIElement
+        }
+        return false
+    }
+
+    /// True when clicking a collapsed toolbar search control (such as Finder's toolbar
+    /// search button/field) dynamically expanded and focused a live search text field in
+    /// the same window.
+    func matchesSearchFieldExpansion(_ e: Elem, focused cur: AXUIElement) -> Bool {
+        let curRole = str(cur, kAXRoleAttribute)
+        let curSub = str(cur, kAXSubroleAttribute)
+        let elemIsSearch = (e.role == "AXSearchField" || str(e.ref, kAXSubroleAttribute) == "AXSearchField")
+        let curIsSearch = (curRole == "AXSearchField" || curSub == "AXSearchField")
+        if curIsSearch {
+            guard elemIsSearch || isToolbarDescendant(e.ref) else { return false }
+            return isSameWindow(e.ref, cur)
+        }
+        if elemIsSearch && Self.inputRoles.contains(curRole) {
+            return isSameWindow(e.ref, cur)
+        }
+        return false
+    }
+
     /// The text now in element `id`, or in whatever has the keyboard.
     func text(_ id: Int?) -> String? {
         // A number box (<input type=number>, a stepper) holds a number, not text.
@@ -321,7 +362,13 @@ final class AXReader {
             if let n = v as? NSNumber, CFGetTypeID(v) != CFBooleanGetTypeID() { return n.stringValue }
             return nil
         }
-        if let id, let e = elem(id) { return attr(e.ref, kAXValueAttribute).flatMap(said) }
+        if let id, let e = elem(id) {
+            if let direct = attr(e.ref, kAXValueAttribute).flatMap(said) { return direct }
+            if let f = focusedElement(), matchesSearchFieldExpansion(e, focused: f) {
+                return attr(f, kAXValueAttribute).flatMap(said)
+            }
+            return nil
+        }
         guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
         let app = AXUIElementCreateApplication(front.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.5)
@@ -360,8 +407,11 @@ final class AXReader {
                 let cur = attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
                 return (nil, cur, sec)
             }
-            let val = attr(e.ref, kAXValueAttribute).flatMap(said)
+            var val = attr(e.ref, kAXValueAttribute).flatMap(said)
             let cur = attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+            if val == nil, let cur, matchesSearchFieldExpansion(e, focused: cur) {
+                val = attr(cur, kAXValueAttribute).flatMap(said)
+            }
             return (val, cur, sec)
         }
         guard let f0 = attr(app, kAXFocusedUIElementAttribute) else { return (nil, nil, false) }
@@ -416,6 +466,9 @@ final class AXReader {
                     break
                 }
             }
+            if !matchedParent {
+                matchedParent = matchesSearchFieldExpansion(e, focused: f as! AXUIElement)
+            }
             if !matchedParent { return false }
             // Re-verify foreground PID & focused element after blocking parent-walk IPC.
             guard let front2 = NSWorkspace.shared.frontmostApplication else { return false }
@@ -463,6 +516,9 @@ final class AXReader {
                     matchedParent = true
                     break
                 }
+            }
+            if !matchedParent {
+                matchedParent = matchesSearchFieldExpansion(e, focused: f as! AXUIElement)
             }
             if !matchedParent { return false }
             // Re-verify foreground PID & focused element after blocking parent-walk IPC.

@@ -26,13 +26,17 @@ class Hands:
 
     async def observe(self, screenshot: bool = False, mark: list[float] | None = None, ax_ms: int = 2500,
                       front_only: bool = False, max_width: int = 1280, quality: float = 0.7,
-                      ruler: bool = False) -> dict:
+                      ruler: bool = False, ruler_mode: str = "", som: bool = False) -> dict:
         body: dict = {"screenshot": screenshot, "ax_ms": ax_ms, "front_only": front_only, "max_width": max_width,
                       "quality": quality}
         if mark:
             body["mark"] = mark
-        if ruler:
+        if ruler_mode:
+            body["ruler_mode"] = ruler_mode
+        elif ruler:
             body["ruler"] = True
+        if som:
+            body["som"] = True
         return await self.call("/observe", body)
 
     async def play_audio(self, pcm_f32_b64: str, sample_rate: float = 24000.0, gen: int = 0) -> None:
