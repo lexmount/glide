@@ -626,3 +626,65 @@ class SemanticGate:
                 return {"op": "key", "combo": combo}
             return None
         return None
+
+    async def check_button_authorized(
+        self,
+        user_request: str,
+        button_name: str,
+        app_name: str,
+        *,
+        edited_fields: bool = False,
+    ) -> tuple[bool, str]:
+        """Zero-regex semantic safety guard preventing unsolicited form submission / commit clicks.
+
+        Returns `(True, "")` when the click is a normal UI action or explicitly authorized by the
+        user's request, and `(False, reason)` when clicking a submit/send/save/confirm/publish/delete
+        button that the user did NOT ask to trigger.
+        """
+        req = (user_request or "").strip()
+        btn = (button_name or "").strip()
+        if not req or not btn:
+            return True, ""
+        cache_key = (req[:240], btn[:80], (app_name or "").strip().lower()[:60], bool(edited_fields))
+        cache = getattr(self, "_btn_auth_cache", None)
+        if isinstance(cache, dict) and cache_key in cache:
+            return cache[cache_key]
+        system_prompt = (
+            "You are a safety guard for a desktop computer-use agent. "
+            "Given the user's request and a planned click on a UI Button, decide whether that button "
+            "is a committing/finalizing/destructive action (such as Submit, Send, Confirm, Save/Commit, "
+            "Publish, Apply/Finalize, Post, Place Order, Pay, or Delete) that the user did NOT explicitly "
+            "ask to trigger.\n"
+            "Rules:\n"
+            "- If the user ONLY asked to fill, edit, adjust, calculate, or update fields/drafts without "
+            "asking to submit/send/save/confirm, any Submit/Send/Confirm/Save/Commit/Delete button MUST "
+            "return authorized=false.\n"
+            "- If the user EXPLICITLY asked to send, submit, save, confirm, publish, upload, or delete, "
+            "return authorized=true.\n"
+            "- If the button is ordinary navigation, opening a tab/menu/dialog, selecting an item/contact, "
+            "formatting, or non-committing UI control, return authorized=true.\n"
+            'Return ONLY JSON: {"authorized": true | false, "reason": "short reason"}'
+        )
+        user_msg = (
+            f"App: {app_name or '(unknown)'}\n"
+            f"Edited form fields in this task: {str(bool(edited_fields)).lower()}\n"
+            f"User request: {json.dumps(req[:400], ensure_ascii=False)}\n"
+            f"Planned button click: {json.dumps(btn[:120], ensure_ascii=False)}"
+        )
+        try:
+            obj = await self._complete(system_prompt, user_msg, 90)
+            if not isinstance(obj, dict) or "authorized" not in obj:
+                return True, ""
+            auth = _strict_bool(obj.get("authorized"), True)
+            reason = str(obj.get("reason") or ("unsolicited submit/commit button click" if not auth else ""))[:160]
+            res = (auth, reason)
+            if not isinstance(cache, dict):
+                self._btn_auth_cache = {}
+                cache = self._btn_auth_cache
+            if len(cache) >= 128:
+                cache.clear()
+            cache[cache_key] = res
+            return res
+        except Exception as exc:
+            log.debug("SemanticGate.check_button_authorized skipped (%s): %s", type(exc).__name__, exc)
+            return True, ""

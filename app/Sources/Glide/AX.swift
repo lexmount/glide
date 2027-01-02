@@ -183,6 +183,27 @@ final class AXReader {
         return false
     }
 
+    /// Reads the current AX selected text range (location, length) on `id` or the focused element.
+    func selectedTextRange(_ id: Int?, focusRef: AXUIElement? = nil) -> CFRange? {
+        let target: AXUIElement?
+        if let id {
+            target = elem(id)?.ref
+        } else {
+            target = focusRef ?? focusedElement()
+        }
+        guard let el = target,
+              let raw = attr(el, kAXSelectedTextRangeAttribute),
+              CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var rng = CFRange(location: 0, length: 0)
+        return AXValueGetValue(raw as! AXValue, .cfRange, &rng) ? rng : nil
+    }
+
+    /// True when the currently focused AX element in the frontmost app family is editable.
+    func isFocusedEditable() -> Bool {
+        guard let f = focusedElement() else { return false }
+        return isEditableElement(f)
+    }
+
     /// Verifies whether a coordinate click at `p` landed in a live editable input (including
     /// multi-line rich-text/Electron composers whose inner AXTextArea rect is smaller than the
     /// visible composer container, or focus-less WebAreas where hit-testing reaches AXWebArea).
@@ -201,7 +222,7 @@ final class AXReader {
             return false
         }
         if let pf {
-            if let pfr = frame(pf), pfr.insetBy(dx: -12, dy: -12).contains(p) {
+            if let pfr = frame(pf), pfr.insetBy(dx: -16, dy: -16).contains(p) {
                 return true
             }
             if isEditableElement(pf) {
@@ -218,7 +239,7 @@ final class AXReader {
                     let prole = str(pel, kAXRoleAttribute)
                     if prole == "AXWindow" || prole == "AXApplication" { break }
                     if ["AXGroup", "AXScrollArea", "AXGenericElement", "AXSplitGroup", "AXWebArea"].contains(prole),
-                       let pfr = frame(pel), pfr.contains(p) {
+                       let pfr = frame(pel), pfr.insetBy(dx: -24, dy: -24).contains(p) {
                         let winH = winFrame?.height ?? 1000.0
                         if pfr.height <= min(420.0, winH * 0.55) {
                             return true

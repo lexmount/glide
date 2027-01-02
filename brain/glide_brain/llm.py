@@ -172,7 +172,7 @@ class LLM:
         image: str | None,
         max_tokens: int = 1500,
         effort: str | None = None,
-        late_s: float = 5.5,
+        late_s: float = 7.5,
         before: str | None = None,
         extra_images: list[str] | None = None,
         messages_override: list[dict] | None = None,

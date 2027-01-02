@@ -270,8 +270,12 @@ class ActionExecutorMixin:
                 # Python cannot prove tail characters (including non-whitespace after 400 spaces!)
                 # without native Swift's full-value `verified=True` proof -> fail closed!
                 return "Cannot verify truncated field value without native verification", True
+            strip_zw = ("\u200b" not in want) and ("\ufeff" not in want)
             norm_want = want.replace("\r\n", "\n").replace("\r", "\n")
             norm_now = now.replace("\r\n", "\n").replace("\r", "\n")
+            if strip_zw:
+                norm_now = norm_now.replace("\u200b", "").replace("\ufeff", "")
+                norm_want = norm_want.replace("\u200b", "").replace("\ufeff", "")
             if replace and want == "":
                 if now != "":
                     return f"Field did not clear accurately; field currently contains '{now[:60]}'", True
@@ -330,6 +334,8 @@ class ActionExecutorMixin:
             if not r.get("verified", False):
                 return f"set_value unverified; field currently contains '{str(r.get('value') or '')[:60]}'", True
             return f"Set value; field now contains '{str(r.get('value') or '')[:60]}'", False
+        if op.get("op") in ("click", "press", "double") and r.get("focused_input") is True:
+            return "Focused input field", False
         if before is None:
             if op.get("op") == "paste_image":
                 return "Graphic paste unverified (screen observation unavailable)", True
@@ -702,6 +708,42 @@ class ActionExecutorMixin:
             and (not type_replace)
         )
         is_refocus_enter_type = is_bare_enter_type and (act_op.get("id") is not None)
+        if op["op"] in ("click", "press", "double") and not irreversible and act_op.get("id") is not None:
+            sg_btn = getattr(self, "semantic_gate", None)
+            req_btn = str(getattr(self, "request", "") or "").strip()
+            has_edited_fields = any(
+                str(s).startswith(("Type ", "Set "))
+                for s in (getattr(self, "steps", ()) or ())
+            )
+            obs_elems_btn = ((getattr(self, "obs", None) or {}).get("elements") or ())
+            has_form_inputs = has_edited_fields or any(
+                isinstance(e, dict)
+                and str(e.get("role") or "").strip().lower() in ("textfield", "textarea", "combobox", "axtextfield", "axtextarea", "axcombobox")
+                for e in obs_elems_btn
+            )
+            if has_form_inputs and req_btn and sg_btn is not None and callable(getattr(sg_btn, "check_button_authorized", None)):
+                btn_el = next(
+                    (
+                        e for e in obs_elems_btn
+                        if isinstance(e, dict) and e.get("id") == act_op.get("id")
+                    ),
+                    None,
+                )
+                if isinstance(btn_el, dict):
+                    b_role = str(btn_el.get("role") or "").strip().lower()
+                    b_name = str(btn_el.get("name") or "").strip()
+                    if b_role in ("button", "axbutton", "pushbutton") and b_name:
+                        btn_ok, btn_why = await sg_btn.check_button_authorized(
+                            req_btn,
+                            b_name,
+                            str((getattr(self, "obs", None) or {}).get("app") or ""),
+                            edited_fields=has_edited_fields,
+                        )
+                        if not btn_ok:
+                            ref_msg = f"refused: {btn_why or 'user did not request submitting or finalizing'}"
+                            self.steps.append(f"{label} (failed: {ref_msg})")
+                            self.notes.append(f"{label}: failed, {ref_msg}")
+                            return False, f"failed: {ref_msg}", True
         if op["op"] == "key":
             raw_ck_p = str(act_op.get("combo") or "")
             if has_disallowed_key_whitespace(raw_ck_p):
@@ -1441,7 +1483,7 @@ class ActionExecutorMixin:
             settled = await self._settle(0.08 if self.continuous else 0.12)
         self.faint = False
         after_grid = settled
-        if before and op["op"] in ("click", "press", "double", "right", "scroll"):
+        if before and op["op"] in ("click", "press", "double", "right", "scroll") and r.get("focused_input") is not True:
             pointed = op["op"] != "scroll"
             changed, after_grid = await self._late(before, rect, pointed)
             self.faint = (not changed) and pointed
@@ -2225,7 +2267,7 @@ class ActionExecutorMixin:
                         dist = (px - float(ex)) ** 2 + (py - float(ey)) ** 2
                         if dist < best_dist_c:
                             best_dist_c, best_eid_c, best_role_c = dist, el_id, str(el.get("role") or "")
-                if best_eid_c is not None and best_role_c in ("TextField", "TextArea", "ComboBox", "SearchField", "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"):
+                if best_eid_c is not None and py > 28.0 and best_role_c in ("TextField", "TextArea", "ComboBox", "SearchField", "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"):
                     extra_click["expect_target_id"] = best_eid_c
                     if self.obs.get("obs_gen") is not None:
                         extra_click["expect_obs_gen"] = self.obs["obs_gen"]

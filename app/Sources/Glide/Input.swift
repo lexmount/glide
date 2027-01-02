@@ -876,18 +876,55 @@ enum Input {
                 .replacingOccurrences(of: "*", with: "")
         }
 
-        var predicates: [String] = []
-        if !exts.isEmpty {
-            let parts = exts.map { "kMDItemFSName == '*.\($0)'cd" }
-            predicates.append("(" + parts.joined(separator: " || ") + ")")
-        }
-        if !cleanQuery.isEmpty {
-            let q = escapeMD(cleanQuery)
-            if !q.isEmpty {
-                predicates.append("(kMDItemDisplayName == '*\(q)*'cd || kMDItemFSName == '*\(q)*'cd)")
+        func tokenizeQuery(_ s: String) -> [String] {
+            var toks: [String] = []
+            var cur = ""
+            var prevDigit: Bool? = nil
+            for ch in s {
+                if ch.isWhitespace || ch == "_" || ch == "-" || ch == "." || ch == "/" {
+                    if !cur.isEmpty { toks.append(cur); cur = "" }
+                    prevDigit = nil
+                    continue
+                }
+                let isDig = ch.isASCII && ch.isNumber
+                if let pd = prevDigit, pd != isDig, !cur.isEmpty {
+                    toks.append(cur)
+                    cur = ""
+                }
+                cur.append(ch)
+                prevDigit = isDig
             }
+            if !cur.isEmpty { toks.append(cur) }
+            return toks.filter { !$0.isEmpty }
         }
 
+        func tokenMatchPredicate(_ tok: String) -> String {
+            let q = escapeMD(tok)
+            guard !q.isEmpty else { return "" }
+            var alts = ["kMDItemDisplayName == '*\(q)*'cd", "kMDItemFSName == '*\(q)*'cd"]
+            // Match compact 4-digit month/day tokens (e.g. "1218") against dotted/dashed filenames (e.g. "12.18").
+            if q.count == 4 && q.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                let p1 = String(q.prefix(2))
+                let p2 = String(q.suffix(2))
+                alts.append("(kMDItemFSName == '*\(p1)*'cd && kMDItemFSName == '*\(p2)*'cd)")
+            }
+            return "(" + alts.joined(separator: " || ") + ")"
+        }
+
+        func tokenMatchesFilename(_ lowName: String, _ tok: String) -> Bool {
+            let lt = tok.lowercased()
+            if lowName.contains(lt) { return true }
+            if lt.count == 4 && lt.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                let p1 = String(lt.prefix(2))
+                let p2 = String(lt.suffix(2))
+                if let r1 = lowName.range(of: p1), lowName[r1.upperBound...].contains(p2) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        let extPred: String? = exts.isEmpty ? nil : "(" + exts.map { "kMDItemFSName == '*.\($0)'cd" }.joined(separator: " || ") + ")"
         let skipFragments = [
             "/.git/", "/node_modules/", "/Library/", "/.venv/", "/.Trash/",
             "/__pycache__/", "/.cache/", "/.npm/", "/.cargo/", "/.gradle/",
@@ -896,30 +933,55 @@ enum Input {
             skipFragments.contains(where: { p.contains($0) })
         }
 
-        var foundPaths: [String] = []
-        if !predicates.isEmpty {
+        func runMdfind(_ preds: [String]) -> [String] {
+            guard !preds.isEmpty else { return [] }
             let capRes = runCommandCapture(
                 executable: "/usr/bin/mdfind",
-                arguments: ["-onlyin", scopeDir, predicates.joined(separator: " && ")],
+                arguments: ["-onlyin", scopeDir, preds.joined(separator: " && ")],
                 timeout: 2.5,
                 maxBytes: 512 * 1024
             )
+            var hits: [String] = []
             if capRes.ok || !capRes.data.isEmpty {
                 let out = String(data: capRes.data, encoding: .utf8) ?? ""
                 for line in out.split(separator: "\n") {
                     let s = String(line)
                     if !s.isEmpty && !isNoise(s) {
-                        foundPaths.append(s)
-                        if foundPaths.count >= 400 { break }
+                        hits.append(s)
+                        if hits.count >= 400 { break }
                     }
                 }
             }
+            return hits
+        }
+
+        var predicates: [String] = []
+        if let extPred { predicates.append(extPred) }
+        if !cleanQuery.isEmpty {
+            let q = escapeMD(cleanQuery)
+            if !q.isEmpty {
+                predicates.append("(kMDItemDisplayName == '*\(q)*'cd || kMDItemFSName == '*\(q)*'cd)")
+            }
+        }
+        var foundPaths = runMdfind(predicates)
+
+        // Multi-token fallback when exact contiguous query returns nothing (e.g. mixed script+digits
+        // or reordered date tokens like "report1218" matching "2026.12.18_report.xlsx").
+        let queryTokens = tokenizeQuery(cleanQuery)
+        if foundPaths.isEmpty && !queryTokens.isEmpty && (queryTokens.count > 1 || (queryTokens[0].count == 4 && queryTokens[0].allSatisfy({ $0.isASCII && $0.isNumber }))) {
+            var tokPreds: [String] = []
+            if let extPred { tokPreds.append(extPred) }
+            for tok in queryTokens {
+                let tp = tokenMatchPredicate(tok)
+                if !tp.isEmpty { tokPreds.append(tp) }
+            }
+            foundPaths = runMdfind(tokPreds)
         }
 
         // Bounded local scan fallback when Spotlight returns nothing or no predicate was given.
         if foundPaths.isEmpty {
             let roots: [String] = trimmedDir.isEmpty
-                ? ["Desktop", "Documents", "Downloads"].map { (home as NSString).appendingPathComponent($0) }
+                ? ["Desktop", "Documents", "Downloads", "workspace"].map { (home as NSString).appendingPathComponent($0) }
                 : [scopeDir]
             let qLow = cleanQuery.lowercased()
             var scanned = 0
@@ -927,7 +989,7 @@ enum Input {
                 guard let en = fm.enumerator(atPath: root) else { continue }
                 while let rel = en.nextObject() as? String {
                     scanned += 1
-                    if scanned > 2000 || foundPaths.count >= 200 { break }
+                    if scanned > 3000 || foundPaths.count >= 200 { break }
                     let depth = rel.split(separator: "/").count
                     if depth > 4 { en.skipDescendants(); continue }
                     let full = (root as NSString).appendingPathComponent(rel)
@@ -936,7 +998,7 @@ enum Input {
                     if name.hasPrefix(".") { continue }
                     let lowName = name.lowercased()
                     let extOK = exts.isEmpty || exts.contains(where: { lowName.hasSuffix("." + $0) })
-                    let qOK = qLow.isEmpty || lowName.contains(qLow)
+                    let qOK = qLow.isEmpty || lowName.contains(qLow) || (!queryTokens.isEmpty && queryTokens.allSatisfy { tokenMatchesFilename(lowName, $0) })
                     if extOK && qOK {
                         var isDir: ObjCBool = false
                         if fm.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue {

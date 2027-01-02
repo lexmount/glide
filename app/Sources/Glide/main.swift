@@ -800,6 +800,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return nil
         }
         var err: String? = nil
+        var clickFocusedInput = false
         Input.abort = false
         Input.lastActAt = Date()
         Input.acting = true
@@ -1288,10 +1289,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             clearLastTyped()
                             return ["ok": false, "error": "keyboard focus left target field after \(op)"]
                         }
+                        clickFocusedInput = true
                     } else {
                         lastSelectedFocusRef = verifiedTargetRef
                         lastRejectedFocusRef = nil
                         lastClickFocusUnverified = false
+                        clickFocusedInput = true
                     }
                 } else if id == nil && expectTargetId == nil && op != "right" {
                     let expectAtPoint = b["expect_input_at_point"] as? Bool == true
@@ -1299,10 +1302,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
                         return ["ok": false, "error": "aborted"]
                     }
-                    let postState: (AXUIElement?, Bool) = await onAX {
+                    let postState: (AXUIElement?, Bool, Bool) = await onAX {
                         let f = self.ax.focusedElement()
                         let hit = self.ax.pointHitsFocusedInput(p, focused: f, preClickFocus: preClickFocus)
-                        return (f, hit)
+                        let ed = f.map { self.ax.isEditableElement($0) } ?? false
+                        return (f, hit, ed)
                     }
                     if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
                         return ["ok": false, "error": "aborted"]
@@ -1312,6 +1316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         lastRejectedFocusRef = nil
                         lastClickFocusUnverified = false
                         lastClickWebFallback = (postState.0 == nil)
+                        clickFocusedInput = postState.2 || (postState.0 == nil)
                     } else if expectAtPoint {
                         // Explicit point-typed field click must verify focus landed inside target.
                         lastRejectedFocusRef = postState.0
@@ -1703,39 +1708,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Perform starting-owner verification (explicit or pre-release implicit), secure-field
             // detection, pre-paste readback, and final post-read ownership re-check in a SINGLE
             // atomic AX transaction so focus shifts or value mutations before or during reads cannot redirect edits.
-            let preState: (owned: Bool, focusBefore: AXUIElement?, secure: Bool, beforeText: String?) = await onAX {
+            let preState: (owned: Bool, focusBefore: AXUIElement?, secure: Bool, beforeText: String?, selRange: CFRange?) = await onAX {
                 let fb: AXUIElement? = (id == nil) ? earlyFocusRef : nil
                 if let id {
                     guard let tref = targetRefBefore, let cur = self.ax.elem(id)?.ref, CFEqual(tref, cur) else {
-                        return (false, nil, false, nil)
+                        return (false, nil, false, nil, nil)
                     }
                     guard self.ax.isFocused(id, expectPid: expPidBefore) else {
-                        return (false, nil, false, nil)
+                        return (false, nil, false, nil, nil)
                     }
                 } else if let fb {
                     if self.lastClickFocusUnverified {
-                        return (false, fb, false, nil)
+                        return (false, fb, false, nil, nil)
                     }
                     if let selRef = self.lastSelectedFocusRef, !CFEqual(selRef, fb) {
-                        return (false, fb, false, nil)
+                        return (false, fb, false, nil, nil)
                     }
                     if let rejRef = self.lastRejectedFocusRef, CFEqual(rejRef, fb) {
-                        return (false, fb, false, nil)
+                        return (false, fb, false, nil, nil)
                     }
                     guard self.ax.isFocused(nil, expectedRef: fb, expectPid: expPidBefore, requireExpectedRef: true) else {
-                        return (false, fb, false, nil)
+                        return (false, fb, false, nil, nil)
                     }
                 } else if replace || !want.isEmpty {
                     // Allow focus-less WebView/Electron composers ONLY when a verified web click
                     // immediately preceded this edit and no strict focus/value guard was requested.
                     if self.lastClickWebFallback && !self.lastClickFocusUnverified && expectFocusIdPre == nil && !expectFocusedTypePre && expValPre == nil {
                         if let ep = expPidBefore, let f = NSWorkspace.shared.frontmostApplication, !AXReader.sameAppFamily(f.processIdentifier, ep) {
-                            return (false, nil, false, nil)
+                            return (false, nil, false, nil, nil)
                         }
                     } else {
                         // Implicit edit without a positively captured starting owner MUST fail closed
                         // before any select-all, delete, paste, or keystroke can touch another field.
-                        return (false, nil, false, nil)
+                        return (false, nil, false, nil, nil)
                     }
                 }
                 // Enforce `expect_focus_id` / `expect_focused_type` / `expect_focus_value` guards
@@ -1744,16 +1749,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let effFidPre = expectFocusIdPre ?? id
                     if let efid = effFidPre {
                         guard self.ax.isFocused(efid, expectPid: expPidBefore) else {
-                            return (false, fb, false, nil)
+                            return (false, fb, false, nil, nil)
                         }
                         if let fb, let efRef = self.ax.elem(efid)?.ref, !CFEqual(fb, efRef) {
-                            return (false, fb, false, nil)
+                            return (false, fb, false, nil, nil)
                         }
                     } else if expectFocusedTypePre && fb == nil {
-                        return (false, nil, false, nil)
+                        return (false, nil, false, nil, nil)
                     }
                     if !checkExpectedValue(fb) {
-                        return (false, fb, false, nil)
+                        return (false, fb, false, nil, nil)
                     }
                 }
                 let sec = self.ax.isSecure(id)
@@ -1762,37 +1767,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     || !((b["expect_pending_appends_by_token"] as? [String: String])?.isEmpty ?? true)
                     || !((b["unresolved_tokens"] as? [Int])?.isEmpty ?? true)
                 let btxt: String? = (replace && !sec && !needBeforeForReplace) ? nil : self.ax.text(id)
+                let srng: CFRange? = (!replace && !sec) ? self.ax.selectedTextRange(id, focusRef: fb) : nil
                 if let expVal = expValPre {
                     if let bt = btxt {
                         let normBt = bt.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
                         let normExp = expVal.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
                         if expTruncPre {
                             guard String(normBt.prefix(400)) == normExp, let full = savedFullValPre, normBt == full else {
-                                return (false, fb, sec, nil)
+                                return (false, fb, sec, nil, nil)
                             }
                         } else if normBt != normExp {
-                            return (false, fb, sec, nil)
+                            return (false, fb, sec, nil, nil)
                         }
                     }
                     if !checkExpectedValue(fb) {
-                        return (false, fb, sec, nil)
+                        return (false, fb, sec, nil, nil)
                     }
                 }
                 if let id {
                     guard let tref = targetRefBefore, let cur = self.ax.elem(id)?.ref, CFEqual(tref, cur) else {
-                        return (false, fb, sec, nil)
+                        return (false, fb, sec, nil, nil)
                     }
                     guard self.ax.isFocused(id, expectPid: expPidBefore) else {
-                        return (false, fb, sec, nil)
+                        return (false, fb, sec, nil, nil)
                     }
                 } else if let fb {
                     guard self.ax.isFocused(nil, expectedRef: fb, expectPid: expPidBefore, requireExpectedRef: true) else {
-                        return (false, fb, sec, nil)
+                        return (false, fb, sec, nil, nil)
                     }
                 }
-                return (true, fb, sec, btxt)
+                return (true, fb, sec, btxt, srng)
             }
             let focusBefore: AXUIElement? = preState.focusBefore
+            let selRangeBefore: CFRange? = preState.selRange
             if !preState.owned {
                 clearLastTyped()
                 let liveFocus = await onAX { self.ax.focusedElement() }
@@ -2045,6 +2052,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return String(decoding: out, as: UTF8.self)
             }
             let wantLF = normLF(want)
+            let stripZW = !want.contains("\u{200B}") && !want.contains("\u{FEFF}")
+            let normEditor: (String) -> String = { s in
+                let lf = normLF(s)
+                if !stripZW { return lf }
+                return lf.replacingOccurrences(of: "\u{200B}", with: "").replacingOccurrences(of: "\u{FEFF}", with: "")
+            }
+            let wantComp = normEditor(want)
             var fullVerified = false
             var appendedAtEnd = false
             let curFieldTok = fieldToken(targetRefBefore ?? verifiedFocus ?? focusBefore)
@@ -2055,7 +2069,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Require positive starting-owner identity (explicit element or captured pre-edit focus)
             // before any post-paste text readback can establish verification.
             if let cur = now, replace || !want.isEmpty, (id != nil || focusBefore != nil) {
-                let curLF = normLF(cur)
+                let curComp = normEditor(cur)
                 if secure {
                     // Genuine AXSecureTextField NEVER exposes plaintext: require causal proof that
                     // stale content was cleared to empty (or started empty) BEFORE mask length grew!
@@ -2071,25 +2085,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         fullVerified = !cur.isEmpty && allMask && cur != prev && cur.count == prev.count + want.count
                     }
                 } else if replace {
-                    fullVerified = curLF == wantLF
+                    fullVerified = curComp == wantComp
                 } else if let prev = beforeText {
-                    // Append mode: fail closed when pre-paste AX value is unavailable; require exact
-                    // insertion reconstruction (removing one occurrence of `wantLF` from `curLF` yields
-                    // `prevLF`) for every readable nonsecure field so an earlier match never masks a bad paste.
-                    let prevLF = normLF(prev)
+                    // Append / selection-replace mode: fail closed when pre-paste AX value is unavailable;
+                    // verify exact insertion into `prev`, OR exact replacement of the captured
+                    // pre-edit selection range (e.g. after `cmd+a` or partial text selection).
+                    let prevComp = normEditor(prev)
                     var inserted = false
-                    if curLF != prevLF && curLF.count == prevLF.count + wantLF.count {
-                        var search = curLF.startIndex
-                        while let r = curLF.range(of: wantLF, range: search..<curLF.endIndex) {
-                            if String(curLF[..<r.lowerBound]) + String(curLF[r.upperBound...]) == prevLF {
+                    if curComp != prevComp && curComp.count == prevComp.count + wantComp.count {
+                        var search = curComp.startIndex
+                        while let r = curComp.range(of: wantComp, range: search..<curComp.endIndex) {
+                            if String(curComp[..<r.lowerBound]) + String(curComp[r.upperBound...]) == prevComp {
                                 inserted = true
                                 break
                             }
-                            search = curLF.index(after: r.lowerBound)
+                            search = curComp.index(after: r.lowerBound)
+                        }
+                    }
+                    if !inserted, let sr = selRangeBefore, sr.length > 0 {
+                        let prevU16 = Array(prev.utf16)
+                        if sr.location == 0 && sr.length >= prevU16.count {
+                            inserted = (curComp == wantComp)
+                        } else if sr.location >= 0 && sr.location + sr.length <= prevU16.count {
+                            let pfx = String(decoding: prevU16[0..<sr.location], as: UTF16.self)
+                            let sfx = String(decoding: prevU16[(sr.location + sr.length)...], as: UTF16.self)
+                            let expectedSel = normEditor(pfx) + wantComp + normEditor(sfx)
+                            inserted = (curComp == expectedSel)
                         }
                     }
                     fullVerified = inserted
-                    appendedAtEnd = inserted && (curLF == prevLF + wantLF)
+                    appendedAtEnd = inserted && (curComp == prevComp + wantComp)
                 }
             }
             let expCompMap = b["expect_composed_by_token"] as? [String: String]
@@ -2441,9 +2466,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         }
                     }
                     if lastClickFocusUnverified {
-                        focusFailed = true
-                        err = "keyboard focus left target field before \(combo)"
-                        break
+                        // Allow explicit user-directed clipboard paste (`cmd+v`) into a live editable
+                        // input of the expected app family when no strict focus/value lock is active;
+                        // submissions (`return`) and other edits remain fail-closed.
+                        let isCmdPaste = !isSubmitKey && !checkFocus && lastSelectedFocusRef == nil && {
+                            let p = combo.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
+                            return p.count == 2 && p.contains("v") && (p.contains("cmd") || p.contains("command"))
+                        }()
+                        let pasteAllowedNow: Bool = isCmdPaste ? await onAX {
+                            if let expPid, let f = NSWorkspace.shared.frontmostApplication, !AXReader.sameAppFamily(f.processIdentifier, expPid) {
+                                return false
+                            }
+                            return self.ax.isFocusedEditable()
+                        } : false
+                        if !pasteAllowedNow {
+                            focusFailed = true
+                            err = "keyboard focus left target field before \(combo)"
+                            break
+                        }
                     }
                 }
                 if isSubmitKey {
@@ -2748,7 +2788,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if err == nil && (Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen)) {
             return ["ok": false, "error": "aborted"]
         }
-        return err == nil ? ["ok": true] : ["ok": false, "error": err!]
+        if err == nil {
+            var okOut: [String: Any] = ["ok": true]
+            if clickFocusedInput { okOut["focused_input"] = true }
+            return okOut
+        }
+        return ["ok": false, "error": err!]
     }
 
     // MARK: menu
