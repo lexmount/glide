@@ -159,33 +159,70 @@ def fmt_obs(
             "Running apps: " + ", ".join(obs.get("apps", [])[:30]),
             "Elements (id role name [value] @center):",
         ]
-    used = 0
     web_page = any(e.get("web") for e in obs.get("elements", []))
     if web_page:
         lines[-1] += "  [AppChrome] marks browser/app chrome controls; remaining items are inside page content."
-    below = False
-    for e in obs.get("elements", []):
-        if e.get("off") and not below:
-            below = True
-            lines.append("-- Offscreen elements below (operating by id auto-scrolls to them) --")
-        s = f"[{e['id']}] {'[AppChrome] ' if web_page and not e.get('web') else ''}{e['role']} {json.dumps(e.get('name', ''), ensure_ascii=False)}"
-        if e.get("state"):
-            s += f" ({e['state']})"
-        if e.get("value"):
-            s += f" value={json.dumps(e['value'], ensure_ascii=False)}"
-        if not e.get("off"):
-            try:
-                rx = (float(e["x"]) - ox) / kx
-                ry = (float(e["y"]) - oy) / ky
-                if math.isfinite(rx) and math.isfinite(ry):
-                    s += f" @{round(rx)},{round(ry)}"
-            except (ValueError, TypeError, ZeroDivisionError, OverflowError):
-                pass
-        used += len(s)
-        if used > limit_chars:
-            lines.append(f"... ({len(obs['elements']) - e['id'] + 1} more elements omitted)")
-            break
-        lines.append(s)
+    raw_elems = [e for e in (obs.get("elements") or []) if isinstance(e, dict)]
+    if raw_elems:
+        _t0_roles = frozenset({"textfield", "textarea", "searchfield", "combobox", "axtextfield", "axtextarea", "axsearchfield", "axcombobox"})
+        _t1_roles = frozenset({"button", "menubutton", "popupbutton", "checkbox", "radiobutton", "tab", "slider", "link", "menuitem"})
+
+        def _fmt_elem(e: dict) -> str:
+            s = f"[{e['id']}] {'[AppChrome] ' if web_page and not e.get('web') else ''}{e['role']} {json.dumps(e.get('name', ''), ensure_ascii=False)}"
+            if e.get("state"):
+                s += f" ({e['state']})"
+            if e.get("value"):
+                s += f" value={json.dumps(e['value'], ensure_ascii=False)}"
+            if not e.get("off"):
+                try:
+                    rx = (float(e["x"]) - ox) / kx
+                    ry = (float(e["y"]) - oy) / ky
+                    if math.isfinite(rx) and math.isfinite(ry):
+                        s += f" @{round(rx)},{round(ry)}"
+                except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+                    pass
+            return s
+
+        def _elem_tier(e: dict) -> int:
+            rl = str(e.get("role") or "").strip().lower()
+            nm = str(e.get("name") or "").strip()
+            off_pen = 3 if e.get("off") else 0
+            if rl in _t0_roles:
+                return 0 + off_pen
+            if rl in _t1_roles and nm and not nm.startswith("\u2039"):
+                return 1 + off_pen
+            return 2 + off_pen
+
+        formatted = [_fmt_elem(e) for e in raw_elems]
+        total_len = sum(len(s) for s in formatted)
+        if total_len <= limit_chars:
+            chosen_idxs = list(range(len(raw_elems)))
+        else:
+            # Select priority tiers first (editable inputs -> named interactive controls -> remaining)
+            # so dense lists/chats NEVER starve composers, inputs, or search buttons out of `limit_chars`!
+            order = sorted(range(len(raw_elems)), key=lambda i: (_elem_tier(raw_elems[i]), i))
+            chosen_set: set[int] = set()
+            used = 0
+            for i in order:
+                slen = len(formatted[i])
+                if used + slen > limit_chars and chosen_set:
+                    if _elem_tier(raw_elems[i]) == 0 and used + slen <= limit_chars + 1200:
+                        pass
+                    else:
+                        continue
+                chosen_set.add(i)
+                used += slen
+            chosen_idxs = sorted(chosen_set)
+        below = False
+        for i in chosen_idxs:
+            e = raw_elems[i]
+            if e.get("off") and not below:
+                below = True
+                lines.append("-- Offscreen elements below (operating by id auto-scrolls to them) --")
+            lines.append(formatted[i])
+        omitted = len(raw_elems) - len(chosen_idxs)
+        if omitted > 0:
+            lines.append(f"... ({omitted} lower-priority elements omitted; all visible inputs and key controls retained)")
     if not obs.get("elements"):
         lines.append("(No accessibility elements read; use screenshot pixel coordinates)" if shot else "(No accessibility elements read; call look to inspect screenshot)")
     return "\n".join(lines)

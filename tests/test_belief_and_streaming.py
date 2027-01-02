@@ -3065,6 +3065,17 @@ class TestBeliefAndStreaming(unittest.TestCase):
             self.assertTrue(f2._is_short_routable_typed("scroll down"))
             self.assertFalse(f2._is_short_routable_typed("Update the right form title using the weekly book name from the left window and keep quotes."))
 
+            # 7) Interactive-first fmt_obs retains high-ID TextArea & named Buttons even past 180 StaticText rows
+            dense_elems = [
+                {"id": i, "role": "StaticText", "name": f"Chat preview line {i} with lengthy status text", "x": 200, "y": 40 + i * 3, "w": 240, "h": 14}
+                for i in range(1, 181)
+            ]
+            dense_elems.append({"id": 181, "role": "TextArea", "name": "", "value": "draft", "x": 900, "y": 860, "w": 600, "h": 30})
+            dense_elems.append({"id": 182, "role": "Button", "name": "Search (Cmd+K)", "x": 120, "y": 140, "w": 150, "h": 28})
+            dense_txt = agent.fmt_obs({"app": "ChatApp", "window": "Main", "elements": dense_elems}, limit_chars=2500)
+            self.assertIn("[181] TextArea", dense_txt)
+            self.assertIn("[182] Button", dense_txt)
+
             await f.browser_cdp.close()
             await f2.browser_cdp.close()
 

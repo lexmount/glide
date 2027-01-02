@@ -242,6 +242,7 @@ enum Shot {
             "AXComboBox", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
             "AXMenuButton", "AXMenuItem", "AXTab", "AXSlider", "AXDisclosureTriangle",
         ]
+        let inputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
         let gc = NSGraphicsContext(cgContext: ctx, flipped: false)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = gc
@@ -250,17 +251,28 @@ enum Shot {
         let webBorder = CGColor(red: 0.14, green: 0.72, blue: 0.96, alpha: 0.55)
         let appBorder = CGColor(red: 0.96, green: 0.65, blue: 0.14, alpha: 0.55)
         let pillBg = CGColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.88)
+        // Prioritize editable inputs first, then named interactive controls, then unnamed icons
+        // so dense chat/web apps never exhaust the badge budget before reaching composers or search bars.
+        let prioritized: [(Int, Elem)] = elements.enumerated().sorted { a, b in
+            func tier(_ el: Elem) -> Int {
+                if inputRoles.contains(el.role) { return 0 }
+                if interactiveRoles.contains(el.role) && !el.name.isEmpty && !el.name.hasPrefix("‹") { return 1 }
+                return 2
+            }
+            let ta = tier(a.element), tb = tier(b.element)
+            return ta != tb ? ta < tb : a.offset < b.offset
+        }
         var placedPills: [CGRect] = []
         var tagged = 0
-        for (idx, e) in elements.enumerated() {
-            if tagged >= 90 { break }
+        for (idx, e) in prioritized {
+            if tagged >= 65 { break }
             if e.off { continue }
             guard interactiveRoles.contains(e.role) || e.canPress else { continue }
             let bx = (e.frame.minX - origin.x) / ptPerPx
             let by = (e.frame.minY - origin.y) / ptPerPx
             let bw = e.frame.width / ptPerPx
             let bh = e.frame.height / ptPerPx
-            if bw < 8 || bh < 8 { continue }
+            if bw < 10 || bh < 10 { continue }
             if bw > Double(w) * 0.65 && bh > Double(h) * 0.65 { continue }
             if bx + bw < 4 || by + bh < 4 || bx > Double(w) - 4 || by > Double(h) - 4 { continue }
 

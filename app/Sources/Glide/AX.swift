@@ -535,7 +535,7 @@ final class AXReader {
             }
             let wtitle = Self.clip((w[kCGWindowName as String] as? String ?? ""), 80)
             if Self.sameAppFamily(wpid, excludingPid) {
-                if wtitle.isEmpty || wtitle == clippedFront { continue }
+                if wtitle.isEmpty || wtitle == clippedFront || clippedFront.hasPrefix(wtitle + " - ") || wtitle.hasPrefix(clippedFront + " - ") { continue }
             }
             let dedupKey = "\(owner)|\(wtitle)"
             if seenApps.contains(dedupKey) { continue }
