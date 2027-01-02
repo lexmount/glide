@@ -274,6 +274,14 @@ class ActionExecutorMixin:
             norm_want = want.replace("\r\n", "\n").replace("\r", "\n")
             norm_now = now.replace("\r\n", "\n").replace("\r", "\n")
             if strip_zw:
+                if not norm_want.endswith("\n") and ("\u200b" in norm_now or "\ufeff" in norm_now):
+                    changed_zw = True
+                    while changed_zw:
+                        changed_zw = False
+                        for suf in ("\n\u200b", "\n\ufeff", "\u200b\n", "\ufeff\n", "\u200b", "\ufeff"):
+                            if norm_now.endswith(suf):
+                                norm_now = norm_now[: -len(suf)]
+                                changed_zw = True
                 norm_now = norm_now.replace("\u200b", "").replace("\ufeff", "")
                 norm_want = norm_want.replace("\u200b", "").replace("\ufeff", "")
             if replace and want == "":

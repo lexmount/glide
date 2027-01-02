@@ -2052,9 +2052,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return String(decoding: out, as: UTF8.self)
             }
             let stripZW = !want.contains("\u{200B}") && !want.contains("\u{FEFF}")
+            let wantEndsNL = normLF(want).hasSuffix("\n")
             let normEditor: (String) -> String = { s in
-                let lf = normLF(s)
+                var lf = normLF(s)
                 if !stripZW { return lf }
+                if !wantEndsNL && (lf.contains("\u{200B}") || lf.contains("\u{FEFF}")) {
+                    // Rich-text editors (ProseMirror/Slate/Lexical) append empty sentinel paragraphs
+                    // like "\u200b\n\u200b\n\u200b"; strip only sentinel-terminated blank lines.
+                    var changed = true
+                    while changed {
+                        changed = false
+                        for suf in ["\n\u{200B}", "\n\u{FEFF}", "\u{200B}\n", "\u{FEFF}\n", "\u{200B}", "\u{FEFF}"] {
+                            if lf.hasSuffix(suf) {
+                                lf.removeLast(suf.count)
+                                changed = true
+                            }
+                        }
+                    }
+                }
                 return lf.replacingOccurrences(of: "\u{200B}", with: "").replacingOccurrences(of: "\u{FEFF}", with: "")
             }
             let wantComp = normEditor(want)
