@@ -869,7 +869,7 @@ class CaptionFront(RealtimeFront):
     def _is_recent_self_echo(self, text: str) -> bool:
         if not self.last_said or self.asked:
             return False
-        if not self.speaking and (time.perf_counter() - getattr(self, "last_said_at", 0.0)) > 8.0:
+        if not self.speaking and (time.perf_counter() - getattr(self, "last_said_at", 0.0)) > 4.0:
             return False
         return is_echo(text, self.last_said)
 

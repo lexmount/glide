@@ -2465,20 +2465,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         }
                     }
                     if lastClickFocusUnverified {
-                        // Allow explicit user-directed clipboard paste (`cmd+v`) into a live editable
-                        // input of the expected app family when no strict focus/value lock is active;
-                        // submissions (`return`) and other edits remain fail-closed.
-                        let isCmdPaste = !isSubmitKey && !checkFocus && lastSelectedFocusRef == nil && {
+                        // Allow explicit non-submit editing shortcuts (cmd+a/c/v/x/z, backspace/delete, arrows)
+                        // into a live editable input of the expected app family when no strict focus/value lock
+                        // is active; submissions (`return`/`enter`) remain strictly fail-closed.
+                        let isEditableKey = !isSubmitKey && !checkFocus && lastSelectedFocusRef == nil && {
                             let p = combo.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
-                            return p.count == 2 && p.contains("v") && (p.contains("cmd") || p.contains("command"))
+                            if p.count == 2 && (p.contains("cmd") || p.contains("command")) {
+                                return p.contains("v") || p.contains("a") || p.contains("c") || p.contains("x") || p.contains("z")
+                            }
+                            if p.count == 1 {
+                                return ["backspace", "delete", "forwarddelete", "left", "right", "up", "down", "home", "end"].contains(p[0])
+                            }
+                            return false
                         }()
-                        let pasteAllowedNow: Bool = isCmdPaste ? await onAX {
+                        let editAllowedNow: Bool = isEditableKey ? await onAX {
                             if let expPid, let f = NSWorkspace.shared.frontmostApplication, !AXReader.sameAppFamily(f.processIdentifier, expPid) {
                                 return false
                             }
                             return self.ax.isFocusedEditable()
                         } : false
-                        if !pasteAllowedNow {
+                        if !editAllowedNow {
                             focusFailed = true
                             err = "keyboard focus left target field before \(combo)"
                             break

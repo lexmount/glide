@@ -222,8 +222,18 @@ final class AXReader {
             return false
         }
         if let pf {
-            if let pfr = frame(pf), pfr.insetBy(dx: -16, dy: -16).contains(p) {
-                return true
+            if let pfr = frame(pf) {
+                if pfr.insetBy(dx: -16, dy: -16).contains(p) {
+                    return true
+                }
+                // Multi-line rich-text composers often expose a 1-line AXTextArea rect at the top
+                // of a taller visible composer area; clicking within that composer column while
+                // the editable AXTextArea owns keyboard focus still targets that composer.
+                if isEditableElement(pf),
+                   p.x >= pfr.minX - 24 && p.x <= pfr.maxX + 24,
+                   p.y >= pfr.minY - 24 && p.y <= pfr.maxY + 140 {
+                    return true
+                }
             }
             if isEditableElement(pf) {
                 // Focus explicitly transitioned into a newly focused editable element inside this window.
@@ -750,15 +760,27 @@ final class AXReader {
             return CFEqual(f2, f)
         }
         if let expectedRef {
-            guard CFEqual(cur, expectedRef) else { return false }
+            var matchedExp = CFEqual(cur, expectedRef)
+            if !matchedExp {
+                var upCur = cur
+                for _ in 0..<5 {
+                    guard let up = attr(upCur, kAXParentAttribute) else { break }
+                    upCur = up as! AXUIElement
+                    if CFEqual(upCur, expectedRef) {
+                        matchedExp = true
+                        break
+                    }
+                }
+            }
+            guard matchedExp else { return false }
         }
-        guard isEditableElement(cur) else { return false }
+        guard isEditableElement(cur) || (expectedRef != nil && isEditableElement(expectedRef!)) else { return false }
         // Re-verify foreground PID & focused element AFTER blocking role IPC so focus/app
         // switches occurring during the IPC window can never pass with stale ownership!
         guard let front2 = NSWorkspace.shared.frontmostApplication else { return false }
         if let expectPid, !Self.sameAppFamily(front2.processIdentifier, expectPid) { return false }
         guard let cur2 = focusedElement() else { return false }
-        if let expectedRef { return CFEqual(cur2, expectedRef) }
+        if expectedRef != nil { return CFEqual(cur2, f) }
         return CFEqual(cur2, cur) && !requireExpectedRef
     }
 
@@ -790,7 +812,16 @@ final class AXReader {
             guard let f2 = focusedElement(timeout: 0.2) else { return false }
             return CFEqual(f2, f)
         }
-        if let expectedRef { return CFEqual(cur, expectedRef) }
+        if let expectedRef {
+            if CFEqual(cur, expectedRef) { return true }
+            var upCur = cur
+            for _ in 0..<5 {
+                guard let up = attr(upCur, kAXParentAttribute) else { break }
+                upCur = up as! AXUIElement
+                if CFEqual(upCur, expectedRef) { return true }
+            }
+            return false
+        }
         return !requireExpectedRef
     }
 
