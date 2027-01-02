@@ -1244,10 +1244,21 @@ class Agent:
                                     record_scoped_target(sub_scope[0], sub_scope[1], last_type_target, verified_target_by_pid, verified_target_by_app)
                         elif not r.get("ok"):
                             err_s = str(r.get("error") or "typing did not complete safely; refocus before pressing Enter")
+                            err_low_a = err_s.lower()
                             focus_only_fail = (
-                                "keyboard focus left" in err_s.lower()
+                                "keyboard focus left" in err_low_a
                                 and isinstance(r.get("value"), str)
                             )
+                            pre_mutation_reject = (
+                                not r.get("pasted")
+                                and not r.get("uncertain_execution")
+                                and not isinstance(r.get("value"), str)
+                                and err_low_a.startswith((
+                                    "refused:", "stale:", "keyboard focus left",
+                                    "keyboard focus did not land", "no element", "aborted",
+                                ))
+                            )
+                            prev_unv_a = isinstance(last_type_target, dict) and bool(last_type_target.get("unverified"))
                             last_type_target = {
                                 "id": act_op.get("id"),
                                 "pid": sub_scope[0],
@@ -1255,7 +1266,7 @@ class Agent:
                                 "field_token": r.get("field_token") if isinstance(r.get("field_token"), int) else sub_ftok_a,
                                 "el_meta": sub_el_meta_a,
                                 "focus_lost": True,
-                                "unverified": not focus_only_fail,
+                                "unverified": (prev_unv_a if pre_mutation_reject else (not focus_only_fail)),
                                 "value": r.get("value") if focus_only_fail else None,
                                 "truncated": bool(r.get("truncated")) if focus_only_fail else False,
                                 "secure": bool(r.get("secure")),

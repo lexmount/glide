@@ -28,7 +28,10 @@ enum Shot {
     static func displayRaw(maxWidth: Int = 1280) async throws -> Captured {
         let content = try await shareable(false)
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let frontWin = content.windows.first { $0.owningApplication?.processID == frontPid && $0.isOnScreen && $0.frame.width > 100 }
+        let frontWin = content.windows.first { w in
+            guard let fp = frontPid, let wp = w.owningApplication?.processID else { return false }
+            return AXReader.sameAppFamily(fp, wp) && w.isOnScreen && w.frame.width > 100
+        }
         let center = frontWin.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
         guard let disp = content.displays.first(where: { d in center.map { d.frame.contains($0) } ?? false }) ?? content.displays.first
         else { throw NSError(domain: "glide", code: 3) }
@@ -79,7 +82,10 @@ enum Shot {
     static func frontRaw(maxWidth: Int, showCursor: Bool = true) async throws -> Captured {
         let content = try await shareable(true)
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let wins = content.windows.filter { $0.owningApplication?.processID == pid && $0.isOnScreen && $0.frame.width > 40 && $0.frame.height > 30 }
+        let wins = content.windows.filter { w in
+            guard let fp = pid, let wp = w.owningApplication?.processID else { return false }
+            return AXReader.sameAppFamily(fp, wp) && w.isOnScreen && w.frame.width > 40 && w.frame.height > 30
+        }
         guard let main = wins.first(where: { $0.windowLayer == 0 && $0.frame.width > 200 }) ?? wins.first,
               let disp = content.displays.first(where: { $0.frame.contains(CGPoint(x: main.frame.midX, y: main.frame.midY)) })
         else { return try await displayRaw(maxWidth: maxWidth) }
@@ -175,7 +181,10 @@ enum Shot {
     static func grid(cols: Int, rect: CGRect?) async throws -> [String: Any] {
         let content = try await shareable(false)
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let frontWin = content.windows.first { $0.owningApplication?.processID == frontPid && $0.isOnScreen && $0.frame.width > 100 }
+        let frontWin = content.windows.first { w in
+            guard let fp = frontPid, let wp = w.owningApplication?.processID else { return false }
+            return AXReader.sameAppFamily(fp, wp) && w.isOnScreen && w.frame.width > 100
+        }
         let at = rect.map { CGPoint(x: $0.midX, y: $0.midY) } ?? frontWin.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
         let bestGridDisp: SCDisplay? = rect.flatMap { r in
             let best = content.displays.max(by: {

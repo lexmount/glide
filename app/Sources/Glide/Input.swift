@@ -402,7 +402,7 @@ enum Input {
         let fastPidOk: () -> Bool = {
             guard expectPid != 0 else { return true }
             guard let f = NSWorkspace.shared.frontmostApplication else { return false }
-            return Int(f.processIdentifier) == expectPid || f.processIdentifier == getpid()
+            return AXReader.sameAppFamily(f.processIdentifier, pid_t(expectPid)) || f.processIdentifier == getpid()
         }
         let preMainKey: () -> String? = {
             if abortedNow() { return "aborted" }
@@ -521,7 +521,7 @@ enum Input {
                 return "aborted"
             }
             guard let f = f0,
-                  Int(f.processIdentifier) == expectPid || f.processIdentifier == getpid() else {
+                  AXReader.sameAppFamily(f.processIdentifier, pid_t(expectPid)) || f.processIdentifier == getpid() else {
                 let name = f0?.localizedName ?? "unknown app"
                 pasteLock.unlock()
                 return "refused: focus changed to \(name) before paste"
@@ -570,7 +570,7 @@ enum Input {
                 let frontApp = NSWorkspace.shared.frontmostApplication
                 if isAborted() { return "aborted" }
                 guard let f = frontApp,
-                      Int(f.processIdentifier) == expectPid || f.processIdentifier == getpid() else {
+                      AXReader.sameAppFamily(f.processIdentifier, pid_t(expectPid)) || f.processIdentifier == getpid() else {
                     return "refused: focus changed before paste"
                 }
             }
@@ -829,7 +829,7 @@ enum Input {
 
     static func isFront(_ pid: pid_t, within s: Double) -> Bool {
         for _ in 0..<Int(s * 40) {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return true }
+            if let f = NSWorkspace.shared.frontmostApplication, AXReader.sameAppFamily(f.processIdentifier, pid) { return true }
             usleep(25_000)
         }
         return false
@@ -837,9 +837,9 @@ enum Input {
 
     static func waitFront(_ pid: pid_t, name: String = "app") -> String? {
         for _ in 0..<140 {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+            if let f = NSWorkspace.shared.frontmostApplication, AXReader.sameAppFamily(f.processIdentifier, pid) {
                 usleep(80_000)
-                if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                if let f2 = NSWorkspace.shared.frontmostApplication, AXReader.sameAppFamily(f2.processIdentifier, pid) {
                     return nil
                 }
             }

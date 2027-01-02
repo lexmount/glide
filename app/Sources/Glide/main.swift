@@ -594,6 +594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastSelectedFocusRef = nil
             lastRejectedFocusRef = nil
             lastClickFocusUnverified = false
+            lastClickWebFallback = false
             Input.abort = true
             Input.release()
             _ = Input.hold([])
@@ -607,6 +608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastSelectedFocusRef = nil
             lastRejectedFocusRef = nil
             lastClickFocusUnverified = false
+            lastClickWebFallback = false
             Input.abort = true
             Input.release()
             _ = Input.hold([])
@@ -617,6 +619,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastSelectedFocusRef = nil
             lastRejectedFocusRef = nil
             lastClickFocusUnverified = false
+            lastClickWebFallback = false
             lastTypedValueByToken.removeAll()
             pendingBaseByToken.removeAll()
             pendingBaseExpByToken.removeAll()
@@ -641,6 +644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastSelectedFocusRef: AXUIElement? = nil
     private var lastRejectedFocusRef: AXUIElement? = nil
     private var lastClickFocusUnverified = false
+    private var lastClickWebFallback = false
     private var lastTypedMissingIdentity = false
     private var fieldTokens: [(Int, AXUIElement)] = []
     private var nextFieldToken = 1
@@ -871,7 +875,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // to the front since, number 53 is something else entirely (focusing it
         // would even pull the old app back). Ask for a fresh look instead.
         if id != nil, ["press", "click", "double", "right", "type", "set_value", "scroll"].contains(op),
-           let f = front, ax.lastPid != 0, f.processIdentifier != ax.lastPid, f.processIdentifier != getpid() {
+           let f = front, ax.lastPid != 0, !AXReader.sameAppFamily(f.processIdentifier, ax.lastPid), f.processIdentifier != getpid() {
             if ["press", "click", "double"].contains(op) {
                 await markFailedInitialSelection()
             }
@@ -955,7 +959,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Keys and typing go to the app the task is working in, never to one that
         // came forward by itself (a stray switch, a window that popped up).
         if ["type", "key", "paste_image", "set_value"].contains(op) || op == "hold" && !((b["keys"] as? [String])?.isEmpty ?? true), let want = expectPidParsed, want != 0, let f = front,
-           f.processIdentifier != want, f.processIdentifier != getpid() {
+           !AXReader.sameAppFamily(f.processIdentifier, want), f.processIdentifier != getpid() {
             let wanted = NSRunningApplication(processIdentifier: want)?.localizedName ?? "the app you were working in"
             return ["ok": false, "error": "refused: \(f.localizedName ?? "another app") is in front, not \(wanted); open_app the app you mean to type in first"]
         }
@@ -970,6 +974,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     lastSelectedFocusRef = nil
                     lastRejectedFocusRef = nil
                     lastClickFocusUnverified = false
+                    lastClickWebFallback = false
                     clearLastTyped()
                 }
                 return ["ok": true, "pid": opened.pid, "app": opened.app]
@@ -1035,6 +1040,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 lastSelectedFocusRef = nil
                 lastRejectedFocusRef = nil
                 lastClickFocusUnverified = false
+                lastClickWebFallback = false
                 clearLastTyped()
                 return ["ok": true, "path": res.path, "pid": res.pid, "app": res.app]
             }
@@ -1293,60 +1299,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
                         return ["ok": false, "error": "aborted"]
                     }
-                    let postState: (AXUIElement?, CGRect?) = await onAX {
-                        guard let f = self.ax.focusedElement() else { return (nil, nil) }
-                        return (f, self.ax.frame(f))
+                    let postState: (AXUIElement?, Bool) = await onAX {
+                        let f = self.ax.focusedElement()
+                        let hit = self.ax.pointHitsFocusedInput(p, focused: f, preClickFocus: preClickFocus)
+                        return (f, hit)
                     }
                     if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
                         return ["ok": false, "error": "aborted"]
                     }
-                    if let pf = postState.0, let pfr = postState.1, pfr.contains(p) {
-                        lastSelectedFocusRef = pf
+                    if postState.1 {
+                        lastSelectedFocusRef = postState.0
                         lastRejectedFocusRef = nil
                         lastClickFocusUnverified = false
+                        lastClickWebFallback = (postState.0 == nil)
                     } else if expectAtPoint {
                         // Explicit point-typed field click must verify focus landed inside target.
                         lastRejectedFocusRef = postState.0
                         lastSelectedFocusRef = nil
                         lastClickFocusUnverified = true
+                        lastClickWebFallback = false
                         clearLastTyped()
                         return ["ok": false, "error": "keyboard focus did not land at clicked field"]
                     } else {
-                        // General coordinate click whose post-click focused frame does NOT contain `p`:
-                        // NEVER assign an unrelated off-point focused element as `lastSelectedFocusRef`,
-                        // and NEVER clear focus locks on a generic AXGroup or non-input background miss!
-                        // Only clear when focus is nil (Electron/WebView with no AX focus element) AND
-                        // the AX hit-test at `p` explicitly lands inside a web/text input role whose bounds contain `p`.
-                        let hitEditableWebContainer: Bool = await onAX {
-                            guard postState.0 == nil && preClickFocus == nil else { return false }
-                            guard let f = NSWorkspace.shared.frontmostApplication else { return false }
-                            let app = AXUIElementCreateApplication(f.processIdentifier)
-                            guard let win = self.ax.attr(app, kAXFocusedWindowAttribute) ?? self.ax.attr(app, kAXMainWindowAttribute),
-                                  let wf = self.ax.frame(win as! AXUIElement),
-                                  wf.insetBy(dx: -4, dy: -4).contains(p) else { return false }
-                            var hit: AXUIElement?
-                            if AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &hit) == .success, let h = hit {
-                                let role = self.ax.str(h, kAXRoleAttribute)
-                                if ["AXWebArea", "AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"].contains(role) {
-                                    return self.ax.frame(h)?.contains(p) ?? false
-                                }
-                            }
-                            return false
-                        }
-                        if hitEditableWebContainer {
-                            lastSelectedFocusRef = nil
-                            lastRejectedFocusRef = nil
-                            lastClickFocusUnverified = false
-                        } else {
-                            lastSelectedFocusRef = nil
-                            lastRejectedFocusRef = postState.0 ?? preClickFocus
-                            lastClickFocusUnverified = true
-                        }
+                        lastSelectedFocusRef = nil
+                        lastRejectedFocusRef = postState.0 ?? preClickFocus
+                        lastClickFocusUnverified = true
+                        lastClickWebFallback = false
                     }
                 } else {
                     lastSelectedFocusRef = nil
                     lastRejectedFocusRef = nil
                     lastClickFocusUnverified = false
+                    lastClickWebFallback = false
                 }
             } else {
                 if op != "right" { await markFailedInitialSelection() }
@@ -1596,27 +1580,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
             } else if let p = pt() {
+                let preTypeFocus = await onAX { self.ax.focusedElement() }
                 let covered = await MainActor.run { overlay.covers(p) }
                 if covered { await MainActor.run { overlay.setVisible(false) } }
                 Input.click(p)
                 if covered { await MainActor.run { overlay.setVisible(true) } }
-                usleep(40_000)
-                let landed: (AXUIElement?, Bool) = await onAX {
-                    guard let f = self.ax.focusedElement() else { return (nil, false) }
-                    guard let fr = self.ax.frame(f) else { return (f, false) }
-                    return (f, fr.contains(p))
+                usleep(45_000)
+                var landed: (AXUIElement?, Bool) = await onAX {
+                    let f = self.ax.focusedElement()
+                    return (f, self.ax.pointHitsFocusedInput(p, focused: f, preClickFocus: preTypeFocus))
                 }
-                guard let landedRef = landed.0, landed.1 else {
+                if !landed.1 {
+                    usleep(45_000)
+                    landed = await onAX {
+                        let f = self.ax.focusedElement()
+                        return (f, self.ax.pointHitsFocusedInput(p, focused: f, preClickFocus: preTypeFocus))
+                    }
+                }
+                guard landed.1 else {
                     clearLastTyped()
                     lastSelectedFocusRef = nil
                     lastRejectedFocusRef = landed.0
                     lastClickFocusUnverified = true
+                    lastClickWebFallback = false
                     return ["ok": false, "error": "keyboard focus did not land at click point before typing", "secure": false]
                 }
-                earlyFocusRef = landedRef
+                earlyFocusRef = landed.0
                 lastSelectedFocusRef = nil
                 lastRejectedFocusRef = nil
                 lastClickFocusUnverified = false
+                lastClickWebFallback = (landed.0 == nil)
             }
             if Input.abort { return ["ok": false, "error": "aborted"] }
             // Refocused Enter-only type (`id != nil && !replace && want.isEmpty && enter`): verify
@@ -1733,9 +1726,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         return (false, fb, false, nil)
                     }
                 } else if replace || !want.isEmpty {
-                    // Implicit edit without a positively captured starting owner MUST fail closed
-                    // before any select-all, delete, paste, or keystroke can touch another field.
-                    return (false, nil, false, nil)
+                    // Allow focus-less WebView/Electron composers ONLY when a verified web click
+                    // immediately preceded this edit and no strict focus/value guard was requested.
+                    if self.lastClickWebFallback && !self.lastClickFocusUnverified && expectFocusIdPre == nil && !expectFocusedTypePre && expValPre == nil {
+                        if let ep = expPidBefore, let f = NSWorkspace.shared.frontmostApplication, !AXReader.sameAppFamily(f.processIdentifier, ep) {
+                            return (false, nil, false, nil)
+                        }
+                    } else {
+                        // Implicit edit without a positively captured starting owner MUST fail closed
+                        // before any select-all, delete, paste, or keystroke can touch another field.
+                        return (false, nil, false, nil)
+                    }
                 }
                 // Enforce `expect_focus_id` / `expect_focused_type` / `expect_focus_value` guards
                 // on ALL type requests (including newline-only submissions like `text: "\n"`).
@@ -1805,9 +1806,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let tok = fieldToken(tokRef) { fail["field_token"] = tok }
                 return fail
             }
+            let webFallbackActive = (id == nil && focusBefore == nil && lastClickWebFallback)
             lastSelectedFocusRef = nil
             lastRejectedFocusRef = nil
             lastClickFocusUnverified = false
+            lastClickWebFallback = false
             let secureBefore = preState.secure
             let beforeText: String? = preState.beforeText
             let checkOwnership: () -> Bool = {
@@ -1818,9 +1821,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if let id {
                         guard let tref = targetRefBefore, let cur = self.ax.elem(id)?.ref, CFEqual(tref, cur) else { return false }
                         guard self.ax.isFocused(id, expectPid: expPidBefore) else { return false }
-                    } else {
-                        guard let fb = focusBefore else { return false }
+                    } else if let fb = focusBefore {
                         guard self.ax.isFocused(nil, expectedRef: fb, expectPid: expPidBefore, requireExpectedRef: true) else { return false }
+                    } else if webFallbackActive {
+                        if let ep = expPidBefore, let f = NSWorkspace.shared.frontmostApplication, !AXReader.sameAppFamily(f.processIdentifier, ep) { return false }
+                    } else {
+                        return false
                     }
                     if expValPre != nil && !replace {
                         guard checkExpectedValue(focusBefore) else { return false }
@@ -1837,9 +1843,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if let id {
                         guard let tref = targetRefBefore, let cur = self.ax.elem(id)?.ref, CFEqual(tref, cur) else { return false }
                         guard self.ax.isFocusedFast(id, expectPid: expPidBefore) else { return false }
-                    } else {
-                        guard let fb = focusBefore else { return false }
+                    } else if let fb = focusBefore {
                         guard self.ax.isFocusedFast(nil, expectedRef: fb, expectPid: expPidBefore, requireExpectedRef: true) else { return false }
+                    } else if webFallbackActive {
+                        if let ep = expPidBefore, let f = NSWorkspace.shared.frontmostApplication, !AXReader.sameAppFamily(f.processIdentifier, ep) { return false }
+                    } else {
+                        return false
                     }
                     if expValPre != nil && !replace {
                         guard checkExpectedValue(focusBefore) else { return false }
@@ -2440,7 +2449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if isSubmitKey {
                     if let ef = earlyFocusRef {
                         let earlyStillOwned = await onAX { () -> Bool in
-                            if let expPid, let f = NSWorkspace.shared.frontmostApplication, f.processIdentifier != expPid { return false }
+                            if let expPid, let f = NSWorkspace.shared.frontmostApplication, !AXReader.sameAppFamily(f.processIdentifier, expPid) { return false }
                             guard let cur = self.ax.focusedElement() else { return false }
                             return CFEqual(ef, cur)
                         }
@@ -2713,6 +2722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 lastSelectedFocusRef = nil
                 lastRejectedFocusRef = nil
                 lastClickFocusUnverified = false
+                lastClickWebFallback = false
             }
         default:
             err = "unknown op \(op)"

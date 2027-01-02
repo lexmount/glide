@@ -568,7 +568,7 @@ Actions (prefer high-leverage native/OS tools and element ids when available; ot
 {"type": "click", "id": 3} or {"type": "click", "x": 0, "y": 0} (optional "double": true, "right": true)
 {"type": "type", "id": 3, "text": "...", "replace": true, "enter": false} (id focuses field, or x,y; omit if already focused. replace clears first; "keystrokes": true only for pure ASCII where paste is ignored)
 {"type": "set_value", "id": 3, "value": "..."} (direct OS accessibility value write for editable controls; omit id for focused field)
-{"type": "key", "combo": "right", "times": 3} (shortcut or single key; use cmd+w to close current tab/window, never cmd+q unless asked)
+{"type": "key", "combo": "cmd+v", "times": 1} (modifier shortcut like "cmd+v", "cmd+a", "cmd+k", "cmd+w", or single key like "return", "right"; never cmd+q unless asked)
 {"type": "scroll", "id": 3, "dy": -5} (or x,y for region; negative scrolls down, 5 ~ half screen, -200 to bottom)
 {"type": "drag", "path": [[x, y], [x, y]]} (press at first point, drag smoothly through path, release at last point; use for moving board pieces, sliders, or drag-and-drop)
 {"type": "draw", "strokes": [{"ellipse": [cx, cy, rx, ry], "arc": [start_deg, end_deg]}, {"points": [[x, y], ...], "closed": false}]} (ONLY for freehand ink strokes on a drawing canvas after selecting a pen/brush tool — NEVER use draw to move game pieces or drag UI; up to 24 strokes per call)

@@ -1172,11 +1172,24 @@ class ActionExecutorMixin:
             elif not r.get("ok"):
                 # A rejected inline Enter or failed type MUST retain a fail-closed guard so a
                 # subsequent bare Return retry without refocusing can never submit another field.
+                # However, a clean pre-mutation rejection (focus/refusal/stale before any paste)
+                # MUST NOT fabricate an unverified clipboard-paste lock that blocks future fresh types!
                 err_s = str(r.get("error") or "typing did not complete safely; refocus before pressing Enter")
+                err_low_f = err_s.lower()
                 focus_only_fail = (
-                    "keyboard focus left" in err_s.lower()
+                    "keyboard focus left" in err_low_f
                     and isinstance(r.get("value"), str)
                 )
+                pre_mutation_reject = (
+                    not r.get("pasted")
+                    and not r.get("uncertain_execution")
+                    and not isinstance(r.get("value"), str)
+                    and err_low_f.startswith((
+                        "refused:", "stale:", "keyboard focus left",
+                        "keyboard focus did not land", "no element", "aborted",
+                    ))
+                )
+                prev_unv_lock = isinstance(last_target, dict) and bool(last_target.get("unverified"))
                 eff_pid_f = eff_active_pid
                 self._last_type_target = {
                     "id": act_op.get("id"),
@@ -1184,7 +1197,7 @@ class ActionExecutorMixin:
                     "app": eff_active_app,
                     "field_token": r.get("field_token") if isinstance(r.get("field_token"), int) else None,
                     "focus_lost": True,
-                    "unverified": not focus_only_fail,
+                    "unverified": (prev_unv_lock if pre_mutation_reject else (not focus_only_fail)),
                     "value": r.get("value") if focus_only_fail else None,
                     "truncated": bool(r.get("truncated")) if focus_only_fail else False,
                     "secure": bool(r.get("secure")),
@@ -1841,9 +1854,9 @@ class ActionExecutorMixin:
                 txt = str(r.get("text") or "")
                 note = f"Clipboard ({r.get('length', len(txt))} chars):\n{txt[:2500]}" if txt else "Clipboard is empty"
             elif sub in ("copy_file", "file"):
-                note = f"Copied file to clipboard: {r.get('path')}; focus target chat/app and press cmd+v to attach/paste directly"
+                note = f"Copied file to clipboard: {r.get('path')}; focus target chat/app and send {{\"type\": \"key\", \"combo\": \"cmd+v\"}} to paste directly"
             else:
-                note = f"Copied {r.get('length', 0)} chars to clipboard; press cmd+v to paste"
+                note = f"Copied {r.get('length', 0)} chars to clipboard; send {{\"type\": \"key\", \"combo\": \"cmd+v\"}} to paste"
             self.steps.append(label)
             self.notes.append(f"{label}: {note}")
             return label, note, False

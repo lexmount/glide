@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 
 /// One element the planner can act on, numbered per observation.
 struct Elem {
@@ -37,11 +38,230 @@ final class AXReader {
     private var primed = Set<pid_t>()
 
     static let inputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
+    static let nonTextValuedRoles: Set<String> = ["AXSlider", "AXScrollBar", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXIncrementor", "AXProgressIndicator", "AXSplitter"]
     static let keepRoles: Set<String> = [
         "AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
         "AXMenuButton", "AXComboBox", "AXLink", "AXMenuItem", "AXSlider", "AXDisclosureTriangle",
         "AXCell", "AXRow", "AXStaticText", "AXImage", "AXHeading", "AXTab", "AXSearchField",
     ]
+
+    /// Direct parent PID via BSD proc info (returns 0 on failure).
+    static func parentPid(of pid: pid_t) -> pid_t {
+        guard pid > 1 else { return 0 }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard n == size else { return 0 }
+        return pid_t(info.pbi_ppid)
+    }
+
+    /// Executable path for a PID via `proc_pidpath`.
+    static func executablePath(for pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard len > 0 else { return nil }
+        return String(cString: buf)
+    }
+
+    /// Outermost `.app` bundle path enclosing a process (e.g. `/Applications/App.app` for
+    /// both a main binary and nested `Contents/Frameworks/.../Helper.app` subprocesses).
+    static func outerAppBundlePath(for pid: pid_t) -> String? {
+        guard let path = executablePath(for: pid) else { return nil }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+        var acc = ""
+        for part in parts {
+            acc += "/" + part
+            if part.lowercased().hasSuffix(".app") {
+                return acc
+            }
+        }
+        return nil
+    }
+
+    /// True when `pid` is an auxiliary/helper/XPC subprocess rather than a regular top-level GUI app.
+    static func isHelperProcess(_ pid: pid_t) -> Bool {
+        if let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy != .regular {
+            return true
+        }
+        if let path = executablePath(for: pid) {
+            if path.contains("/Contents/Frameworks/") || path.contains("/Contents/Helpers/") || path.contains("/Contents/XPCServices/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Resolves a helper/renderer/XPC subprocess back to its enclosing regular host application PID.
+    static func hostAppPid(for pid: pid_t) -> pid_t {
+        guard pid > 1 else { return pid }
+        guard isHelperProcess(pid) else { return pid }
+        var cur = pid
+        for _ in 0..<5 {
+            let ppid = parentPid(of: cur)
+            guard ppid > 1 else { break }
+            if let parentApp = NSRunningApplication(processIdentifier: ppid), parentApp.activationPolicy == .regular {
+                return ppid
+            }
+            cur = ppid
+        }
+        if let root = outerAppBundlePath(for: pid) {
+            for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+                if outerAppBundlePath(for: app.processIdentifier) == root {
+                    return app.processIdentifier
+                }
+            }
+        }
+        return pid
+    }
+
+    /// True when two PIDs belong to the same macOS application family (exact PID match, or
+    /// one is an auxiliary/helper subprocess of the other within the same app bundle/process tree).
+    /// Two independent `.regular` top-level instances remain isolated (`false`).
+    static func sameAppFamily(_ pidA: pid_t, _ pidB: pid_t) -> Bool {
+        if pidA == pidB { return true }
+        guard pidA > 0, pidB > 0 else { return false }
+        let aHelper = isHelperProcess(pidA)
+        let bHelper = isHelperProcess(pidB)
+        if !aHelper && !bHelper { return false }
+        var cur = pidA
+        for _ in 0..<5 {
+            let ppid = parentPid(of: cur)
+            guard ppid > 1 else { break }
+            if ppid == pidB { return true }
+            cur = ppid
+        }
+        cur = pidB
+        for _ in 0..<5 {
+            let ppid = parentPid(of: cur)
+            guard ppid > 1 else { break }
+            if ppid == pidA { return true }
+            cur = ppid
+        }
+        if let rootA = outerAppBundlePath(for: pidA), let rootB = outerAppBundlePath(for: pidB), rootA == rootB {
+            return true
+        }
+        if let bA = NSRunningApplication(processIdentifier: pidA)?.bundleIdentifier, !bA.isEmpty,
+           let bB = NSRunningApplication(processIdentifier: pidB)?.bundleIdentifier, !bB.isEmpty {
+            if bA == bB || bA.hasPrefix(bB + ".") || bB.hasPrefix(bA + ".") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns the frontmost application's AX element plus its host app's AX element when the
+    /// frontmost process is a multi-process helper whose AX tree lives in the parent GUI app.
+    private func frontAXApps(timeout: Float = 0.5) -> [(pid: pid_t, app: AXUIElement)] {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return [] }
+        let fpid = front.processIdentifier
+        let fApp = AXUIElementCreateApplication(fpid)
+        AXUIElementSetMessagingTimeout(fApp, timeout)
+        var list: [(pid: pid_t, app: AXUIElement)] = [(fpid, fApp)]
+        let host = Self.hostAppPid(for: fpid)
+        if host > 0 && host != fpid {
+            let hApp = AXUIElementCreateApplication(host)
+            AXUIElementSetMessagingTimeout(hApp, timeout)
+            list.append((host, hApp))
+        }
+        return list
+    }
+
+    /// True when an AX element is an editable text input (native input role, search subrole,
+    /// AXEditable, or contenteditable web/group container with settable text value).
+    func isEditableElement(_ e: AXUIElement) -> Bool {
+        let role = str(e, kAXRoleAttribute)
+        if Self.inputRoles.contains(role) { return true }
+        if str(e, kAXSubroleAttribute) == "AXSearchField" { return true }
+        if (attr(e, "AXEditable") as? Bool) == true { return true }
+        if !Self.nonTextValuedRoles.contains(role) && ["AXGroup", "AXWebArea", "AXGenericElement", "AXStaticText"].contains(role) {
+            var settable = DarwinBoolean(false)
+            if AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Verifies whether a coordinate click at `p` landed in a live editable input (including
+    /// multi-line rich-text/Electron composers whose inner AXTextArea rect is smaller than the
+    /// visible composer container, or focus-less WebAreas where hit-testing reaches AXWebArea).
+    func pointHitsFocusedInput(_ p: CGPoint, focused pf: AXUIElement?, preClickFocus: AXUIElement?) -> Bool {
+        let apps = frontAXApps()
+        guard !apps.isEmpty else { return false }
+        var winFrame: CGRect? = nil
+        for (_, axApp) in apps {
+            if let w = attr(axApp, kAXFocusedWindowAttribute) ?? attr(axApp, kAXMainWindowAttribute),
+               let wf = frame(w as! AXUIElement), wf.width > 10, wf.height > 10 {
+                winFrame = wf
+                break
+            }
+        }
+        if let wf = winFrame, !wf.insetBy(dx: -8, dy: -8).contains(p) {
+            return false
+        }
+        if let pf {
+            if let pfr = frame(pf), pfr.insetBy(dx: -12, dy: -12).contains(p) {
+                return true
+            }
+            if isEditableElement(pf) {
+                // Focus explicitly transitioned into a newly focused editable element inside this window.
+                if preClickFocus == nil || !CFEqual(preClickFocus!, pf) {
+                    return true
+                }
+                // Rich-text/Electron composers often expose a 1-line AXTextArea inside a larger
+                // composer AXGroup/AXScrollArea: accept clicks inside a compact composer container.
+                var cur = pf
+                for _ in 0..<5 {
+                    guard let par = attr(cur, kAXParentAttribute) else { break }
+                    let pel = par as! AXUIElement
+                    let prole = str(pel, kAXRoleAttribute)
+                    if prole == "AXWindow" || prole == "AXApplication" { break }
+                    if ["AXGroup", "AXScrollArea", "AXGenericElement", "AXSplitGroup", "AXWebArea"].contains(prole),
+                       let pfr = frame(pel), pfr.contains(p) {
+                        let winH = winFrame?.height ?? 1000.0
+                        if pfr.height <= min(420.0, winH * 0.55) {
+                            return true
+                        }
+                    }
+                    cur = pel
+                }
+                // Also accept when AX hit-testing at `p` lands inside `pf` or shares an ancestor
+                // composer container (<= 420px tall) with `pf`.
+                for (_, axApp) in apps {
+                    var hit: AXUIElement?
+                    if AXUIElementCopyElementAtPosition(axApp, Float(p.x), Float(p.y), &hit) == .success, var h = hit {
+                        for _ in 0..<6 {
+                            if CFEqual(h, pf) { return true }
+                            guard let up = attr(h, kAXParentAttribute) else { break }
+                            h = up as! AXUIElement
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        // No AX focus element exposed (pure canvas/WebView/Electron without AXFocusedUIElement):
+        // walk up from AX hit-test at `p` to check if the click landed inside an AXWebArea or input role.
+        guard preClickFocus == nil else { return false }
+        for (_, axApp) in apps {
+            var hit: AXUIElement?
+            if AXUIElementCopyElementAtPosition(axApp, Float(p.x), Float(p.y), &hit) == .success, var h = hit {
+                for _ in 0..<8 {
+                    let role = str(h, kAXRoleAttribute)
+                    if ["AXWebArea", "AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"].contains(role) {
+                        if frame(h)?.contains(p) ?? true {
+                            return true
+                        }
+                    }
+                    if role == "AXWindow" || role == "AXApplication" { break }
+                    guard let up = attr(h, kAXParentAttribute) else { break }
+                    h = up as! AXUIElement
+                }
+            }
+        }
+        return false
+    }
 
     func attr(_ e: AXUIElement, _ a: String) -> CFTypeRef? {
         var v: CFTypeRef?
@@ -128,19 +348,37 @@ final class AXReader {
             lastPid = 0
             return ["error": "no frontmost app"]
         }
-        let pid = front.processIdentifier
-        lastPid = pid
-        let app = AXUIElementCreateApplication(pid)
+        var pid = front.processIdentifier
+        var app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
         prime(pid)
         var root: AXUIElement = app
         var title = ""
         var winFrame: CGRect? = nil
+        var reportApp = front
         if let w = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute) {
             root = w as! AXUIElement
             title = str(root, kAXTitleAttribute)
             winFrame = frame(root)
+        } else {
+            let host = Self.hostAppPid(for: pid)
+            if host > 0 && host != pid {
+                let hApp = AXUIElementCreateApplication(host)
+                AXUIElementSetMessagingTimeout(hApp, 0.5)
+                prime(host)
+                if let hw = attr(hApp, kAXFocusedWindowAttribute) ?? attr(hApp, kAXMainWindowAttribute) {
+                    pid = host
+                    app = hApp
+                    root = hw as! AXUIElement
+                    title = str(root, kAXTitleAttribute)
+                    winFrame = frame(root)
+                    if let hRunning = NSRunningApplication(processIdentifier: host) {
+                        reportApp = hRunning
+                    }
+                }
+            }
         }
+        lastPid = pid
         var out: [Elem] = []
         var visited = 0
         let t0 = Date()
@@ -228,7 +466,7 @@ final class AXReader {
         if snapshots.count > 8 { snapshots.removeFirst(snapshots.count - 8) }
         let ms = Int(Date().timeIntervalSince(t0) * 1000)
         return [
-            "app": front.localizedName ?? "", "bundle": front.bundleIdentifier ?? "", "window": title, "pid": Int(pid),
+            "app": reportApp.localizedName ?? "", "bundle": reportApp.bundleIdentifier ?? "", "window": title, "pid": Int(pid),
             "obs_gen": generation,
             "elements": out.enumerated().map { $0.element.json($0.offset + 1) },
             "read_ms": ms, "visited": visited,
@@ -336,12 +574,8 @@ final class AXReader {
         if let id, let e = elem(id) {
             return attr(e.ref, kAXValueAttribute).flatMap(said)
         }
-        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
-        let app = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(app, 0.5)
-        guard let f = attr(app, kAXFocusedUIElementAttribute) else { return nil }
-        let e = f as! AXUIElement
-        guard Self.inputRoles.contains(str(e, kAXRoleAttribute)) else { return nil }
+        guard let e = focusedElement() else { return nil }
+        guard isEditableElement(e) else { return nil }
         return attr(e, kAXValueAttribute).flatMap(said)
     }
 
@@ -355,37 +589,30 @@ final class AXReader {
             if let n = v as? NSNumber, CFGetTypeID(v) != CFBooleanGetTypeID() { return n.stringValue }
             return nil
         }
-        guard let front = NSWorkspace.shared.frontmostApplication else {
+        guard NSWorkspace.shared.frontmostApplication != nil else {
             if let id, let e = elem(id) {
                 if let expectedRef, !CFEqual(e.ref, expectedRef) { return (nil, nil, str(e.ref, kAXSubroleAttribute) == "AXSecureTextField") }
                 return (attr(e.ref, kAXValueAttribute).flatMap(said), nil, str(e.ref, kAXSubroleAttribute) == "AXSecureTextField")
             }
             return (nil, nil, false)
         }
-        let app = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(app, 0.5)
         if let id {
             guard let e = elem(id) else {
-                let cur = attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
-                return (nil, cur, false)
+                return (nil, focusedElement(), false)
             }
             let sec = str(e.ref, kAXSubroleAttribute) == "AXSecureTextField"
             if let expectedRef, !CFEqual(e.ref, expectedRef) {
-                let cur = attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
-                return (nil, cur, sec)
+                return (nil, focusedElement(), sec)
             }
             let val = attr(e.ref, kAXValueAttribute).flatMap(said)
-            let cur = attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
-            return (val, cur, sec)
+            return (val, focusedElement(), sec)
         }
-        guard let f0 = attr(app, kAXFocusedUIElementAttribute) else { return (nil, nil, false) }
-        let e0 = f0 as! AXUIElement
+        guard let e0 = focusedElement() else { return (nil, nil, false) }
         let sec = str(e0, kAXSubroleAttribute) == "AXSecureTextField"
         if let expectedRef, !CFEqual(e0, expectedRef) { return (nil, e0, sec) }
-        guard Self.inputRoles.contains(str(e0, kAXRoleAttribute)) else { return (nil, e0, sec) }
+        guard isEditableElement(e0) else { return (nil, e0, sec) }
         let val = attr(e0, kAXValueAttribute).flatMap(said)
-        guard let f1 = attr(app, kAXFocusedUIElementAttribute) else { return (val, nil, sec) }
-        let e1 = f1 as! AXUIElement
+        guard let e1 = focusedElement() else { return (val, nil, sec) }
         guard CFEqual(e0, e1) else { return (val, nil, sec) }
         return (val, e1, sec)
     }
@@ -393,33 +620,31 @@ final class AXReader {
     /// True only when element `id` (or the focused input) is a native secure password field.
     func isSecure(_ id: Int?) -> Bool {
         if let id, let e = elem(id) { return str(e.ref, kAXSubroleAttribute) == "AXSecureTextField" }
-        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
-        let app = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(app, 0.5)
-        guard let f = attr(app, kAXFocusedUIElementAttribute) else { return false }
-        return str(f as! AXUIElement, kAXSubroleAttribute) == "AXSecureTextField"
+        guard let f = focusedElement() else { return false }
+        return str(f, kAXSubroleAttribute) == "AXSecureTextField"
     }
 
-    /// The AX element that currently owns keyboard focus in the frontmost application.
-    func focusedElement() -> AXUIElement? {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
-        let app = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(app, 0.5)
-        return attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+    /// The AX element that currently owns keyboard focus in the frontmost application
+    /// (falling back to the host app when the frontmost process is a multi-process helper).
+    func focusedElement(timeout: Float = 0.5) -> AXUIElement? {
+        for (_, axApp) in frontAXApps(timeout: timeout) {
+            if let f = attr(axApp, kAXFocusedUIElementAttribute) {
+                return (f as! AXUIElement)
+            }
+        }
+        return nil
     }
 
-    /// True only when the expected process and target element `id` (or previously verified
+    /// True only when the expected process family and target element `id` (or previously verified
     /// focused input `expectedRef`) still own keyboard focus right before Return.
     func isFocused(_ id: Int?, expectedRef: AXUIElement? = nil, expectPid: pid_t? = nil, requireExpectedRef: Bool = false) -> Bool {
         guard let front = NSWorkspace.shared.frontmostApplication else { return false }
-        if let expectPid, front.processIdentifier != expectPid { return false }
-        let app = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(app, 0.5)
-        guard let f = attr(app, kAXFocusedUIElementAttribute) else { return false }
-        var cur = f as! AXUIElement
+        if let expectPid, !Self.sameAppFamily(front.processIdentifier, expectPid) { return false }
+        guard let f = focusedElement() else { return false }
+        var cur = f
         if let id {
             guard let e = elem(id) else { return false }
-            if lastPid != 0 && front.processIdentifier != lastPid { return false }
+            if lastPid != 0 && !Self.sameAppFamily(front.processIdentifier, lastPid) { return false }
             if CFEqual(cur, e.ref) { return true }
             var matchedParent = false
             for _ in 0..<5 {
@@ -433,25 +658,20 @@ final class AXReader {
             if !matchedParent { return false }
             // Re-verify foreground PID & focused element after blocking parent-walk IPC.
             guard let front2 = NSWorkspace.shared.frontmostApplication else { return false }
-            if let expectPid, front2.processIdentifier != expectPid { return false }
-            if lastPid != 0 && front2.processIdentifier != lastPid { return false }
-            let app2 = AXUIElementCreateApplication(front2.processIdentifier)
-            AXUIElementSetMessagingTimeout(app2, 0.5)
-            guard let f2 = attr(app2, kAXFocusedUIElementAttribute) else { return false }
-            return CFEqual(f2 as! AXUIElement, f as! AXUIElement)
+            if let expectPid, !Self.sameAppFamily(front2.processIdentifier, expectPid) { return false }
+            if lastPid != 0 && !Self.sameAppFamily(front2.processIdentifier, lastPid) { return false }
+            guard let f2 = focusedElement() else { return false }
+            return CFEqual(f2, f)
         }
         if let expectedRef {
             guard CFEqual(cur, expectedRef) else { return false }
         }
-        guard Self.inputRoles.contains(str(cur, kAXRoleAttribute)) else { return false }
+        guard isEditableElement(cur) else { return false }
         // Re-verify foreground PID & focused element AFTER blocking role IPC so focus/app
         // switches occurring during the IPC window can never pass with stale ownership!
         guard let front2 = NSWorkspace.shared.frontmostApplication else { return false }
-        if let expectPid, front2.processIdentifier != expectPid { return false }
-        let app2 = AXUIElementCreateApplication(front2.processIdentifier)
-        AXUIElementSetMessagingTimeout(app2, 0.5)
-        guard let f2 = attr(app2, kAXFocusedUIElementAttribute) else { return false }
-        let cur2 = f2 as! AXUIElement
+        if let expectPid, !Self.sameAppFamily(front2.processIdentifier, expectPid) { return false }
+        guard let cur2 = focusedElement() else { return false }
         if let expectedRef { return CFEqual(cur2, expectedRef) }
         return CFEqual(cur2, cur) && !requireExpectedRef
     }
@@ -460,14 +680,12 @@ final class AXReader {
     /// immediately after clipboard checks right before V-down.
     func isFocusedFast(_ id: Int?, expectedRef: AXUIElement? = nil, expectPid: pid_t? = nil, requireExpectedRef: Bool = false) -> Bool {
         guard let front = NSWorkspace.shared.frontmostApplication else { return false }
-        if let expectPid, front.processIdentifier != expectPid { return false }
-        let app = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(app, 0.2)
-        guard let f = attr(app, kAXFocusedUIElementAttribute) else { return false }
-        var cur = f as! AXUIElement
+        if let expectPid, !Self.sameAppFamily(front.processIdentifier, expectPid) { return false }
+        guard let f = focusedElement(timeout: 0.2) else { return false }
+        var cur = f
         if let id {
             guard let e = elem(id) else { return false }
-            if lastPid != 0 && front.processIdentifier != lastPid { return false }
+            if lastPid != 0 && !Self.sameAppFamily(front.processIdentifier, lastPid) { return false }
             if CFEqual(cur, e.ref) { return true }
             var matchedParent = false
             for _ in 0..<5 {
@@ -481,12 +699,10 @@ final class AXReader {
             if !matchedParent { return false }
             // Re-verify foreground PID & focused element after blocking parent-walk IPC.
             guard let front2 = NSWorkspace.shared.frontmostApplication else { return false }
-            if let expectPid, front2.processIdentifier != expectPid { return false }
-            if lastPid != 0 && front2.processIdentifier != lastPid { return false }
-            let app2 = AXUIElementCreateApplication(front2.processIdentifier)
-            AXUIElementSetMessagingTimeout(app2, 0.2)
-            guard let f2 = attr(app2, kAXFocusedUIElementAttribute) else { return false }
-            return CFEqual(f2 as! AXUIElement, f as! AXUIElement)
+            if let expectPid, !Self.sameAppFamily(front2.processIdentifier, expectPid) { return false }
+            if lastPid != 0 && !Self.sameAppFamily(front2.processIdentifier, lastPid) { return false }
+            guard let f2 = focusedElement(timeout: 0.2) else { return false }
+            return CFEqual(f2, f)
         }
         if let expectedRef { return CFEqual(cur, expectedRef) }
         return !requireExpectedRef
@@ -527,10 +743,12 @@ final class AXReader {
 
     /// Middle of the front window: where to scroll when nothing is named.
     func windowCenter() -> CGPoint? {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
-        let app = AXUIElementCreateApplication(front.processIdentifier)
-        guard let w = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute), let f = frame(w as! AXUIElement) else { return nil }
-        return CGPoint(x: f.midX, y: f.midY)
+        for (_, app) in frontAXApps() {
+            if let w = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute), let f = frame(w as! AXUIElement) {
+                return CGPoint(x: f.midX, y: f.midY)
+            }
+        }
+        return nil
     }
 
     func center(_ id: Int) -> CGPoint? { elem(id).map { uncovered($0.frame) ?? CGPoint(x: $0.frame.midX, y: $0.frame.midY) } }
@@ -544,9 +762,9 @@ final class AXReader {
         for w in CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [] {
             guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, let layer = w[kCGWindowLayer as String] as? Int,
                   let r = (w[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }) else { continue }
-            if pid == lastPid && layer == 0 { break }  // the app's own window: the rest is behind it
+            if Self.sameAppFamily(pid, lastPid) && layer == 0 { break }  // the app's own window: the rest is behind it
             // Screen-sized layers (the Dock's, drawing overlays) let clicks through.
-            if pid == lastPid || pid == getpid() || (w[kCGWindowAlpha as String] as? Double ?? 1) < 0.05
+            if Self.sameAppFamily(pid, lastPid) || pid == getpid() || (w[kCGWindowAlpha as String] as? Double ?? 1) < 0.05
                 || screens.contains(where: { r.width >= $0.width * 0.95 && r.height >= $0.height * 0.9 }) { continue }
             above.append(r)
         }
@@ -589,7 +807,7 @@ final class AXReader {
         if isAborted?() == true || Input.abort {
             return (false, nil, false, "aborted")
         }
-        if let expectPid, let f = NSWorkspace.shared.frontmostApplication, f.processIdentifier != expectPid {
+        if let expectPid, let f = NSWorkspace.shared.frontmostApplication, !Self.sameAppFamily(f.processIdentifier, expectPid) {
             return (false, nil, false, "frontmost app changed before set_value")
         }
         let target: AXUIElement?
@@ -598,7 +816,7 @@ final class AXReader {
             if let expectedRef, !CFEqual(e.ref, expectedRef) {
                 return (false, nil, false, "target element changed before set_value")
             }
-            guard Self.inputRoles.contains(str(e.ref, kAXRoleAttribute)) else {
+            guard isEditableElement(e.ref) else {
                 return (false, nil, false, "target element is not an editable input field")
             }
             if requireFocused && !isFocused(id, expectPid: expectPid) {
@@ -613,7 +831,7 @@ final class AXReader {
             guard let cur, CFEqual(cur, expectedRef) else {
                 return (false, nil, false, "keyboard focus left target field before set_value")
             }
-            guard Self.inputRoles.contains(str(cur, kAXRoleAttribute)) else {
+            guard isEditableElement(cur) else {
                 return (false, nil, false, "focused element is not an editable input field")
             }
             target = cur
@@ -632,7 +850,7 @@ final class AXReader {
         if isAborted?() == true || Input.abort {
             return (false, nil, false, "aborted")
         }
-        if let expectPid, let f = NSWorkspace.shared.frontmostApplication, f.processIdentifier != expectPid {
+        if let expectPid, let f = NSWorkspace.shared.frontmostApplication, !Self.sameAppFamily(f.processIdentifier, expectPid) {
             return (false, nil, false, "frontmost app changed before set_value")
         }
         if let id {
