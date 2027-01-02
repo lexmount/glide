@@ -343,6 +343,7 @@ class ActionExecutorMixin:
                 return f"set_value unverified; field currently contains '{str(r.get('value') or '')[:60]}'", True
             return f"Set value; field now contains '{str(r.get('value') or '')[:60]}'", False
         if op.get("op") in ("click", "press", "double") and r.get("focused_input") is True:
+            self.faint = False
             return "Focused input field", False
         if before is None:
             if op.get("op") == "paste_image":

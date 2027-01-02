@@ -1253,6 +1253,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if Input.abort || Task.isCancelled || (expectedAbortGen != nil && expectedAbortGen != abortGen) {
                     return ["ok": false, "error": "aborted"]
                 }
+                // For single left-clicks targeting an explicit editable input by id, prefer native AX
+                // focus (or keep existing focus) before dispatching a pointer click so misaligned
+                // Electron/web AX rects can never click an adjacent image/overlay and steal focus.
+                if op == "click", clickedInput, let targetId = id {
+                    let axFocusedAlready: Bool = await onAX {
+                        if let expected = verifiedTargetRef {
+                            guard let cur = self.ax.elem(targetId)?.ref, CFEqual(expected, cur) else { return false }
+                        }
+                        if self.ax.isFocused(targetId, expectPid: expectPidParsed) { return true }
+                        if self.ax.focus(targetId) {
+                            return self.ax.isFocused(targetId, expectPid: expectPidParsed)
+                        }
+                        return false
+                    }
+                    if axFocusedAlready {
+                        lastSelectedFocusRef = verifiedTargetRef
+                        lastRejectedFocusRef = nil
+                        lastClickFocusUnverified = false
+                        clickFocusedInput = true
+                        break
+                    }
+                }
                 let preClickFocus: AXUIElement? = (id == nil && expectTargetId == nil && op != "right")
                     ? await onAX { self.ax.focusedElement() }
                     : nil
@@ -1550,6 +1572,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let pt = self.ax.center(id), let ref = self.ax.elem(id)?.ref else { return nil }
                     if let expected = verifiedTargetRef, !CFEqual(expected, ref) {
                         return (pt, expected, false, false, true)
+                    }
+                    if self.ax.isFocused(id, expectPid: expectPidParsed) {
+                        return (pt, ref, true, true, false)
+                    }
+                    if self.ax.focus(id) && self.ax.isFocused(id, expectPid: expectPidParsed) {
+                        return (pt, ref, true, true, false)
                     }
                     if self.ax.frame(id).map({ self.ax.uncovered($0) == nil }) ?? false {
                         return (pt, ref, true, self.ax.focus(id), false)
