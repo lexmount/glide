@@ -7,6 +7,7 @@ before spawning any subprocess, mirroring Onsight CUA's `buildSafeBashEnv` isola
 from __future__ import annotations
 
 import asyncio
+import collections
 import os
 import shlex
 import signal
@@ -311,16 +312,18 @@ def _read_xlsx_stdlib(path: Path, max_chars: int, sheet_filter: str = "") -> str
         used = len(out_lines[0])
         want = sheet_filter.strip().lower()
         matched_sheets = 0
-        for sname, spath in sheet_entries:
-            if want and want not in sname.lower():
-                continue
+        target_entries = [(s, p) for s, p in sheet_entries if (not want or want in s.lower())]
+        per_sheet_budget = max(1200, (max_chars - used) // max(1, len(target_entries)))
+        head_cap = 22 if len(target_entries) <= 2 else 12
+        tail_cap = 35 if len(target_entries) <= 2 else 16
+        for sname, spath in target_entries:
             matched_sheets += 1
             header = f"\n--- Sheet: {sname} ---"
-            out_lines.append(header)
-            used += len(header)
             if zf.getinfo(spath).file_size > _MAX_OFFICE_XML_BYTES:
                 raise ValueError(f"worksheet '{sname}' XML exceeds streaming size guard")
-            row_count = 0
+            head_rows: list[str] = []
+            tail_rows: collections.deque[str] = collections.deque(maxlen=tail_cap)
+            total_rows = 0
             with zf.open(spath) as fp:
                 for _ev, row in ET.iterparse(fp, events=("end",)):
                     if not (row.tag.endswith("}row") or row.tag == "row"):
@@ -363,12 +366,28 @@ def _read_xlsx_stdlib(path: Path, max_chars: int, sheet_filter: str = "") -> str
                     line = " | ".join(vals.get(i, "") for i in range(min(max_c + 1, col_cap)))
                     if max_c + 1 > col_cap:
                         line += f" | ...(+{max_c + 1 - col_cap} cols)"
-                    out_lines.append(line)
-                    used += len(line) + 1
-                    row_count += 1
-                    if used >= max_chars or row_count >= 120:
-                        out_lines.append("... [sheet truncated]")
+                    if total_rows < head_cap:
+                        head_rows.append(line)
+                    else:
+                        tail_rows.append(line)
+                    total_rows += 1
+                    if total_rows >= 8000:
                         break
+            sheet_lines = [header]
+            omitted = max(0, total_rows - len(head_rows) - len(tail_rows))
+            if omitted > 0:
+                sheet_lines.extend(head_rows)
+                sheet_lines.append(f"... [{omitted} middle rows omitted; showing latest {len(tail_rows)} rows of {total_rows}] ...")
+                sheet_lines.extend(tail_rows)
+            else:
+                sheet_lines.extend(head_rows)
+                sheet_lines.extend(tail_rows)
+            sheet_text = "\n".join(sheet_lines)
+            if len(sheet_text) > per_sheet_budget and len(target_entries) > 1:
+                half = max(400, per_sheet_budget // 2 - 40)
+                sheet_text = sheet_text[:half] + "\n... [sheet middle trimmed] ...\n" + sheet_text[-half:]
+            out_lines.append(sheet_text)
+            used += len(sheet_text) + 1
             if used >= max_chars:
                 break
         if want and matched_sheets == 0:

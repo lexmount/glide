@@ -449,7 +449,7 @@ final class AXReader {
                         let valued = input || role == "AXSlider" || role == "AXPopUpButton" || role == "AXIncrementor"
                         let v = valued ? Self.clipText(value.isEmpty ? number(e, kAXValueAttribute) : value, 800) : ""
                         out.append(Elem(ref: e, role: shownRole, name: Self.clip(name, role == "AXStaticText" ? 160 : 60),
-                                        value: v, frame: f, canPress: press, web: web, state: state(e, role)))
+                                        value: v, frame: f, canPress: press, web: web, state: state(e, role, web: web)))
                         if !name.isEmpty { passName = Self.clip(name, 160) }
                     }
                 }
@@ -503,9 +503,19 @@ final class AXReader {
             return []
         }
         let ownPid = getpid()
+        // Use Quartz CGDisplayBounds (top-left origin, matching CGWindowBounds and AXPosition).
         let refDisp: CGRect? = refFrame.flatMap { rf in
             let c = CGPoint(x: rf.midX, y: rf.midY)
-            return NSScreen.screens.first(where: { $0.frame.contains(c) })?.frame
+            var count: UInt32 = 0
+            CGGetActiveDisplayList(0, nil, &count)
+            guard count > 0 else { return nil }
+            var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+            CGGetActiveDisplayList(count, &displays, &count)
+            for did in displays {
+                let b = CGDisplayBounds(did)
+                if b.contains(c) { return b }
+            }
+            return nil
         }
         var seenApps = Set<String>()
         var res: [[String: Any]] = []
@@ -550,7 +560,7 @@ final class AXReader {
         return n.stringValue
     }
 
-    func state(_ e: AXUIElement, _ role: String) -> String {
+    func state(_ e: AXUIElement, _ role: String, web: Bool = false) -> String {
         var out: [String] = []
         if role == "AXCheckBox" || role == "AXRadioButton" {
             if let n = attr(e, kAXValueAttribute) as? NSNumber { out.append(n.intValue == 0 ? "unselected" : "selected") }
@@ -560,7 +570,9 @@ final class AXReader {
             var settable = DarwinBoolean(false)
             let okSet = AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
             let axEd = attr(e, "AXEditable") as? Bool
-            if !okSet || axEd == false {
+            // Mark readonly when AXEditable is explicitly false, or when value is unsettable on
+            // web inputs/textareas or native text fields (avoiding false positives on terminal AXTextAreas).
+            if axEd == false || (!okSet && (web || role != "AXTextArea")) {
                 out.append("readonly")
             }
         }

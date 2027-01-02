@@ -560,7 +560,7 @@ class RealtimeFront(ActionExecutorMixin):
 Observe the screen, act decisively, verify the outcome, and adapt until the user's request is complete.
 Each turn provides: the user's request, recent action feedback, the full-display screenshot (showing the active window plus any side-by-side windows, with numbered Set-of-Marks [id] badges on the frontmost app's interactive controls, top/left coordinate ruler ticks with faint gridlines, pointer, and red crosshair at the previous target), other visible window summaries, and accessibility elements.
 
-Reply ONLY with a single raw JSON object: {"actions": [{...}, ...]} with no extra prose.
+Reply ONLY with a single raw JSON object with a brief 1-line "thought" key FIRST (explicitly compute any arithmetic/counts step-by-step, verify exact target [id]s, and confirm which fields are protected/read-only or must NOT be submitted), followed by "actions": {"thought": "...", "actions": [{...}, ...]}. Keep "thought" concise (<= 35 words) so actions stream immediately; no extra prose outside the JSON.
 For long multi-round workflows (spreadsheets, documents, forms, coding, research, multi-turn games), include top-level "memo": "..." beside "actions" to keep a concise checklist of completed vs remaining steps so you never stop halfway; omit for short tasks.
 For tasks requiring one turn of deeper spatial, geometric, or multi-constraint reasoning, set top-level "think": true beside "actions" (NEVER put {"type": "think"} inside actions; applies to the next turn only; avoid overuse to keep speed crisp).
 Batch deterministic multi-step sequences on the current screen in ONE turn (up to 12 actions) — including trailing `done` when the final step unambiguously finishes the request. Do NOT append redundant `wait` calls after clicks/keys/scrolls that auto-settle; only use `wait` for slow page/app loads. Never emit `done` right after opening a URL or submitting a form without verifying the destination actually loaded. Pause only before steps depending on unloaded UI or irreversible external side effects. Every step re-verifies targets before acting.
@@ -1368,6 +1368,11 @@ Core operating principles:
         look: asyncio.Task | None = None
         try:
             look = asyncio.create_task(self._think(goal, obs=initial_obs))
+            # Let immediate post-click UI transitions (e.g. opening a note/pane) settle briefly
+            # before sampling the motion-watch baseline so benign animations don't cancel the VLM.
+            done_pre, _ = await asyncio.wait({look}, timeout=0.18)
+            if done_pre:
+                return await look
             at_look = await self._grid(240, rect)
             t0, last, changed, first = time.perf_counter(), at_look, 0.0, 0.0
             moves = grids = 0

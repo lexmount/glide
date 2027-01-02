@@ -16,7 +16,7 @@ from .text_utils import strip_code_fences
 
 THINK_S = 9
 TOO_LONG = f"still thinking after {THINK_S} s"
-RAMBLING = 800
+RAMBLING = 1200
 
 
 def _on_its_way(sock) -> int:
