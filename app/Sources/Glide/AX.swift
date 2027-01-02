@@ -490,7 +490,7 @@ final class AXReader {
             "app": reportApp.localizedName ?? "", "bundle": reportApp.bundleIdentifier ?? "", "window": title, "pid": Int(pid),
             "obs_gen": generation,
             "elements": out.enumerated().map { $0.element.json($0.offset + 1) },
-            "visible_windows": visibleWindows(excludingPid: pid, onDisplayOf: winFrame),
+            "visible_windows": visibleWindows(excludingPid: pid, frontTitle: title, onDisplayOf: winFrame),
             "read_ms": ms, "visited": visited,
             "frame": winFrame.map { [$0.minX, $0.minY, $0.width, $0.height] } ?? [],
         ]
@@ -498,11 +498,12 @@ final class AXReader {
 
     /// Lightweight on-screen normal-layer sibling window summary (~1 ms) so full-display
     /// observations identify side-by-side reference/target windows without focus switching.
-    func visibleWindows(excludingPid: pid_t, onDisplayOf refFrame: CGRect?) -> [[String: Any]] {
+    func visibleWindows(excludingPid: pid_t, frontTitle: String = "", onDisplayOf refFrame: CGRect?) -> [[String: Any]] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
         let ownPid = getpid()
+        let clippedFront = Self.clip(frontTitle, 80)
         // Use Quartz CGDisplayBounds (top-left origin, matching CGWindowBounds and AXPosition).
         let refDisp: CGRect? = refFrame.flatMap { rf in
             let c = CGPoint(x: rf.midX, y: rf.midY)
@@ -522,7 +523,7 @@ final class AXReader {
         for w in list {
             guard let wpid = w[kCGWindowOwnerPID as String] as? pid_t,
                   let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
-                  wpid != ownPid, !Self.sameAppFamily(wpid, excludingPid),
+                  wpid != ownPid,
                   (w[kCGWindowAlpha as String] as? Double ?? 1.0) >= 0.1,
                   let r = (w[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }),
                   r.width >= 120, r.height >= 80
@@ -533,6 +534,9 @@ final class AXReader {
                 continue
             }
             let wtitle = Self.clip((w[kCGWindowName as String] as? String ?? ""), 80)
+            if Self.sameAppFamily(wpid, excludingPid) {
+                if wtitle.isEmpty || wtitle == clippedFront { continue }
+            }
             let dedupKey = "\(owner)|\(wtitle)"
             if seenApps.contains(dedupKey) { continue }
             seenApps.insert(dedupKey)

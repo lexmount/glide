@@ -782,7 +782,7 @@ class ActionExecutorMixin:
                                 edited_fields=has_edited_fields,
                             )
                         if not btn_ok:
-                            ref_msg = f"refused: {btn_why or 'user did not request submitting or finalizing'}"
+                            ref_msg = f"refused: unsolicited submit/commit — {btn_why or 'user did not request submitting or finalizing'}"
                             self.steps.append(f"{label} (failed: {ref_msg})")
                             self.notes.append(f"{label}: failed, {ref_msg}")
                             return False, f"failed: {ref_msg}", True

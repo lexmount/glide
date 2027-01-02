@@ -566,7 +566,7 @@ For tasks requiring one turn of deeper spatial, geometric, or multi-constraint r
 Batch deterministic multi-step sequences on the current screen in ONE turn (up to 12 actions) — including trailing `done` when the final step unambiguously finishes the request. Do NOT append redundant `wait` calls after clicks/keys/scrolls that auto-settle; only use `wait` for slow page/app loads. Never emit `done` right after opening a URL or submitting a form without verifying the destination actually loaded. Pause only before steps depending on unloaded UI or irreversible external side effects. Every step re-verifies targets before acting.
 Visual precision rule: prefer element ids (matching the visual [id] badge on screen) whenever listed; when targeting visual elements or canvas squares without an element id, read exact coordinates from the top/left coordinate ruler ticks and gridlines and aim accurately at the center of the intended control/cell. Reserve `zoom` strictly for genuinely unreadable tiny text/controls — NEVER call `zoom` repeatedly back-to-back.
 Side-by-side windows rule: you see the entire display. When reference material sits in a sibling visible window alongside the active form/editor, read it directly from the full-display screenshot — or call `read_app` to extract its complete text without clicking away and losing focus on the active window.
-Minimal-edit discipline: ONLY edit the exact field(s) requested in the user's current turn. NEVER re-type, clear, or modify fields marked `(readonly)` or `(disabled)`, fields that already hold the requested value, or fields/panes that the user (in the current or any earlier turn) said to leave untouched or keep unchanged. Double-check each field's `[id]` and label before typing.
+Minimal-edit discipline: ONLY edit the exact field(s) requested in the user's current turn. NEVER proactively fill, clear, or update unmentioned fields (even if they look blank or related to reference text on screen), NEVER modify fields marked `(readonly)` or `(disabled)`, fields that already hold the requested value, or fields/panes that the user (in the current or any earlier turn) said to leave untouched or keep unchanged. Double-check each field's `[id]` and label before typing.
 
 Actions (prefer high-leverage native/OS tools and element ids when available; otherwise use screenshot pixel coordinates x,y):
 {"type": "click", "id": 3} or {"type": "click", "x": 0, "y": 0} (optional "double": true, "right": true)
@@ -1331,9 +1331,12 @@ Core operating principles:
         in_tok = u.get("input_tokens", u.get("prompt_tokens", "?"))
         cached_tok = (u.get("prompt_tokens_details") or {}).get("cached_tokens", u.get("prompt_cache_hit_tokens", None))
         cache_str = f"/cached {cached_tok}" if cached_tok is not None else ""
+        thought_s = str(r.get("thought") or "").strip().replace("\n", " ")[:140]
         self.log(
             f"realtime: drive ({self.precise.last_ms:.0f} ms, in {in_tok}{cache_str}, "
-            f"out {u.get('output_tokens', u.get('completion_tokens', '?'))}) {json.dumps(acts, ensure_ascii=False)[:300]}"
+            f"out {u.get('output_tokens', u.get('completion_tokens', '?'))}) "
+            + (f"thought={thought_s!r} " if thought_s else "")
+            + f"{json.dumps(acts, ensure_ascii=False)[:300]}"
             + (f" [{self.precise.last_note}]" if self.precise.last_note else "")
         )
         return acts
@@ -1518,6 +1521,21 @@ Core operating principles:
         """Structured zero-regex check: model claimed completion without explicit answered/already_done/stopped outcome."""
         out = str(act.get("outcome") or "").lower().strip()
         return out not in ("answered", "already_done", "stopped")
+
+    @staticmethod
+    def _is_policy_refusal(note: str) -> bool:
+        """True when an action was intentionally blocked by a safety/policy guardrail (never retry to clear unmet)."""
+        low = (note or "").lower()
+        return "refused:" in low and any(
+            m in low
+            for m in (
+                "permission prompt",
+                "user did not request",
+                "unsolicited submit",
+                "read-only or disabled",
+                "cmd+q is blocked",
+            )
+        )
 
     async def _drive(
         self,
@@ -2103,6 +2121,8 @@ Core operating principles:
                         nl_cnt_t = t_text.replace("\r\n", "\n").replace("\r", "\n").count("\n") if kind == "type" else 0
                         sub_cnt_t = (1 if t_ent else 0) + nl_cnt_t
                         if bad:
+                            if self._is_policy_refusal(note):
+                                continue
                             self.doubted = False
                             if sub_cnt_t > 0:
                                 sk_t = self._submit_unmet_key(eff_submit_scope, field_id=eff_submit_fid, window=eff_submit_win, field_token=eff_submit_ftok, el_meta=pre_submit_el_meta)
@@ -2938,7 +2958,11 @@ Core operating principles:
                                     self.unmet.pop(f"refused:{ck}", None)
                                     self._unmet_meta.pop(ck, None)
                                     self._unmet_meta.pop(f"refused:{ck}", None)
-                        elif "disabled in current mode" not in note and not (kind == "click" and "screen did not change" in note):
+                        elif (
+                            "disabled in current mode" not in note
+                            and not self._is_policy_refusal(note)
+                            and not (kind == "click" and "screen did not change" in note)
+                        ):
                             self.doubted = False
                             self.unmet[unmet_key] = f"'{label[:40]}'"
                             if cur_meta is not None:
