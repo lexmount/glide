@@ -6,7 +6,10 @@ Glide operates natively in screenshot pixels. Models trained on 0-1000 scales or
 
 from __future__ import annotations
 
-from .text_utils import extract_numbers
+import math
+from typing import Any
+
+from .text_utils import extract_numbers, parse_strict_int
 
 POINT = [
     ("use screenshot pixel coordinates x,y)", 'use normalized coordinates at as "<point>x y</point>" on a 0..1000 scale)'),
@@ -41,28 +44,115 @@ def reword(text: str, spec: dict, table: list[tuple[str, str]] = POINT) -> str:
     return text
 
 
+def _single_coord(v: Any) -> float | None:
+    if type(v) is bool or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        try:
+            fv = float(v)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return fv if math.isfinite(fv) else None
+    if isinstance(v, str):
+        s = v.strip(" \t")
+        if not s or "_" in s:
+            return None
+        try:
+            fv = float(s)
+        except ValueError:
+            return None
+        return fv if math.isfinite(fv) else None
+    return None
+
+
 def _pair(v) -> list[float] | None:
     """Parse [245, 295], '<point>245 295</point>', ['<point>…'] or {'x': .., 'y': ..}."""
     if isinstance(v, dict):
-        v = [v.get("x"), v.get("y")]
-    if isinstance(v, (list, tuple)) and len(v) == 1:
-        v = v[0]
-    raw = v if isinstance(v, str) else " ".join(map(str, v)) if isinstance(v, (list, tuple)) else ""
-    nums = extract_numbers(raw)
-    return [nums[0], nums[1]] if len(nums) >= 2 else None
+        x = _single_coord(v.get("x"))
+        y = _single_coord(v.get("y"))
+        return [x, y] if (x is not None and y is not None) else None
+    if isinstance(v, (list, tuple)):
+        if len(v) == 1 and isinstance(v[0], str):
+            v = v[0]
+        elif len(v) == 2:
+            x = _single_coord(v[0])
+            y = _single_coord(v[1])
+            return [x, y] if (x is not None and y is not None) else None
+        else:
+            return None
+    if isinstance(v, str):
+        s = v.strip()
+        low = s.lower()
+        if low.startswith("<point>") and low.endswith("</point>"):
+            s = s[7:-8].strip()
+        if (s.startswith("(") and s.endswith(")")) or (s.startswith("[") and s.endswith("]")):
+            s = s[1:-1].strip()
+        if not s:
+            return None
+        if "," in s:
+            parts = [p.strip() for p in s.split(",")]
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                return None
+        else:
+            parts = s.split()
+            if len(parts) != 2:
+                return None
+        x = _single_coord(parts[0])
+        y = _single_coord(parts[1])
+        return [x, y] if (x is not None and y is not None) else None
+    return None
+
+
+def _safe_dim(v: Any) -> float | None:
+    if type(v) is bool or not isinstance(v, (int, float)):
+        return None
+    try:
+        fv = float(v)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return fv if (math.isfinite(fv) and fv > 0.0) else None
 
 
 def to_pixels(act: dict, shot: dict) -> dict:
     """Convert one action from model coordinate space into screenshot pixels."""
-    kx, ky = shot["width"] / 1000, shot["height"] / 1000
+    sw = _safe_dim(shot.get("width") if isinstance(shot, dict) else None)
+    sh = _safe_dim(shot.get("height") if isinstance(shot, dict) else None)
+    if sw is None or sh is None:
+        # Invalid screenshot dimensions MUST NEVER silently pass 0..1000 coords as raw screen pixels!
+        out_bad = {k: v for k, v in act.items() if k not in ("at", "x", "y")}
+        if act.get("id") is None and ("x" in act or "y" in act or "at" in act):
+            out_bad["x"] = None
+            out_bad["y"] = None
+        for k_pt in ("now", "to"):
+            if k_pt in out_bad:
+                out_bad[k_pt] = None
+        if "path" in out_bad:
+            out_bad["path"] = []
+        if "strokes" in out_bad:
+            out_bad["strokes"] = []
+        return out_bad
+    kx, ky = sw / 1000.0, sh / 1000.0
 
     def px(v) -> list[float] | None:
         p = _pair(v)
-        return [round(p[0] * kx, 1), round(p[1] * ky, 1)] if p else None
+        if not p:
+            return None
+        rx, ry = round(p[0] * kx, 1), round(p[1] * ky, 1)
+        return [rx, ry] if (math.isfinite(rx) and math.isfinite(ry)) else None
 
     out = {k: v for k, v in act.items() if k not in ("at", "x", "y", "dir", "lines")}
     if act.get("dir") in ("down", "up"):
-        out["dy"] = abs(int(float(act.get("lines") or act.get("dy") or 5))) * (-1 if act["dir"] == "down" else 1)
+        raw_dist = act["lines"] if "lines" in act else (act["dy"] if "dy" in act else None)
+        if raw_dist is not None:
+            dist_i, dist_err = parse_strict_int(raw_dist, field="lines")
+            if not dist_err and dist_i is not None:
+                out["dy"] = abs(dist_i) * (-1 if act["dir"] == "down" else 1)
+            else:
+                out["dy"] = raw_dist
+    elif "lines" in act and "dy" not in out:
+        out["dy"] = act["lines"]
+    has_x = "x" in act
+    has_y = "y" in act
     spot = (
         act.get("at")
         if act.get("at") is not None
@@ -70,6 +160,15 @@ def to_pixels(act: dict, shot: dict) -> dict:
     )
     if spot is not None and act.get("id") is None and (p := px(spot)):
         out["x"], out["y"] = p
+    elif act.get("id") is None:
+        # NEVER silently drop an incomplete coordinate (`x` without `y`, or `y` without `x`, or unparseable `at`)!
+        if has_x:
+            out["x"] = act["x"]
+        if has_y:
+            out["y"] = act["y"]
+        if "at" in act and not has_x and not has_y:
+            out["x"] = act["at"]
+            out["y"] = None
     for k in ("now", "to"):
         if act.get(k) is not None and (p := px(act[k])):
             out[k] = p
@@ -102,7 +201,11 @@ def as_told(act: dict, shot: dict | None, spec: dict) -> dict:
     """Express a pixel-space action back in the model's coordinate notation."""
     if not shot or not scaled(spec):
         return act
-    kx, ky = 1000 / shot["width"], 1000 / shot["height"]
+    sw = _safe_dim(shot.get("width") if isinstance(shot, dict) else None)
+    sh = _safe_dim(shot.get("height") if isinstance(shot, dict) else None)
+    if sw is None or sh is None:
+        return act
+    kx, ky = 1000.0 / sw, 1000.0 / sh
 
     def back(p) -> str | list[int]:
         q = [round(p[0] * kx), round(p[1] * ky)]

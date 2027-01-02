@@ -16,6 +16,7 @@ Pipecat interruption frames / decoupled fast-router + vision-planner):
 from __future__ import annotations
 
 import collections
+import inspect
 import json
 import logging
 import sys
@@ -140,15 +141,15 @@ Intent definitions:
   2. Reported or quoted speech (quoting someone else or reading text aloud) -> SIDE_TALK/BACKGROUND (addressed: false).
   3. Noun or place uses (e.g. a transit stop or place name) -> SIDE_TALK/BACKGROUND (addressed: false), or QUESTION if asking the assistant about it.
   4. Speech addressed to a different human whose name does NOT match the assistant's persona/names -> SIDE_TALK (addressed: false).
-  5. Actionable commands targeting an external domain object (such as cancelling a calendar event, cancelling a store order, or stopping media playback) -> COMMAND (addressed: true), NOT STOP. Interpret polysemous words in ANY language using the active task context: if an unrelated task is running and the user asks to cancel the assistant's current action/command, that is STOP; in a commerce/calendar/media context targeting an external object, it is COMMAND.
+  5. Actionable commands targeting an external domain object (such as cancelling a calendar event, cancelling a store order, stopping media playback, OR recalling/unsending/withdrawing a just-sent chat message or file) -> UNDO (if reverting a just-completed action mid-task) or COMMAND (addressed: true), NEVER STOP! Interpret polysemous words in ANY language using the active task context: if an unrelated task is running and the user tells the assistant to halt/cancel the assistant's current run, that is STOP; if the user tells the assistant to recall/unsend/withdraw a sent message or cancel a store order/meeting, that is UNDO or COMMAND.
 - CORRECTION: User revises a parameter, wording, or target location/app while keeping the same underlying ongoing goal (must relate to the active task, target app, or visible screen).
 - APPEND: User adds an extra requirement to the ongoing task without cancelling earlier parts (must relate to the active task or visible screen).
-- UNDO: User asks to revert a specific action while keeping the rest.
+- UNDO: User asks to revert, undo, recall, or unsend a specific action or message (addressed: true).
 - SWITCH: User abandons the ongoing goal entirely to start an unrelated, self-contained computer task (such as launching or switching to another application, opening a different site, or giving a new actionable command). Never classify an explicit app-open or task-switch command as BACKCHANNEL.
 - INSERT: User asks to handle an urgent subtask or question first and then return to the original task.
 - QUESTION: User asks a factual, screen-content, or progress question.
-- BACKCHANNEL: Brief acknowledgement, nod, filler, encouragement to continue, or gratitude that does not request a new action (in any language).
-  Note: If the assistant just asked the user a direct question (awaiting_answer=true), a brief confirmation/answer IS addressed COMMAND, not BACKCHANNEL.
+- BACKCHANNEL: Brief passive acknowledgement, nod, filler, or gratitude ("mm-hmm", "ok", "thanks") that does not request or urge a specific action (in any language).
+  CRITICAL: Urging or prompting the assistant to perform a concrete action right now (e.g., telling it to send, submit, click, open, recall, or finish) is ALWAYS COMMAND (addressed: true), NEVER BACKCHANNEL! And if the assistant just asked the user a direct question (awaiting_answer=true), a brief confirmation/answer IS addressed COMMAND, not BACKCHANNEL.
 - SIDE_TALK: Speech directed at another human, off-topic human logistics, or overheard multi-party office conversation discussing off-screen work or objects that have no connection to `Active task`, `Current page/app`, or `Last assistant reply` and do not address the assistant or issue a self-contained computer command -> addressed: false.
 - BACKGROUND: Overheard ambient voice, media audio, or distant speaker (especially when acoustic rel_db <= -10.0 dB and unrelated to the active task, current app, or last assistant reply).
 - COMMAND: Direct actionable instruction or request addressed to the assistant.
@@ -170,7 +171,7 @@ Rules:
 - Return {"complete": true} when the utterance expresses a complete, self-contained request, question, or direct stop."""
 
 
-_FAST_ROUTE_SYSTEM = """You are the ultra-fast semantic command router for Glide, a real-time full-duplex voice + vision desktop assistant on macOS (Glide natively HAS live microphone ASR input, TTS voice output, screen vision, and keyboard/mouse control).
+_FAST_ROUTE_SYSTEM = """You are the ultra-fast semantic command router for Glide, a desktop computer-use assistant on macOS (screen vision, keyboard/mouse control, plus live microphone ASR/TTS whenever Voice input available is true).
 Decide whether the user's request is:
 1) Atomic instant execution (ONLY when the entire request is completely fulfilled by ONE safe OS action):
    {"mode": "instant", "op": <op_object>, "label": "<short human description>"}
@@ -188,7 +189,7 @@ Decide whether the user's request is:
      {"op": "key", "combo": "<exact chord>"}
 2) Direct answer without looking at the screen (ONLY for:
    - pure general-knowledge/conceptual/advice questions needing NO screen inspection, OR
-   - direct conversational greetings / voice-availability checks in any language asking whether the assistant is present or can hear the user — when Input mode is voice, confirm warmly and briefly in the user's language that you CAN hear them, and NEVER claim you lack a microphone!):
+   - direct conversational greetings / microphone & hearing availability checks in any language asking whether the assistant is present or can hear the user — obey `Voice input available`: if true and Input mode is voice confirm warmly and briefly that you CAN hear them right now; if true and Input mode is typed confirm briefly that voice input is enabled; if false truthfully state that voice input is disabled/unconfigured in this session and invite typed commands!):
    {"mode": "answer", "answer": "<concise, direct answer in the user's language respecting any length constraint>"}
 3) Full vision-action planner (ANY screen-dependent question like "what is this window title/status", multi-step task, negated command like "don't open X", dictation/writing, clicking UI elements, searching, closing windows/tabs, undo, quitting an app, sending/deleting, or ambiguous request):
    {"mode": "plan", "prefetch_app": "<exact name from installed_apps ONLY if the user positively asks to open/switch to that app as step 1 AND it is NOT already front_app, else empty string>"}
@@ -215,10 +216,10 @@ In ONE single JSON object, classify the newly heard utterance AND (when addresse
 }
 
 Turn classification rules:
-- STOP: User directly tells the assistant to halt/abort the ongoing task without issuing a replacement action. NEVER classify negated stops, quoted/reported speech, nouns, speech directed to another person, explicit new computer commands (e.g. closing a browser/window or switching apps -> SWITCH), or domain-object commands (e.g. cancelling a meeting or store order) as STOP. Context matters: cancelling the current agent action during an unrelated task IS STOP.
+- STOP: User directly tells the assistant to halt/abort the ongoing task without issuing a replacement action. NEVER classify negated stops, quoted/reported speech, nouns, speech directed to another person, explicit new computer commands (e.g. closing a browser/window or switching apps -> SWITCH), recalling/unsending a sent message or file (-> UNDO or COMMAND), or domain-object commands (e.g. cancelling a meeting or store order) as STOP. Context matters: cancelling the current agent action during an unrelated task IS STOP.
 - SWITCH: Explicit command to open/switch to another app, close a browser/app window, or start a distinct new computer task. NEVER classify an explicit app, window, or site command as BACKCHANNEL or bare STOP.
 - SIDE_TALK / BACKGROUND: Overheard human conversation discussing off-screen topics unrelated to Front app, Active task, and Last assistant reply without addressing the assistant or naming a computer action -> addressed=false.
-- CORRECTION / APPEND / UNDO / INSERT / QUESTION / BACKCHANNEL / COMMAND follow standard full-duplex semantics. If the user asks a follow-up question about something just mentioned in Last assistant reply or visible in Current page/window, classify as QUESTION (addressed=true), NEVER BACKGROUND.
+- CORRECTION / APPEND / UNDO / INSERT / QUESTION / BACKCHANNEL / COMMAND follow standard full-duplex semantics. Asking to recall/unsend/revert a just-sent message is UNDO (addressed=true), NEVER STOP. Urging the assistant to execute/send/submit right now is COMMAND (addressed=true), NEVER BACKCHANNEL. If the user asks a follow-up question about something just mentioned in Last assistant reply or visible in Current page/window, classify as QUESTION (addressed=true), NEVER BACKGROUND.
 - If awaiting_answer=true, a brief reply/confirmation is addressed COMMAND, not BACKCHANNEL.
 - Ignore trailing ASR punctuation when setting complete; set complete=false if the utterance cuts off mid-clause expecting an object/recipient.
 - When acoustic rel_db <= -10.0 dB and unrelated to the screen or last assistant reply (and not a direct stop), prefer BACKGROUND (addressed=false).
@@ -248,14 +249,22 @@ class SemanticGate:
         self._cache: collections.OrderedDict[tuple[Any, ...], Any] = collections.OrderedDict()
 
     @classmethod
-    def from_llm(cls, llm_client: Any) -> "SemanticGate":
-        """Wrap Glide's `LLM` instance as a `SemanticGate` backend."""
+    def from_llm(cls, llm_client: Any, *, timeout: float = 6.0) -> "SemanticGate":
+        """Wrap Glide's `LLM` instance as a `SemanticGate` backend with tight per-call timeout."""
+        supports_timeout = False
+        try:
+            sig = inspect.signature(llm_client.json)
+            supports_timeout = "timeout" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except Exception:
+            supports_timeout = False
 
         async def _call(system: str, user: str, max_tokens: int) -> dict[str, Any]:
-            return await llm_client.json(
-                [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                max_tokens=max_tokens,
-            )
+            msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+            if supports_timeout:
+                return await llm_client.json(msgs, max_tokens=max_tokens, timeout=timeout)
+            return await llm_client.json(msgs, max_tokens=max_tokens)
 
         return cls(_call)
 
@@ -430,6 +439,7 @@ class SemanticGate:
         front_app: str = "",
         platform: str | None = None,
         input_mode: str = "typed",
+        voice_available: bool = True,
     ) -> FastRoute:
         """Semantic zero-regex router for safe atomic OS commands and speculative app prefetch."""
         raw = (text or "").strip()
@@ -439,7 +449,7 @@ class SemanticGate:
         mod = "cmd" if plat == "darwin" else "ctrl"
         apps_sample = tuple(dict.fromkeys(installed_apps))[:80]
         installed_set = set(apps_sample)
-        cache_key = ("route", raw, front_app, plat, input_mode, apps_sample)
+        cache_key = ("route", raw, front_app, plat, input_mode, bool(voice_available), apps_sample)
         cached = self._cache_get(cache_key)
         if cached is not None:
             if cached.mode == "instant" and cached.op is not None:
@@ -457,6 +467,7 @@ class SemanticGate:
         user_prompt = (
             f"Platform: {plat} (primary modifier: {mod})\n"
             f"Input mode: {input_mode}\n"
+            f"Voice input available: {'true' if voice_available else 'false'}\n"
             f"Front app: {front_app or '(none)'}\n"
             f"Installed apps: {json.dumps(list(apps_sample), ensure_ascii=False)}\n"
             f"User request: {json.dumps(raw, ensure_ascii=False)}"

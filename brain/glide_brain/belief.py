@@ -348,24 +348,32 @@ class SharedKVWindow:
         compact_at: int = 8,
         keep_tail: int = 3,
         max_live_images: int = 2,
+        keep_images: int | None = None,
+        preserve_exact_prefix: bool = False,
         max_summary_chars: int = 2400,
     ) -> None:
         self.system_prompt = system_prompt
         self.compact_at = max(4, int(compact_at))
         self.keep_tail = max(2, int(keep_tail))
         self.max_live_images = max(1, int(max_live_images))
+        self.keep_images = max(1, min(self.max_live_images, int(keep_images))) if keep_images is not None else min(2, self.max_live_images)
+        self.preserve_exact_prefix = bool(preserve_exact_prefix)
         self.max_summary_chars = max(400, int(max_summary_chars))
-        self._turns: list[tuple[str, list[str], str]] = []  # (user_text, images_b64, assistant_json)
+        self._turns: list[tuple[str, list[str], str, str]] = []  # (user_text, images_b64, assistant_json, extra_user_msg)
+        self._img_prune_before: int = 0
         self._summary_lines: list[str] = []
         self._compacted_summary: str = ""
+        self._pinned_revisions: list[str] = []
         self.compactions: int = 0
 
     def reset(self, system_prompt: str | None = None) -> None:
         if system_prompt is not None:
             self.system_prompt = system_prompt
         self._turns.clear()
+        self._img_prune_before = 0
         self._summary_lines.clear()
         self._compacted_summary = ""
+        self._pinned_revisions.clear()
 
     @staticmethod
     def _compact_user_text(user_text: str, limit: int = 1800) -> str:
@@ -403,34 +411,267 @@ class SharedKVWindow:
             return out
         return json.dumps({"actions": [], "memo": str(assistant_obj.get("memo") or "compacted")[:200]}, ensure_ascii=False)
 
+    @staticmethod
+    def _serialize_assistant_exact(assistant_obj: dict[str, Any]) -> str:
+        """Preserve full assistant actions and payloads verbatim in exact-prefix mode (zero truncation)."""
+        return json.dumps(assistant_obj, ensure_ascii=False)
+
+    @staticmethod
+    def _is_failure_receipt(line: str) -> bool:
+        """True when a receipt line reports a failure, error, non-zero exit code, or blocked/unverified outcome."""
+        low = line.lower()
+        markers = (
+            "failed",
+            "error",
+            "mismatch",
+            "refused",
+            "not found",
+            "did not",
+            "unverified",
+            "unavailable",
+            "unreadable",
+            "detached",
+            "missing",
+            "timed out",
+            "timeout",
+            "aborted",
+            "blocked",
+            "read-only",
+            "disabled",
+            "cannot verify",
+            "cannot ",
+            "could not",
+            "not text-editable",
+            "not an editable",
+            "focus shifted",
+            "focus left",
+            "lost focus",
+            "not running",
+            "not open",
+            "no matching",
+            "no element",
+            "no focused",
+            "no browser",
+            "no default",
+            "no readable",
+            "no effect",
+            "too large",
+            "exceeds",
+            "invalid",
+            "unsupported",
+            "unknown",
+            "stale",
+            "skipped",
+            "rejected",
+            "permission prompt",
+            "zero-sized",
+            "hidden",
+            "moved during",
+            "does not exist",
+            "changed before enter",
+            "changed concurrently",
+            "obscured by overlay",
+            "obscured or pointer-inert",
+            "out-of-range",
+            "incomplete",
+            "did not remain frontmost",
+            "did not stay frontmost",
+            "no longer open",
+            "belongs to another tab",
+            "no longer running",
+            "unresolved relationship",
+            "does not match",
+            "does not yet match",
+        )
+        if any(m in low for m in markers):
+            return True
+        idx = low.find("exit=")
+        if idx >= 0:
+            rest = low[idx + 5 :]
+            digits = ""
+            for ch in rest:
+                if ch in "-0123456789" and (ch != "-" or not digits):
+                    digits += ch
+                else:
+                    break
+            if digits and digits != "0":
+                return True
+        return False
+
+    @staticmethod
+    def _summary_snippet(user_text: str) -> str:
+        """Prioritize concrete tool failures/errors over successful receipts or request banners."""
+        if not user_text:
+            return ""
+        raw_lines = [ln for ln in user_text.splitlines() if ln.strip()]
+        if not raw_lines:
+            return ""
+        receipts: list[str] = []
+        req_line = ""
+        in_receipts = False
+        saw_receipts = False
+        in_untrusted_body = False
+        _read_body_prefixes = (
+            "read file ",
+            "read app ",
+            "clipboard read:",
+            "clipboard get:",
+            "browser snapshot:",
+            "browser tabs:",
+            "browser eval:",
+            "find files",
+            "list windows:",
+            "file /",
+            "file ~",
+        )
+        _receipt_head_prefixes = (
+            "click ",
+            "double-click ",
+            "right-click ",
+            "type ",
+            "key ",
+            "set value ",
+            "paste",
+            "open ",
+            "reveal ",
+            "focus ",
+            "drag",
+            "scroll",
+            "hover ",
+            "select ",
+            "draw",
+            "shell ",
+            "write file ",
+            "read file ",
+            "read app ",
+            "clipboard ",
+            "copy file ",
+            "browser ",
+            "find files",
+            "list windows",
+            "zoom ",
+            "solve",
+            "recall ",
+            "wait",
+            "step ",
+            "action ",
+        )
+        for raw_ln in raw_lines:
+            is_indented = len(raw_ln) > 0 and raw_ln[0] in (" ", "\t")
+            ln = raw_ln.strip()
+            low = ln.lower()
+            if not saw_receipts and not is_indented and low in ("receipts from previous turn:", "actions so far:"):
+                in_receipts = True
+                saw_receipts = True
+                in_untrusted_body = False
+                continue
+            if in_receipts and not is_indented and low.startswith("current screen ("):
+                in_receipts = False
+                in_untrusted_body = False
+                continue
+            if in_receipts:
+                if low == "(none)":
+                    continue
+                # Indented lines are ALWAYS continuation body lines of a multi-line note.
+                if is_indented:
+                    continue
+                # A raw request banner line inside receipts is ALWAYS untrusted content, never a receipt!
+                if low.startswith(("updated request:", "user request")):
+                    continue
+                # Skip untrusted multi-line read payloads (file contents, app text, clipboard text,
+                # page DOM text) so arbitrary lines (even separated by CR/LF) can NEVER spoof a receipt!
+                if in_untrusted_body:
+                    if ":" in ln and low.startswith(_receipt_head_prefixes):
+                        in_untrusted_body = False
+                    else:
+                        continue
+                receipts.append(ln[:140])
+                if low.startswith(_read_body_prefixes) and not SharedKVWindow._is_failure_receipt(ln):
+                    in_untrusted_body = True
+                continue
+            # Only trust request lines that appear BEFORE the receipts/actions section so untrusted
+            # file/app/browser content can NEVER spoof a request!
+            if not saw_receipts and not req_line and low.startswith(("updated request:", "user request")):
+                req_line = ln[:70]
+        fail_receipts = [r for r in receipts if SharedKVWindow._is_failure_receipt(r)]
+        chosen = ""
+        if fail_receipts:
+            chosen = " | ".join(fail_receipts[:2])
+        elif receipts:
+            chosen = receipts[0]
+        if chosen and req_line:
+            return f"{req_line} | {chosen}"[:200]
+        if chosen:
+            return chosen[:180]
+        if req_line:
+            return req_line[:140]
+        return raw_lines[0].strip()[:120]
+
+    def _select_turn_images(self, images: list[str] | None) -> list[str]:
+        """Deterministically pick the images attached for one turn (preserving current screen at index 0)."""
+        raw_cur = [x for x in (images or []) if x]
+        if len(raw_cur) <= self.max_live_images:
+            return raw_cur
+        if self.max_live_images <= 1:
+            return raw_cur[:1]
+        return [raw_cur[0], *raw_cur[1:][-(self.max_live_images - 1) :]]
+
     def build_messages(self, next_user_text: str, next_images: list[str] | None = None) -> list[dict[str, Any]]:
         """Assemble full OpenAI chat messages with strict total image bound and valid JSON history."""
         msgs: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
-        raw_cur = [x for x in (next_images or []) if x]
-        # Always retain the authoritative current screen (index 0) and fill remaining budget with most recent attachments.
-        if len(raw_cur) <= self.max_live_images:
-            cur_imgs = raw_cur
-        elif self.max_live_images <= 1:
-            cur_imgs = raw_cur[:1]
-        else:
-            cur_imgs = [raw_cur[0], *raw_cur[1:][-(self.max_live_images - 1) :]]
-        # Cap total attached images strictly to `max_live_images` across history + current turn.
-        hist_budget = max(0, self.max_live_images - len(cur_imgs))
+        cur_imgs = self._select_turn_images(next_images)
+        # Cap total attached images across history + current turn.
+        # In exact-prefix mode (Onsight-CUA hysteresis pruning), keep ALL images at or after
+        # monotonic `_img_prune_before` untouched between batch prunes so prefix KV-cache hit
+        # stays at 96-99% instead of busting cache every single turn!
         turn_img_alloc: list[list[str]] = [[] for _ in self._turns]
-        for idx in range(len(self._turns) - 1, -1, -1):
-            if hist_budget <= 0:
-                break
-            uimgs = [x for x in self._turns[idx][1] if x]
-            if uimgs:
-                take = uimgs[-hist_budget:]
-                turn_img_alloc[idx] = take
-                hist_budget -= len(take)
+        if self.preserve_exact_prefix:
+            live_indices = [
+                idx
+                for idx in range(self._img_prune_before, len(self._turns))
+                if any(self._turns[idx][1])
+            ]
+            total_live = sum(len([x for x in self._turns[i][1] if x]) for i in live_indices) + len(cur_imgs)
+            if total_live > self.max_live_images and live_indices:
+                keep_hist_imgs = max(0, self.keep_images - len(cur_imgs))
+                if keep_hist_imgs <= 0:
+                    self._img_prune_before = len(self._turns)
+                else:
+                    # Advance watermark in ONE batch to keep only the newest `keep_hist_imgs` image turns.
+                    rem = keep_hist_imgs
+                    new_mark = len(self._turns)
+                    for idx in reversed(live_indices):
+                        cnt = len([x for x in self._turns[idx][1] if x])
+                        if cnt <= rem:
+                            new_mark = idx
+                            rem -= cnt
+                        else:
+                            break
+                    self._img_prune_before = max(self._img_prune_before, new_mark)
+            for idx in range(self._img_prune_before, len(self._turns)):
+                uimgs = [x for x in self._turns[idx][1] if x]
+                if uimgs:
+                    turn_img_alloc[idx] = uimgs
+        else:
+            hist_budget = max(0, self.max_live_images - len(cur_imgs))
+            for idx in range(len(self._turns) - 1, -1, -1):
+                if hist_budget <= 0:
+                    break
+                uimgs = [x for x in self._turns[idx][1] if x]
+                if uimgs:
+                    take = uimgs[-hist_budget:]
+                    turn_img_alloc[idx] = take
+                    hist_budget -= len(take)
 
         if self._compacted_summary:
-            msgs.append({"role": "user", "content": f"Compacted earlier steps:\n{self._compacted_summary}"})
-            msgs.append({"role": "assistant", "content": '{"actions": [], "memo": "Prior steps noted."}'})
+            parts: list[str] = []
+            if self._pinned_revisions:
+                parts.append("Authoritative user revisions (MUST obey):\n" + "\n---\n".join(self._pinned_revisions[-4:]))
+            parts.append(f"Compacted earlier steps:\n{self._compacted_summary}")
+            msgs.append({"role": "user", "content": "\n\n".join(parts)})
+            msgs.append({"role": "assistant", "content": '{"actions": [], "memo": "Prior steps and user revisions noted."}'})
 
-        for idx, (utxt, _uimgs, ajson) in enumerate(self._turns):
+        for idx, (utxt, _uimgs, ajson, extra_u) in enumerate(self._turns):
             picked = turn_img_alloc[idx]
             if picked:
                 content: Any = [
@@ -440,6 +681,8 @@ class SharedKVWindow:
             else:
                 content = utxt
             msgs.append({"role": "user", "content": content})
+            if extra_u:
+                msgs.append({"role": "user", "content": extra_u})
             msgs.append({"role": "assistant", "content": ajson})
 
         if cur_imgs:
@@ -452,24 +695,58 @@ class SharedKVWindow:
         msgs.append({"role": "user", "content": cur_content})
         return msgs
 
-    def commit_turn(self, user_text: str, images: list[str] | None, assistant_obj: dict[str, Any]) -> bool:
+    def commit_turn(
+        self,
+        user_text: str,
+        images: list[str] | None,
+        assistant_obj: dict[str, Any],
+        *,
+        extra_user_msg: str = "",
+        user_revision: str = "",
+    ) -> bool:
         """Append one completed `(user, assistant)` exchange; compact with bounded summary if over budget."""
-        compact_user = self._compact_user_text(user_text, 1800)
-        ajson = self._serialize_assistant(assistant_obj, 1200)
-        self._turns.append((compact_user, list(images or [])[:2], ajson))
+        # Only trust EXPLICIT `user_revision` passed by the orchestrator (NEVER parse untrusted
+        # `user_text` / file-read receipts for `Updated request:`!). Preserve the FULL authoritative
+        # revision losslessly (zero start/middle/end truncation!) and collapse cumulative prefixes.
+        rev = str(user_revision or "").strip()
+        if rev:
+            if self._pinned_revisions and rev.startswith(self._pinned_revisions[-1]):
+                self._pinned_revisions[-1] = rev
+            elif not self._pinned_revisions or self._pinned_revisions[-1] != rev:
+                self._pinned_revisions.append(rev)
+                self._pinned_revisions = self._pinned_revisions[-4:]
+        stored_user = user_text if self.preserve_exact_prefix else self._compact_user_text(user_text, 1800)
+        ajson = (
+            self._serialize_assistant_exact(assistant_obj)
+            if self.preserve_exact_prefix
+            else self._serialize_assistant(assistant_obj, 1200)
+        )
+        stored_imgs = self._select_turn_images(images)
+        self._turns.append((stored_user, stored_imgs, ajson, str(extra_user_msg or "")))
         if len(self._turns) < self.compact_at:
             return False
+        old_len = len(self._turns)
         pinned = self._turns[0]
         tail = self._turns[-self.keep_tail :]
         middle = self._turns[1 : -self.keep_tail]
-        for u, _imgs, a in middle:
-            first_line = u.splitlines()[0][:100] if u else ""
-            self._summary_lines.append(f"- {first_line} -> {a[:140]}")
+        for u, _imgs, a, _ex in middle:
+            snip = self._summary_snippet(u)
+            self._summary_lines.append(f"- {snip} -> {a[:140]}")
         # Hard-bound summary line count AND total characters so long tasks never grow unboundedly.
         self._summary_lines = self._summary_lines[-12:]
         while len(self._summary_lines) > 1 and len("\n".join(self._summary_lines)) > self.max_summary_chars:
             self._summary_lines.pop(0)
         self._compacted_summary = "\n".join(self._summary_lines)[: self.max_summary_chars]
+        tail_start_old = old_len - len(tail)
         self._turns = [pinned, *tail]
+        # Remap monotonic image-prune watermark into `[pinned, *tail]` so ALREADY-PRUNED turns
+        # in `tail` are NEVER resurrected after compaction, and turn 0 never re-attaches ancient frames.
+        if len(self._turns) > 1:
+            self._img_prune_before = min(
+                len(self._turns),
+                max(1, 1 + max(0, self._img_prune_before - tail_start_old)),
+            )
+        else:
+            self._img_prune_before = 0
         self.compactions += 1
         return True

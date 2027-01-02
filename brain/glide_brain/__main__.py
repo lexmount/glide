@@ -1043,6 +1043,8 @@ async def run_headless(argv: list[str]) -> None:
         cfg["realtime"]["model"] = ""
     cfg["realtime"]["speak"] = False
     cfg["realtime"]["stream"] = False
+    if not args.audio_feed:
+        cfg.setdefault("off", {})["voice"] = "headless typed-only run"
     cfg["realtime"]["verify"] = not args.no_verify
     cfg["realtime"]["max_task_min"] = float(args.minutes)
     cfg["realtime"]["max_looks"] = int(args.max_looks)

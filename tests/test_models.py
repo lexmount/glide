@@ -207,7 +207,8 @@ class Places(unittest.TestCase):
                          [{"ellipse": [320, 200, 320, 200]}])
         self.assertEqual(f({"type": "repeat", "do": {"type": "click", "at": "<point>500 500</point>"}})["do"], {"type": "click", "x": 640, "y": 400})
         self.assertEqual(f({"type": "scroll", "id": 2, "dir": "down", "lines": 5}), {"type": "scroll", "id": 2, "dy": -5})
-        self.assertEqual(f({"type": "scroll", "dir": "up"}), {"type": "scroll", "dy": 5})
+        self.assertEqual(f({"type": "scroll", "dir": "up", "lines": 5}), {"type": "scroll", "dy": 5})
+        self.assertNotIn("dy", f({"type": "scroll", "dir": "up"}))
         self.assertEqual(f({"type": "scroll", "dy": -5}), {"type": "scroll", "dy": -5})
         self.assertEqual(f({"type": "key", "combo": "esc"}), {"type": "key", "combo": "esc"})
         for a in ({"type": "click", "at": "<point>250 500</point>"}, {"type": "drag", "path": ["<point>0 0</point>", "<point>1000 1000</point>"]}):
@@ -396,7 +397,7 @@ class Typed(unittest.IsolatedAsyncioTestCase):
 
 class PushToTalk(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from glide_brain.semantic_gate import FastRoute, SemanticGate, TurnVerdict
+        from glide_brain.semantic_gate import FastRoute, SemanticGate, TurnRoute, TurnVerdict
 
         async def fake_classify(text, *, active_task="", awaiting_answer=False, **kw):
             t = text.strip()
@@ -409,6 +410,10 @@ class PushToTalk(unittest.IsolatedAsyncioTestCase):
         async def fake_route(*a, **kw):
             return FastRoute(mode="plan")
 
+        async def fake_classify_and_route(text, **kw):
+            v = await fake_classify(text, **kw)
+            return TurnRoute(v, FastRoute(mode="plan"))
+
         self.goals, self.fronts = [], []
         for model in ("gpt-realtime-2.1", ""):
             cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
@@ -417,6 +422,7 @@ class PushToTalk(unittest.IsolatedAsyncioTestCase):
             f.semantic_gate = SemanticGate(lambda *a: None)
             f.semantic_gate.classify_turn = fake_classify
             f.semantic_gate.route_fast = fake_route
+            f.semantic_gate.classify_and_route = fake_classify_and_route
             f.goals = []
 
             async def drive(goal, turn0, first=None, f=f):
@@ -579,7 +585,7 @@ class Voice(unittest.IsolatedAsyncioTestCase):
         return f
 
     async def test_stop_via_semantic_gate(self):
-        from glide_brain.semantic_gate import FastRoute, TurnVerdict
+        from glide_brain.semantic_gate import FastRoute, TurnRoute, TurnVerdict
 
         for said, intent_kind, asked in (("停下", "STOP", 0), ("停一下。", "STOP", 0), ("停车场在哪", "QUESTION", 1)):
             f, n = self.front(said), []
@@ -708,7 +714,7 @@ class Turns(unittest.IsolatedAsyncioTestCase):
     """The front without a realtime model: SemanticGate governs interrupt, stop, chat, and start."""
 
     async def asyncSetUp(self):
-        from glide_brain.semantic_gate import FastRoute, TurnVerdict
+        from glide_brain.semantic_gate import FastRoute, TurnRoute, TurnVerdict
 
         cfg = config.at_providers(json.loads(json.dumps(config.DEFAULTS)))
         cfg["realtime"].update(model="", speak=False, stream=False, head_start=False, fast_route=False)
@@ -726,11 +732,13 @@ class Turns(unittest.IsolatedAsyncioTestCase):
         async def fake_route(*a, **kw):
             return FastRoute("plan")
 
+        async def fake_classify_and_route(text, **kw):
+            v = await fake_classify(text, **kw)
+            return TurnRoute(v, FastRoute("plan"))
+
         self.f.semantic_gate.classify_turn = fake_classify
         self.f.semantic_gate.route_fast = fake_route
-
-        async def judge(*a, **kw):
-            return self.kind
+        self.f.semantic_gate.classify_and_route = fake_classify_and_route
 
         async def drive(goal, turn0, first=None):
             self.drives.append(goal)
@@ -741,9 +749,6 @@ class Turns(unittest.IsolatedAsyncioTestCase):
         async def reach():
             pass
         self.f._reach = reach
-        p = mock.patch.object(captions, "intent", judge)
-        p.start()
-        self.addCleanup(p.stop)
         self.f.start()
         await asyncio.sleep(0.05)
 
@@ -793,14 +798,24 @@ class Turns(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((self.f.task_open, self.f.past, self.f.set_aside), (False, [], None), words)
 
     async def test_stop_that_the_final_text_misheard(self):
+        from glide_brain.semantic_gate import FastRoute, TurnRoute, TurnVerdict
         # Partial ASR hint ("停下") is passed to SemanticGate alongside misheard final ("听下。")
         seen_partials = []
 
-        async def partial_aware_intent(llm, text, running, past, log, *, partial="", awaiting_answer=False):
-            seen_partials.append((partial, text))
-            return "stop" if partial == "停下" else "command"
+        async def partial_aware_classify(text, *, partial_hint="", **kw):
+            seen_partials.append((partial_hint, text))
+            if partial_hint == "停下":
+                return TurnVerdict("STOP", True, True)
+            return TurnVerdict("COMMAND", True, True)
 
-        with mock.patch.object(captions, "intent", partial_aware_intent):
+        async def partial_aware_cr(text, **kw):
+            return TurnRoute(await partial_aware_classify(text, **kw), FastRoute("plan"))
+
+        orig_ct = self.f.semantic_gate.classify_turn
+        orig_cr = self.f.semantic_gate.classify_and_route
+        self.f.semantic_gate.classify_turn = partial_aware_classify
+        self.f.semantic_gate.classify_and_route = partial_aware_cr
+        try:
             for partial, final, stops in (("停下", "听下。", True), ("停", "停车场在哪", False), ("打开", "打开", False)):
                 self.f.past.clear()
                 self.drives.clear()
@@ -810,6 +825,9 @@ class Turns(unittest.IsolatedAsyncioTestCase):
                 self.f.heard(final)
                 await asyncio.sleep(0.45)
                 self.assertEqual(len(self.drives), 1 if stops else 2, final)
+        finally:
+            self.f.semantic_gate.classify_turn = orig_ct
+            self.f.semantic_gate.classify_and_route = orig_cr
         self.assertIn(("停下", "听下。"), seen_partials)
 
     async def test_sentence_that_never_ends(self):

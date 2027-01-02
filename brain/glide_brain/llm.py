@@ -48,6 +48,7 @@ class LLM:
         self.last_ms = 0.0
         self.last_usage: dict = {}
         self.last_note = ""
+        self.last_prompt_addendum = ""
         self.unsent: dict[object, float] = {}
         self.t_ask = 0.0
         self.socks: list = []
@@ -56,7 +57,7 @@ class LLM:
         now = time.perf_counter()
         return any(now - t > 2 for t in self.unsent.values()) or now - self.t_ask > 2 and any(map(_on_its_way, self.socks))
 
-    async def json(self, messages: list[dict], max_tokens: int = 1200) -> dict:
+    async def json(self, messages: list[dict], max_tokens: int = 1200, *, timeout: float | None = None) -> dict:
         t0 = time.perf_counter()
         extra = dict(self.spec.get("extra") or {})
         eff = str(extra.get("reasoning_effort") or "none").lower()
@@ -72,12 +73,22 @@ class LLM:
             body["response_format"] = {"type": "json_object"}
         last_err = ""
         stripped_rf = False
-        for _ in range(3):
-            r = await self.http.post(
-                self.spec["base_url"].rstrip("/") + "/chat/completions",
-                json=body,
-                headers={"Authorization": f"Bearer {self.key}"},
-            )
+        post_kwargs: dict = {}
+        if timeout is not None:
+            post_kwargs["timeout"] = float(timeout)
+        for attempt in range(3):
+            try:
+                r = await self.http.post(
+                    self.spec["base_url"].rstrip("/") + "/chat/completions",
+                    json=body,
+                    headers={"Authorization": f"Bearer {self.key}"},
+                    **post_kwargs,
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+                if attempt < 2:
+                    await asyncio.sleep(0.15 * (attempt + 1))
+                continue
             if r.status_code == 400 and auto_rf and not stripped_rf and "response_format" in body:
                 stripped_rf = True
                 body = {k: v for k, v in body.items() if k != "response_format"}
@@ -224,6 +235,7 @@ class LLM:
                 body["response_format"] = {"type": "json_object"}
         errs: list[str] = []
         self.last_note = ""
+        self.last_prompt_addendum = ""
         self.unsent.clear()
         self.t_ask = t0
         plain = {k: v for k, v in body.items() if k not in harder} | {
@@ -239,14 +251,18 @@ class LLM:
         started = asyncio.Event()
         # Only pass incremental `on_action` to the primary un-hedged attempt so sibling hedged tries never double-emit.
         stream_cb_used = [False]
+        try_addenda: dict[asyncio.Task, str] = {}
 
-        def _make_try(req_body: dict) -> asyncio.Task:
+        def _make_try(req_body: dict, addendum: str = "") -> asyncio.Task:
             cb = on_action if (on_action is not None and not stream_cb_used[0]) else None
             if cb is not None:
                 stream_cb_used[0] = True
-            return asyncio.create_task(self._bounded(req_body, started, on_action=cb))
+            tk = asyncio.create_task(self._bounded(req_body, started, on_action=cb))
+            try_addenda[tk] = addendum
+            return tk
 
-        tries = {_make_try(body)}
+        cur_addendum = ""
+        tries = {_make_try(body, cur_addendum)}
         sent, second, stripped_rf = 1, False, False
         first_words = asyncio.create_task(started.wait())
         try:
@@ -261,13 +277,15 @@ class LLM:
                     second = True
                     sent += 1
                     errs.append(f"nothing after {late_s:.1f} s, asked again")
-                    tries.add(_make_try(body))
+                    tries.add(_make_try(body, cur_addendum))
                     continue
                 for t in done & tries:
                     tries.discard(t)
+                    win_addendum = try_addenda.pop(t, "")
                     obj, usage, err, fatal = t.result()
                     if obj is not None:
                         self.last_usage, self.last_note = usage, "; ".join(errs)
+                        self.last_prompt_addendum = win_addendum
                         self.last_ms = (time.perf_counter() - t0) * 1000
                         return obj
                     errs.append(f"{err[:200]} after {(time.perf_counter() - t0) * 1000:.0f} ms")
@@ -281,7 +299,7 @@ class LLM:
                                 sib.cancel()
                             tries.clear()
                             sent += 1
-                            tries.add(_make_try(body))
+                            tries.add(_make_try(body, cur_addendum))
                             break
                         raise RuntimeError(f"{self.spec['model']}: {err}")
                     if err.startswith(("thinks aloud", "no JSON")):
@@ -301,7 +319,8 @@ class LLM:
                             )
                             if str(effort or "").lower() == "high":
                                 base_body["reasoning_effort"] = effort
-                            body = {**base_body, "messages": [*plain["messages"], {"role": "user", "content": nudge.strip()}]}
+                            cur_addendum = nudge.strip()
+                            body = {**base_body, "messages": [*plain["messages"], {"role": "user", "content": cur_addendum}]}
                     elif err == TOO_LONG:
                         fast_plain = dict(plain)
                         if str(effort or "").lower() == "high":
@@ -312,14 +331,28 @@ class LLM:
                                 fast_plain["reasoning"] = {"effort": effort}
                         elif "reasoning_effort" in fast_plain or "reasoning_effort" in (self.spec.get("extra") or {}):
                             fast_plain["reasoning_effort"] = "none"
-                        body = {
-                            **fast_plain,
-                            "messages": [*plain["messages"], {"role": "user", "content": "Stop reasoning and reply now with ONLY the JSON action plan."}],
-                        }
+                        elif "reasoning" in fast_plain:
+                            fast_plain["reasoning"] = {"effort": "low"}
+                        cur_addendum = "Stop reasoning and reply now with ONLY the JSON action plan."
+                        if "messages" in plain:
+                            body = {
+                                **fast_plain,
+                                "messages": [*plain["messages"], {"role": "user", "content": cur_addendum}],
+                            }
+                        elif "input" in plain:
+                            body = {
+                                **fast_plain,
+                                "input": [
+                                    *plain["input"],
+                                    {"role": "user", "content": [{"type": "input_text", "text": cur_addendum}]},
+                                ],
+                            }
+                        else:
+                            body = fast_plain
                 if not tries and sent < 4:
                     await asyncio.sleep(1.0 * (sent - 1) if sent > 1 else 0.35)
                     sent += 1
-                    tries.add(_make_try(body))
+                    tries.add(_make_try(body, cur_addendum))
             raise RuntimeError(f"{self.spec['model']}: {errs[-1] if errs else 'no answer'}")
         finally:
             for t in (*tries, first_words):

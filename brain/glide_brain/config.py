@@ -42,8 +42,9 @@ DEFAULTS = {
         "shot_px": 960,
         "check_s": 4,
     },
-    # System-2 Code Brain: synthesizes 30-60 Hz sandboxed visual/audio controllers,
-    # pure-math solvers, and (only when explicitly enabled) desktop shell commands.
+    # System-2 Code Brain & Onsight-CUA local shell/file tools:
+    # synthesizes 30-60 Hz sandboxed visual/audio controllers, pure-math solvers,
+    # and runs secret-isolated local shell/file workflows (set allow_shell=False for GUI-only evals).
     "system2": {
         **_DS_PRECISE,
         "allow_controller": True,
@@ -67,11 +68,12 @@ DEFAULTS = {
         "model": "",
         "lang": "zh",
         "slices": 1,
-        "plan_shot_px": 1600,
-        "plan_shot_quality": 0.80,
+        "plan_shot_px": 1280,
+        "plan_shot_quality": 0.78,
         "som": True,
         "shared_kv": True,
-        "kv_live_images": 3,
+        "kv_live_images": 6,
+        "kv_keep_images": 2,
         "stream_act": False,
         "silence_ms": 450,
         "max_rounds": 24,

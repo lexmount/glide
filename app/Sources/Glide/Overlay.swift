@@ -424,7 +424,7 @@ final class Overlay: NSObject, NSTextFieldDelegate {
             attributes: [.foregroundColor: NSColor(white: 1, alpha: 0.4), .font: NSFont.systemFont(ofSize: 14)])
         orb.setState(idle && listening ? "armed" : (idle ? "idle" : state))
 
-        let hasDetail = !steps.isEmpty || (["done", "error"].contains(state) && text.count > 26)
+        let hasDetail = cardOpen || !steps.isEmpty || (["done", "error"].contains(state) && text.count > 26)
         chip.isHidden = !hasDetail
         let chipTitle = cardOpen ? "Hide" : (steps.isEmpty ? "Details" : "\(steps.count) step\(steps.count == 1 ? "" : "s")")
         style(chip, title: chipTitle, size: 12, color: NSColor(white: 1, alpha: 0.8), bg: NSColor(white: 1, alpha: 0.1))

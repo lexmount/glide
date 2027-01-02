@@ -2,12 +2,43 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import hashlib
+import json
+import math
 import socket
 import unicodedata
 from typing import Any
 
 import httpx
+
+
+class OversizedInt:
+    """Bounded marker for JSON integers exceeding safe digit limits (avoids int-str DoS while preserving object structure)."""
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw: str) -> None:
+        self.raw = raw[:64]
+
+    def __repr__(self) -> str:
+        return f"OversizedInt({self.raw!r})"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, OversizedInt) and self.raw == other.raw
+
+    def __hash__(self) -> int:
+        return hash(("OversizedInt", self.raw))
+
+
+def safe_json_loads(raw: str | bytes) -> Any:
+    """Decode JSON without raising ValueError on >4300-digit integers, tagging oversized ints as OversizedInt."""
+    def _parse_int(s: str) -> int | OversizedInt:
+        if len(s) > 32:
+            return OversizedInt(s)
+        return int(s)
+
+    return json.loads(raw, parse_int=_parse_int)
 
 _SENTENCE_END = frozenset("\u3002\uff01\uff1f!?\uff1b;")
 _TRAILING_PUNCT = " \t\r\n.!\uff01?\uff1f,\uff0c\u3002~\uff5e\u2026;\uff1b:\uff1a"
@@ -60,25 +91,730 @@ def normalize_key(text: str) -> str:
     return "".join(ch for ch in (text or "").lower() if ch.isalnum())
 
 
-def is_submit_combo(combo: str) -> bool:
-    """True for Return/Enter submission shortcuts (exact 1:1 parity with Input.key)."""
+_PRIMARY_PASTE_MODS = frozenset({
+    "cmd", "command", "primary", "meta", "meta_l", "meta_r", "super", "super_l", "super_r",
+    "win", "ctrl", "ctrl_l", "ctrl_r", "control", "control_l", "control_r",
+})
+_SHIFT_MODS = frozenset({"shift", "shift_l", "shift_r"})
+_ALT_MODS = frozenset({"alt", "alt_l", "alt_r", "option", "opt", "iso_level3_shift"})
+_ALL_KEY_MODS = _PRIMARY_PASTE_MODS | _SHIFT_MODS | _ALT_MODS
+_PASTE_INSERT_KEYS = frozenset({"insert", "ins", "kp_insert", "keypad_insert", "numpad_insert"})
+_SUBMIT_MAIN_KEYS = frozenset({"return", "enter", "kp_enter", "numpad_enter", "keypad_enter"})
+SUBMIT_HOLD_KEYS = _SUBMIT_MAIN_KEYS
+DISALLOWED_HOLD_KEYS = _SUBMIT_MAIN_KEYS | frozenset({
+    "escape", "esc", "tab", "iso_left_tab", "kp_tab",
+    "backspace", "bs", "delete", "del", "forwarddelete",
+    "kp_delete", "keypad_delete", "numpad_delete",
+})
+_MAX_INT64 = (1 << 63) - 1
+
+
+def parse_element_id(raw: Any, *, field: str = "id", allow_str: bool = True) -> tuple[int | None, str | None]:
+    """Strictly parse a non-negative 64-bit signed integer element ID (ASCII digits only)."""
+    if isinstance(raw, bool) or raw is None:
+        return None, f"invalid element {field}: {raw!r}"
+    if isinstance(raw, int):
+        val = raw
+    elif allow_str and isinstance(raw, str):
+        s = raw.strip(" \t")
+        if not s or len(s) > 19 or not all("0" <= ch <= "9" for ch in s):
+            return None, f"invalid element {field}: {raw!r}"
+        val = int(s)
+    else:
+        return None, f"invalid element {field}: {raw!r}"
+    if val < 0 or val > _MAX_INT64:
+        return None, f"invalid element {field}: {raw!r}"
+    return val, None
+
+
+_QUIT_CMD_MODS = frozenset({
+    "cmd", "command", "super", "super_l", "super_r", "meta", "meta_l", "meta_r", "primary",
+})
+_LINUX_QUIT_MODS = _QUIT_CMD_MODS | frozenset({
+    "ctrl", "ctrl_l", "ctrl_r", "control", "control_l", "control_r", "lctrl", "rctrl",
+})
+_CANONICAL_HOLD_KEY_ALIASES: dict[str, str] = {
+    "control": "ctrl",
+    "ctrl_l": "ctrl",
+    "ctrl_r": "ctrl",
+    "control_l": "ctrl",
+    "control_r": "ctrl",
+    "lctrl": "ctrl",
+    "rctrl": "ctrl",
+    "command": "cmd",
+    "cmd_l": "cmd",
+    "cmd_r": "cmd",
+    "command_l": "cmd",
+    "command_r": "cmd",
+    "primary": "cmd",
+    "super_l": "cmd",
+    "super_r": "cmd",
+    "super": "cmd",
+    "win": "cmd",
+    "meta": "cmd",
+    "meta_l": "cmd",
+    "meta_r": "cmd",
+    "option": "alt",
+    "opt": "alt",
+    "alt_l": "alt",
+    "alt_r": "alt",
+    "option_l": "alt",
+    "option_r": "alt",
+    "shift_l": "shift",
+    "shift_r": "shift",
+    "enter": "return",
+    "kp_enter": "kp_enter",
+    "keypad_enter": "kp_enter",
+    "numpad_enter": "kp_enter",
+    "esc": "escape",
+    "del": "delete",
+    "bs": "backspace",
+    "ins": "insert",
+    "kp_insert": "insert",
+    "keypad_insert": "insert",
+    "numpad_insert": "insert",
+    "spacebar": "space",
+    "pgup": "page_up",
+    "pageup": "page_up",
+    "page_up": "page_up",
+    "prior": "page_up",
+    "pgdn": "page_down",
+    "pagedown": "page_down",
+    "page_down": "page_down",
+    "next": "page_down",
+    "arrowleft": "left",
+    "arrowright": "right",
+    "arrowup": "up",
+    "arrowdown": "down",
+    ",": "comma",
+    ".": "period",
+    "dot": "period",
+    "/": "slash",
+    ";": "semicolon",
+    "-": "minus",
+    "dash": "minus",
+    "=": "equal",
+    "equals": "equal",
+    "[": "bracketleft",
+    "]": "bracketright",
+    "'": "apostrophe",
+    "quote": "apostrophe",
+    "\\": "backslash",
+    "`": "grave",
+    "backtick": "grave",
+    "+": "plus",
+    " ": "space",
+}
+_LINUX_HOLD_KEY_OVERRIDES: dict[str, str] = {
+    "cmd": "ctrl",
+    "command": "ctrl",
+    "cmd_l": "ctrl",
+    "cmd_r": "ctrl",
+    "command_l": "ctrl",
+    "command_r": "ctrl",
+    "primary": "ctrl",
+    "super": "super",
+    "super_l": "super",
+    "super_r": "super",
+    "win": "super",
+    "meta": "super",
+    "meta_l": "super",
+    "meta_r": "super",
+}
+
+
+def canonical_hold_key(key: str, *, is_linux: bool = False) -> str:
+    """Canonical lowercase key name collapsing platform-equivalent modifier and key aliases."""
+    if key == " ":
+        return "space"
+    low = str(key or "").strip(" \t").lower()
+    if is_linux and low in _LINUX_HOLD_KEY_OVERRIDES:
+        return _LINUX_HOLD_KEY_OVERRIDES[low]
+    return _CANONICAL_HOLD_KEY_ALIASES.get(low, low)
+
+
+def canonical_int_hint(raw: Any, *, min_val: int = -300, max_val: int = 300) -> int | None:
+    """Return the exact integer value represented by a rejected numeric string or whole float (e.g. '3' or 3.0)."""
+    if type(raw) is bool or raw is None:
+        return None
+    if type(raw) is int:
+        return raw if min_val <= raw <= max_val else None
+    if type(raw) is float:
+        if math.isfinite(raw) and raw.is_integer():
+            iv = int(raw)
+            return iv if min_val <= iv <= max_val else None
+        return None
+    if isinstance(raw, str):
+        s = raw.strip(" \t")
+        if not s or len(s) > 64:
+            return None
+        try:
+            dv = Decimal(s)
+        except InvalidOperation:
+            return None
+        if not dv.is_finite() or dv < min_val or dv > max_val:
+            return None
+        if dv == dv.to_integral_value():
+            return int(dv)
+    return None
+
+
+def has_url_scheme(s: str) -> bool:
+    """True for absolute URIs with a valid RFC 3986 scheme (including `https://`, `about:blank`, `data:...`, `file:...`)."""
+    raw = str(s or "").strip()
+    colon = raw.find(":")
+    if colon <= 0:
+        return False
+    scheme = raw[:colon]
+    if not scheme[0].isalpha():
+        return False
+    return all(ch.isalnum() or ch in "+-." for ch in scheme[1:])
+
+
+def parse_strict_int(
+    raw: Any,
+    *,
+    field: str = "dy",
+    min_val: int = -300,
+    max_val: int = 300,
+) -> tuple[int | None, str | None]:
+    """Strictly parse an exact integer (rejecting None, bool, float, and string inputs)."""
+    if type(raw) is not int:
+        return None, f"invalid {field} (expected integer): {raw!r}"
+    if raw < min_val or raw > max_val:
+        return None, f"{field} out of range [{min_val}, {max_val}]: {raw!r}"
+    return raw, None
+
+
+def is_quit_combo(combo: str, *, linux_quit: bool = False) -> bool:
+    """True for app-quit shortcuts regardless of modifier alias or spacing around '+'."""
     if not combo:
         return False
     parts = [p.strip(" \t") for p in combo.lower().split("+")]
-    if not parts:
+    if not parts or any(not p for p in parts):
+        return False
+    mods = {p for p in parts if p in _ALL_KEY_MODS}
+    mains = [p for p in parts if p not in _ALL_KEY_MODS]
+    q_mods = _LINUX_QUIT_MODS if linux_quit else _QUIT_CMD_MODS
+    return mains == ["q"] and bool(mods & q_mods)
+
+
+def is_quit_hold(keys: Any, prev_held: Any = (), *, linux_quit: bool = False) -> bool:
+    """True when holding `keys` (combined with `prev_held`) activates a quit chord."""
+    cur = {str(k).strip(" \t").lower() for k in (keys or ()) if str(k).strip(" \t")}
+    prev = {str(k).strip(" \t").lower() for k in (prev_held or ()) if str(k).strip(" \t")}
+    eff = cur | prev
+    q_mods = _LINUX_QUIT_MODS if linux_quit else _QUIT_CMD_MODS
+    return "q" in eff and bool(eff & q_mods)
+
+
+def key_triggers_quit_with_held(combo: str, held_keys: Any, *, linux_quit: bool = False) -> bool:
+    """True when pressing `combo` while `held_keys` are down activates a quit chord."""
+    if is_quit_combo(combo, linux_quit=linux_quit):
+        return True
+    if not combo or not held_keys:
+        return False
+    parts = [p.strip(" \t") for p in combo.lower().split("+")]
+    if not parts or any(not p for p in parts):
+        return False
+    mods = {p for p in parts if p in _ALL_KEY_MODS}
+    mains = [p for p in parts if p not in _ALL_KEY_MODS]
+    held_low = {str(k).strip(" \t").lower() for k in held_keys if str(k).strip(" \t")}
+    eff_mods = mods | (held_low & _ALL_KEY_MODS)
+    eff_mains = set(mains) | (held_low - _ALL_KEY_MODS)
+    q_mods = _LINUX_QUIT_MODS if linux_quit else _QUIT_CMD_MODS
+    return "q" in eff_mains and bool(eff_mods & q_mods)
+
+
+def text_triggers_quit_with_held(text: str, held_keys: Any, *, linux_quit: bool = False) -> bool:
+    """True when typing `text` while a quit modifier is held can trigger Cmd/Ctrl+Q."""
+    if not text or not held_keys:
+        return False
+    held_low = {str(k).strip(" \t").lower() for k in held_keys if str(k).strip(" \t")}
+    q_mods = _LINUX_QUIT_MODS if linux_quit else _QUIT_CMD_MODS
+    if not (held_low & q_mods):
+        return False
+    return "q" in str(text).lower()
+
+
+def _canonical_combo_str(raw_combo: str, *, is_linux: bool = False) -> str:
+    s = str(raw_combo or "").strip(" \t")
+    if not s:
+        return ""
+    if s == "+":
+        return "plus"
+    raw_parts = s.split("+")
+    parts: list[str] = []
+    i = 0
+    while i < len(raw_parts):
+        tok = raw_parts[i].strip(" \t").lower()
+        if not tok:
+            if i + 1 < len(raw_parts) and raw_parts[i + 1].strip(" \t") == "":
+                parts.append("plus")
+                i += 2
+                continue
+            return s.lower()
+        parts.append(tok)
+        i += 1
+    mods = sorted({canonical_hold_key(p, is_linux=is_linux) for p in parts if p in _ALL_KEY_MODS})
+    mains = [canonical_hold_key(p, is_linux=is_linux) for p in parts if p not in _ALL_KEY_MODS]
+    return "+".join(mods + mains)
+
+
+_CANON_NUM_KEYS = frozenset({
+    "x", "y", "x1", "y1", "x2", "y2", "from_x", "from_y", "to_x", "to_y",
+    "start_x", "start_y", "end_x", "end_y", "dy", "dx", "times", "duration_ms", "ms", "id", "to_id",
+})
+
+
+def _canon_num_val(v: Any) -> Any:
+    if type(v) is float and math.isfinite(v):
+        if v == 0.0:
+            return 0
+        if v.is_integer():
+            return int(v)
+        return v
+    return v
+
+
+def canonical_call_signature(call_name: str, raw_args: Any, *, is_linux: bool = False) -> str:
+    """Canonical semantic signature for anonymous tool calls, normalizing formatting, aliases, and defaults."""
+    name_s = str(call_name or "").strip().lower()
+    if isinstance(raw_args, str):
+        try:
+            parsed = safe_json_loads(raw_args)
+            canon_args: Any = parsed
+        except ValueError:
+            canon_args = raw_args.strip()
+    else:
+        canon_args = raw_args
+    if isinstance(canon_args, dict):
+        norm_d = dict(canon_args)
+        if name_s == "key":
+            if isinstance(norm_d.get("combo"), str):
+                norm_d["combo"] = _canonical_combo_str(norm_d["combo"], is_linux=is_linux)
+            if "times" not in norm_d:
+                norm_d["times"] = 1
+        elif name_s == "hold_keys":
+            if isinstance(norm_d.get("keys"), list) and all(isinstance(k, str) for k in norm_d["keys"]):
+                norm_d["keys"] = sorted({canonical_hold_key(k, is_linux=is_linux) for k in norm_d["keys"] if (k == " " or k.strip(" \t"))})
+            if "duration_ms" not in norm_d:
+                norm_d["duration_ms"] = 0
+        # Canonicalize boolean flags (including 0/1 numeric & string "true"/"false" -> bool) and strip default False!
+        for def_bool_k in ("irreversible", "replace", "enter", "double", "right", "hold", "keystrokes", "keys"):
+            if def_bool_k in norm_d:
+                bv = norm_d[def_bool_k]
+                if type(bv) is int and bv in (0, 1):
+                    norm_d[def_bool_k] = bool(bv)
+                elif type(bv) is float and bv in (0.0, 1.0):
+                    norm_d[def_bool_k] = bool(int(bv))
+                elif isinstance(bv, str):
+                    bl = bv.strip().lower()
+                    if bl in ("true", "1", "yes"):
+                        norm_d[def_bool_k] = True
+                    elif bl in ("false", "0", "no", ""):
+                        norm_d[def_bool_k] = False
+                if norm_d.get(def_bool_k) is False:
+                    norm_d.pop(def_bool_k, None)
+        for num_k in _CANON_NUM_KEYS:
+            if num_k in norm_d:
+                norm_d[num_k] = _canon_num_val(norm_d[num_k])
+        for pt_k in ("path", "points", "now", "to"):
+            if isinstance(norm_d.get(pt_k), list):
+                norm_d[pt_k] = [
+                    [_canon_num_val(c) for c in item] if isinstance(item, list) else _canon_num_val(item)
+                    for item in norm_d[pt_k]
+                ]
+        canon_args = norm_d
+    return json.dumps(
+        [name_s, canon_args],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    )
+
+
+def hint_repeat_count(raw_hint: str, *, default: int = 1, max_val: int = 20) -> int:
+    """Extract an integer `times` repeat count from a truncated JSON fragment without regexes."""
+    if not raw_hint or not isinstance(raw_hint, str):
+        return default
+    unesc = _unescape_json_fragment(raw_hint)
+    low = unesc.lower()
+    idx = 0
+    best = default
+    while True:
+        pos = low.find('"times"', idx)
+        if pos < 0:
+            break
+        j = pos + 7
+        n = len(low)
+        while j < n and low[j] in " \t\r\n:":
+            j += 1
+        if j < n and low[j] in ('"', "'"):
+            j += 1
+            while j < n and low[j] in " \t":
+                j += 1
+        if j < n and low[j] == "+":
+            j += 1
+        k = j
+        while k < n and low[k].isdigit():
+            k += 1
+        if k > j:
+            if k - j > 9:
+                best = max(best, max_val + 1)
+            else:
+                try:
+                    v = int(low[j:k])
+                    if v > max_val:
+                        best = max(best, max_val + 1)
+                    elif v >= 1:
+                        best = max(best, v)
+                except ValueError:
+                    pass
+        idx = pos + 7
+    return best
+
+
+def _unescape_json_fragment(raw: str) -> str:
+    """Decode JSON string escapes (\\t, \\uXXXX, etc.) in a truncated fragment without regexes."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    simple = {"t": "\t", "n": "\n", "r": "\r", "b": "\b", "f": "\f", '"': '"', "\\": "\\", "/": "/"}
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+            if nxt == "u" and i + 6 <= n:
+                hex_part = raw[i + 2 : i + 6]
+                if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                    out.append(chr(int(hex_part, 16)))
+                    i += 6
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def hint_looks_like_submit_combo(raw_hint: str) -> bool:
+    """Zero-regex detector for submit/Return shortcuts inside raw or JSON-escaped truncated argument hints."""
+    if not raw_hint:
+        return False
+    low = _unescape_json_fragment(str(raw_hint)).lower()
+    return any(tok in low for tok in ("return", "enter", "kp_enter", "keypad_enter", "numpad_enter"))
+
+
+def hint_looks_like_paste_combo(raw_hint: str, held_keys: Any = ()) -> bool:
+    """Zero-regex detector for recognizable paste shortcuts inside truncated JSON/argument hints."""
+    if not raw_hint:
+        return False
+    low = _unescape_json_fragment(str(raw_hint)).lower()
+    held_low = {str(k).strip(" \t").lower() for k in (held_keys or ()) if str(k).strip(" \t")}
+    held_mods = held_low & _ALL_KEY_MODS
+    # Extract contiguous runs of shortcut characters (letters, digits, '_', '+', spaces/tabs)
+    # and normalize whitespace around '+' so 'ctrl + v', 'control_l+v', 'ctrl+v+return', 'shift+kp_insert+enter' all match.
+    buf: list[str] = []
+    segs: list[str] = []
+    for ch in low:
+        if ch.isalnum() or ch in ("_", "+", " ", "\t", "-"):
+            buf.append(ch)
+        else:
+            if buf:
+                segs.append("".join(buf))
+                buf.clear()
+    if buf:
+        segs.append("".join(buf))
+    for seg in segs:
+        if "+" in seg:
+            parts = [p.strip(" \t") for p in seg.split("+")]
+            cleaned: list[str] = []
+            for idx, part in enumerate(parts):
+                toks = part.split()
+                if not toks:
+                    continue
+                if idx == 0:
+                    cleaned.append(toks[-1])
+                elif idx == len(parts) - 1:
+                    cleaned.append(toks[0])
+                else:
+                    cleaned.extend(toks)
+            if not cleaned:
+                continue
+            mods = {p for p in cleaned if p in _ALL_KEY_MODS} | held_mods
+            mains = [p for p in cleaned if p not in _ALL_KEY_MODS]
+            if "v" in mains and bool(mods & _PRIMARY_PASTE_MODS):
+                return True
+            if any(m in _PASTE_INSERT_KEYS for m in mains) and bool(mods & _SHIFT_MODS):
+                return True
+        elif held_mods:
+            toks = [t for t in seg.split() if t]
+            if (held_mods & _PRIMARY_PASTE_MODS) and "v" in toks:
+                return True
+            if (held_mods & _SHIFT_MODS) and any(t in _PASTE_INSERT_KEYS for t in toks):
+                return True
+    return False
+
+
+def has_ambiguous_scope_guard(
+    pid: int,
+    app: str,
+    unverified_by_pid: dict[int, dict[str, Any]] | None,
+    unverified_by_app: dict[str, dict[str, Any]] | None,
+    verified_by_pid: dict[int, dict[str, Any]] | None,
+    verified_by_app: dict[str, dict[str, Any]] | None,
+) -> bool:
+    """True when scope identity is incomplete (`pid==0` or empty `app`) while another target holds a guard."""
+    app_low = (app or "").strip().lower()
+    up = unverified_by_pid if isinstance(unverified_by_pid, dict) else {}
+    ua = unverified_by_app if isinstance(unverified_by_app, dict) else {}
+    vp = verified_by_pid if isinstance(verified_by_pid, dict) else {}
+    va = verified_by_app if isinstance(verified_by_app, dict) else {}
+    if int(pid or 0) == 0:
+        if up or vp:
+            return True
+        if any(k != app_low for k in ua):
+            return True
+        if any(k != app_low for k in va):
+            return True
+        return False
+    if not app_low:
+        if ua or va:
+            return True
+    return False
+
+
+def text_triggers_paste_with_held(text: str, held_keys: Any) -> bool:
+    """True when typing `text` while a primary paste modifier is held can trigger clipboard paste."""
+    if not text or not held_keys:
+        return False
+    held_mods = {
+        str(k).strip(" \t").lower()
+        for k in held_keys
+        if str(k).strip(" \t").lower() in _ALL_KEY_MODS
+    }
+    if not (held_mods & _PRIMARY_PASTE_MODS):
+        return False
+    return "v" in str(text).lower()
+
+
+def resolve_scoped_target(
+    pid: int,
+    app: str,
+    by_pid: dict[int, dict[str, Any]] | None,
+    zero_by_app: dict[str, dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Resolve active paste-lock / verified-target across PID, PID-0 app-name, and unbound cold scopes.
+
+    - Positive `pid` matches its own `by_pid[pid]`, a PID-0 entry for the same app, or an unbound
+      `zero_by_app[""]` entry, without cross-contaminating a different positive PID of the same app.
+    - Zero `pid` matches `zero_by_app[app]`, ANY positive-PID entry in `by_pid` belonging to `app`,
+      or an unbound `zero_by_app[""]` entry.
+    """
+    app_low = (app or "").strip().lower()
+    bp = by_pid if isinstance(by_pid, dict) else {}
+    zb = zero_by_app if isinstance(zero_by_app, dict) else {}
+    if pid > 0:
+        if pid in bp:
+            return bp[pid]
+        if app_low and app_low in zb:
+            return zb[app_low]
+        if "" in zb:
+            return zb[""]
+        return None
+    if app_low and app_low in zb:
+        return zb[app_low]
+    if app_low:
+        for entry in bp.values():
+            if isinstance(entry, dict) and str(entry.get("app") or "").strip().lower() == app_low:
+                return entry
+    if "" in zb:
+        return zb[""]
+    return None
+
+
+def record_scoped_target(
+    pid: int,
+    app: str,
+    entry: dict[str, Any],
+    by_pid: dict[int, dict[str, Any]],
+    zero_by_app: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Store a paste-lock / verified-target entry in the PID or PID-0/unbound table."""
+    app_low = (app or "").strip().lower()
+    stamped = {**entry, "pid": int(pid or 0), "app": app_low}
+    if int(pid or 0) > 0:
+        by_pid[int(pid)] = stamped
+    else:
+        zero_by_app[app_low] = stamped
+    return stamped
+
+
+def clear_scoped_target(
+    pid: int,
+    app: str,
+    by_pid: dict[int, dict[str, Any]] | None,
+    zero_by_app: dict[str, dict[str, Any]] | None,
+    *,
+    clear_unbound: bool = False,
+) -> None:
+    """Clear only the exact matching PID / PID-0 scope without disturbing ambiguous or sibling instances.
+
+    A positive PID `p > 0` clears ONLY `by_pid[p]` — never an ambiguous `zero_by_app[app]` or
+    unbound `zero_by_app[""]` lock that may belong to another same-named instance!
+    """
+    app_low = (app or "").strip().lower()
+    if int(pid or 0) > 0:
+        if isinstance(by_pid, dict):
+            by_pid.pop(int(pid), None)
+    else:
+        if isinstance(zero_by_app, dict):
+            zero_by_app.pop(app_low, None)
+            if clear_unbound and not app_low:
+                zero_by_app.pop("", None)
+
+
+def has_disallowed_key_whitespace(combo: str) -> bool:
+    """True when a key combo contains CR/LF, NBSP, vertical tab, zero-width, or control characters."""
+    for ch in str(combo or ""):
+        cp = ord(ch)
+        if cp < 32 and ch != "\t":
+            return True
+        if ch.isspace() and ch not in (" ", "\t"):
+            return True
+        if cp in (0x200B, 0x200C, 0x200D, 0xFEFF):
+            return True
+    return False
+
+
+def is_paste_combo(combo: str) -> bool:
+    """True for paste key shortcuts (`cmd+v`, `command+v`, `ctrl+v`, `Control_L+v`, `primary+v`, `shift+insert`, etc.)."""
+    if not combo:
+        return False
+    parts = [p.strip(" \t") for p in combo.lower().split("+")]
+    if not parts or any(not p for p in parts):
         return False
     mods: set[str] = set()
     keys: list[str] = []
     for p in parts:
-        if p in ("cmd", "command", "meta", "super", "win", "ctrl", "control", "shift", "alt", "option", "opt"):
+        if p in _ALL_KEY_MODS:
             mods.add(p)
         else:
             keys.append(p)
-    if keys != ["return"] and keys != ["enter"]:
+    if keys == ["v"] and bool(mods & _PRIMARY_PASTE_MODS):
+        return True
+    if len(keys) == 1 and keys[0] in _PASTE_INSERT_KEYS and bool(mods & _SHIFT_MODS):
+        return True
+    return False
+
+
+def is_paste_with_held(combo: str, held_keys: Any) -> bool:
+    """True when `combo` alone OR combined with currently held modifier keys triggers clipboard paste."""
+    if is_paste_combo(combo):
+        return True
+    if not combo or not held_keys:
         return False
-    if mods & {"shift", "alt", "option", "opt"}:
+    held_mods = [
+        str(k).strip(" \t").lower()
+        for k in held_keys
+        if str(k).strip(" \t").lower() in _ALL_KEY_MODS
+    ]
+    if not held_mods:
+        return False
+    return is_paste_combo("+".join([*held_mods, str(combo).strip(" \t").lower()]))
+
+
+def is_paste_hold(new_keys: Any, prev_held: Any = ()) -> bool:
+    """True when `new_keys` alone OR combined with `prev_held` engages a paste chord (`ctrl/cmd+v` or `shift+insert`)."""
+    if not new_keys:
+        return False
+    new_set = {str(k).strip(" \t").lower() for k in new_keys if str(k).strip(" \t")}
+    if not new_set:
+        return False
+    prev_set = {str(k).strip(" \t").lower() for k in (prev_held or ()) if str(k).strip(" \t")}
+    eff_set = new_set | prev_set
+    if ("v" in new_set and bool(eff_set & _PRIMARY_PASTE_MODS)) or (bool(new_set & _PRIMARY_PASTE_MODS) and "v" in eff_set):
+        return True
+    if (bool(new_set & _PASTE_INSERT_KEYS) and bool(eff_set & _SHIFT_MODS)) or (bool(new_set & _SHIFT_MODS) and bool(eff_set & _PASTE_INSERT_KEYS)):
+        return True
+    return False
+
+
+def parse_positive_int(
+    raw: Any,
+    *,
+    present: bool,
+    default: int = 1,
+    min_val: int = 1,
+    max_val: int = 100,
+    field: str = "times",
+) -> tuple[int | None, str | None]:
+    """Strictly parse a positive integer count; rejects `None`, booleans, non-integers, and out-of-range values."""
+    if not present:
+        return default, None
+    if isinstance(raw, bool) or raw is None:
+        return None, f"invalid {field}: {raw!r} (must be integer {min_val}..{max_val})"
+    if isinstance(raw, int):
+        val = raw
+    else:
+        return None, f"invalid {field}: {raw!r} (must be integer {min_val}..{max_val})"
+    if val < min_val or val > max_val:
+        return None, f"invalid {field}: {val} (must be between {min_val} and {max_val})"
+    return val, None
+
+
+def is_submit_combo(combo: str) -> bool:
+    """True for Return/Enter submission shortcuts (exact ASCII space/tab parity with Swift Input.key)."""
+    if not combo:
+        return False
+    parts = [p.strip(" \t") for p in combo.lower().split("+")]
+    if not parts or any(not p for p in parts):
+        return False
+    mods: set[str] = set()
+    keys: list[str] = []
+    for p in parts:
+        if p in _ALL_KEY_MODS:
+            mods.add(p)
+        else:
+            keys.append(p)
+    if len(keys) != 1 or keys[0] not in _SUBMIT_MAIN_KEYS:
+        return False
+    if mods & (_SHIFT_MODS | _ALT_MODS):
         return False
     return True
+
+
+def is_non_submit_enter_combo(combo: str) -> bool:
+    """True for valid non-submit newline combos such as `shift+enter` or `alt+return`."""
+    if not combo:
+        return False
+    parts = [p.strip(" \t") for p in combo.lower().split("+")]
+    if not parts or any(not p for p in parts):
+        return False
+    mods: set[str] = set()
+    keys: list[str] = []
+    for p in parts:
+        if p in _ALL_KEY_MODS:
+            mods.add(p)
+        else:
+            keys.append(p)
+    return len(keys) == 1 and keys[0] in _SUBMIT_MAIN_KEYS and bool(mods & (_SHIFT_MODS | _ALT_MODS))
+
+
+def looks_like_submit_combo(combo: str) -> bool:
+    """True for valid submit combos OR malformed Return/Enter attempts (excluding valid `shift+enter`/`alt+enter`)."""
+    if not combo:
+        return False
+    if is_submit_combo(combo):
+        return True
+    if is_non_submit_enter_combo(combo):
+        return False
+    low = combo.strip().lower()
+    return ("return" in low) or ("enter" in low)
 
 
 def tokenize_words(text: str) -> list[str]:
@@ -145,14 +881,14 @@ def is_meaningful_label(text: str) -> bool:
 
 
 def extract_numbers(text: str) -> list[float]:
-    """Extract all signed decimal numbers from a string without regexes."""
+    """Extract all signed decimal/scientific numbers from a string without regexes."""
     out: list[float] = []
     s = str(text or "")
     n = len(s)
     i = 0
     while i < n:
         ch = s[i]
-        if ch.isdigit() or (ch == "-" and i + 1 < n and s[i + 1].isdigit()):
+        if ch.isdigit() or (ch in ("-", "+") and i + 1 < n and s[i + 1].isdigit()):
             j = i + 1
             seen_dot = False
             while j < n:
@@ -164,9 +900,21 @@ def extract_numbers(text: str) -> list[float]:
                     j += 1
                 else:
                     break
+            # Consume scientific exponent (`1e2`, `1.5E-3`) as ONE number rather than two!
+            if j < n and s[j] in ("e", "E"):
+                ek = j + 1
+                if ek < n and s[ek] in ("+", "-"):
+                    ek += 1
+                em = ek
+                while em < n and s[em].isdigit():
+                    em += 1
+                if em > ek:
+                    j = em
             try:
-                out.append(float(s[i:j]))
-            except ValueError:
+                fv = float(s[i:j])
+                if math.isfinite(fv):
+                    out.append(fv)
+            except (ValueError, OverflowError):
                 pass
             i = j
         else:
@@ -474,6 +1222,24 @@ def _has_independent_repeat(
     return False
 
 
+def _slot_element_id(slot: Any) -> Any:
+    """Extract the numeric element ID from either a 2-tuple `('id', eid)` or app-scoped 4-tuple `('id', pid, app, eid)`."""
+    if isinstance(slot, tuple) and slot and slot[0] == "id":
+        if len(slot) == 2:
+            return slot[1]
+        if len(slot) == 4:
+            return slot[3]
+    return None
+
+
+def _slot_scope(slot: Any) -> tuple[int, str] | None:
+    """Extract `(pid, app)` scope from an app-scoped slot tuple (or None for legacy unscoped slots)."""
+    if isinstance(slot, tuple) and len(slot) >= 4 and slot[0] in ("id", "xy", "init", "moved"):
+        if isinstance(slot[1], int) and isinstance(slot[2], str):
+            return (slot[1], slot[2])
+    return None
+
+
 class FieldEditLedger:
     """Ordered per-target field-edit obligation ledger across retries and same-task updates."""
 
@@ -599,14 +1365,19 @@ class FieldEditLedger:
         """Return the resolved target plus any unbound non-token obligation that could alias `slot`."""
         cands: list[Any] = [self.resolve_target(slot)]
         slot_kind = slot[0] if (isinstance(slot, tuple) and len(slot) >= 1) else None
+        slot_scope = _slot_scope(slot)
         unbound_keys = list(dict.fromkeys([*self.pending.keys(), *self.composed.keys()]))
         for k in unbound_keys:
             if not (isinstance(k, tuple) and len(k) >= 1) or k[0] == "tok":
                 continue
             if k in cands:
                 continue
+            # Never alias slots across two different applications!
+            k_scope = _slot_scope(k)
+            if slot_scope is not None and k_scope is not None and slot_scope != k_scope:
+                continue
             # Two distinct explicit AX IDs refer to different elements; otherwise any unbound
-            # pre-token obligation (`("init", 0)` or `("id", ...)` vs implicit focus) may alias `slot`.
+            # pre-token obligation (`("init", ...)` or `("id", ...)` vs implicit focus) may alias `slot`.
             if slot_kind == "id" and k[0] == "id" and k != slot:
                 continue
             cands.append(k)
@@ -679,7 +1450,7 @@ class FieldEditLedger:
         """
         norm = text.replace("\r\n", "\n").replace("\r", "\n")
         cands = self.candidate_targets(slot)
-        slot_id = slot[1] if (isinstance(slot, tuple) and len(slot) == 2 and slot[0] == "id") else None
+        slot_id = _slot_element_id(slot)
         for c in cands:
             if _is_unidentified_slot(c) and self.has_unresolved(c):
                 scope = set(self._unidentified_scope.get(c, ())) | (set(editable_ids) if editable_ids else set())
@@ -893,7 +1664,7 @@ class FieldEditLedger:
         before_norm = before_val.replace("\r\n", "\n").replace("\r", "\n") if (before_val is not None and not before_truncated) else None
         if before_norm is not None:
             self._initial_base.setdefault(tgt, before_norm)
-        slot_id = slot[1] if (isinstance(slot, tuple) and len(slot) == 2 and slot[0] == "id") else None
+        slot_id = _slot_element_id(slot)
         if _is_unidentified_slot(tgt) and editable_ids:
             self._unidentified_scope.setdefault(tgt, set()).update(editable_ids)
         if slot_id is not None and may_have_mutated:
@@ -1174,7 +1945,7 @@ class FieldEditLedger:
                         satisfied_this_step = (cur, eff_sha, norm)
 
         is_tok_tgt = isinstance(tgt, tuple) and len(tgt) == 2 and tgt[0] == "tok"
-        slot_id = slot[1] if (isinstance(slot, tuple) and len(slot) == 2 and slot[0] == "id") else None
+        slot_id = _slot_element_id(slot)
         cands: list[Any] = [tgt]
         unid_cands: list[Any] = []
         if is_tok_tgt and slot is not None:

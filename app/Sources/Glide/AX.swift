@@ -123,7 +123,11 @@ final class AXReader {
     }
 
     func observe(maxElems: Int = 350, budget: Double = 2.5) -> [String: Any] {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return ["error": "no frontmost app"] }
+        guard let front = NSWorkspace.shared.frontmostApplication else {
+            last = []
+            lastPid = 0
+            return ["error": "no frontmost app"]
+        }
         let pid = front.processIdentifier
         lastPid = pid
         let app = AXUIElementCreateApplication(pid)
@@ -312,45 +316,12 @@ final class AXReader {
         return nil
     }
 
-    func isSameWindow(_ a: AXUIElement, _ b: AXUIElement) -> Bool {
-        var pidA: pid_t = 0
-        var pidB: pid_t = 0
-        AXUIElementGetPid(a, &pidA)
-        AXUIElementGetPid(b, &pidB)
-        if pidA != 0 && pidB != 0 && pidA != pidB { return false }
-        if let wa = attr(a, kAXWindowAttribute), let wb = attr(b, kAXWindowAttribute) {
-            return CFEqual(wa, wb)
-        }
-        return pidA != 0 && pidA == pidB
-    }
-
-    func isToolbarDescendant(_ e: AXUIElement) -> Bool {
-        var cur = e
-        for _ in 0..<6 {
-            let r = str(cur, kAXRoleAttribute)
-            if r == kAXToolbarRole || r == "AXSearchField" { return true }
-            guard let up = attr(cur, kAXParentAttribute) else { break }
-            cur = up as! AXUIElement
-        }
-        return false
-    }
-
-    /// True when clicking a collapsed toolbar search control (such as Finder's toolbar
-    /// search button/field) dynamically expanded and focused a live search text field in
-    /// the same window.
-    func matchesSearchFieldExpansion(_ e: Elem, focused cur: AXUIElement) -> Bool {
-        let curRole = str(cur, kAXRoleAttribute)
-        let curSub = str(cur, kAXSubroleAttribute)
-        let elemIsSearch = (e.role == "AXSearchField" || str(e.ref, kAXSubroleAttribute) == "AXSearchField")
-        let curIsSearch = (curRole == "AXSearchField" || curSub == "AXSearchField")
-        if curIsSearch {
-            guard elemIsSearch || isToolbarDescendant(e.ref) else { return false }
-            return isSameWindow(e.ref, cur)
-        }
-        if elemIsSearch && Self.inputRoles.contains(curRole) {
-            return isSameWindow(e.ref, cur)
-        }
-        return false
+    /// Observe the frontmost app's AX tree AND return the exact matching `[Elem]` snapshot
+    /// atomically so SoM badges and returned element IDs can never drift across concurrent reads.
+    func observeWithElems(maxElems: Int = 350, budget: Double = 2.5) -> ([String: Any], [Elem]) {
+        let dict = observe(maxElems: maxElems, budget: budget)
+        if dict["error"] != nil { return (dict, []) }
+        return (dict, last)
     }
 
     /// The text now in element `id`, or in whatever has the keyboard.
@@ -363,11 +334,7 @@ final class AXReader {
             return nil
         }
         if let id, let e = elem(id) {
-            if let direct = attr(e.ref, kAXValueAttribute).flatMap(said) { return direct }
-            if let f = focusedElement(), matchesSearchFieldExpansion(e, focused: f) {
-                return attr(f, kAXValueAttribute).flatMap(said)
-            }
-            return nil
+            return attr(e.ref, kAXValueAttribute).flatMap(said)
         }
         guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
         let app = AXUIElementCreateApplication(front.processIdentifier)
@@ -407,11 +374,8 @@ final class AXReader {
                 let cur = attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
                 return (nil, cur, sec)
             }
-            var val = attr(e.ref, kAXValueAttribute).flatMap(said)
+            let val = attr(e.ref, kAXValueAttribute).flatMap(said)
             let cur = attr(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
-            if val == nil, let cur, matchesSearchFieldExpansion(e, focused: cur) {
-                val = attr(cur, kAXValueAttribute).flatMap(said)
-            }
             return (val, cur, sec)
         }
         guard let f0 = attr(app, kAXFocusedUIElementAttribute) else { return (nil, nil, false) }
@@ -466,9 +430,6 @@ final class AXReader {
                     break
                 }
             }
-            if !matchedParent {
-                matchedParent = matchesSearchFieldExpansion(e, focused: f as! AXUIElement)
-            }
             if !matchedParent { return false }
             // Re-verify foreground PID & focused element after blocking parent-walk IPC.
             guard let front2 = NSWorkspace.shared.frontmostApplication else { return false }
@@ -516,9 +477,6 @@ final class AXReader {
                     matchedParent = true
                     break
                 }
-            }
-            if !matchedParent {
-                matchedParent = matchesSearchFieldExpansion(e, focused: f as! AXUIElement)
             }
             if !matchedParent { return false }
             // Re-verify foreground PID & focused element after blocking parent-walk IPC.
@@ -607,5 +565,161 @@ final class AXReader {
         AXUIElementSetAttributeValue(e.ref, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         return (attr(e.ref, kAXFocusedAttribute) as? Bool) ?? false
     }
+
+    /// Directly set `kAXValueAttribute` on element `id` (or the focused input when `id` is nil),
+    /// validating `expectedRef`, `expectPid`, optional `requireFocused` + `expectedCurrentValue`
+    /// atomically inside the AX call, re-checking abort right before writing, and failing closed
+    /// unless optional readback is readable and strictly equals `value`.
+    func setValue(
+        _ id: Int?,
+        value: String,
+        expectedRef: AXUIElement? = nil,
+        expectPid: pid_t? = nil,
+        requireFocused: Bool = false,
+        expectedCurrentValue: String? = nil,
+        isAborted: (() -> Bool)? = nil
+    ) -> (ok: Bool, value: String?, verified: Bool, error: String?) {
+        func optString(_ v: CFTypeRef?) -> String? {
+            guard let v else { return nil }
+            if let s = v as? String { return s }
+            if let a = v as? NSAttributedString { return a.string }
+            if let n = v as? NSNumber, CFGetTypeID(v) != CFBooleanGetTypeID() { return n.stringValue }
+            return nil
+        }
+        if isAborted?() == true || Input.abort {
+            return (false, nil, false, "aborted")
+        }
+        if let expectPid, let f = NSWorkspace.shared.frontmostApplication, f.processIdentifier != expectPid {
+            return (false, nil, false, "frontmost app changed before set_value")
+        }
+        let target: AXUIElement?
+        if let id {
+            guard let e = elem(id) else { return (false, nil, false, "no element \(id)") }
+            if let expectedRef, !CFEqual(e.ref, expectedRef) {
+                return (false, nil, false, "target element changed before set_value")
+            }
+            guard Self.inputRoles.contains(str(e.ref, kAXRoleAttribute)) else {
+                return (false, nil, false, "target element is not an editable input field")
+            }
+            if requireFocused && !isFocused(id, expectPid: expectPid) {
+                return (false, nil, false, "keyboard focus left target field before set_value")
+            }
+            target = e.ref
+        } else {
+            guard let expectedRef else {
+                return (false, nil, false, "no verified focused field before set_value")
+            }
+            let cur = focusedElement()
+            guard let cur, CFEqual(cur, expectedRef) else {
+                return (false, nil, false, "keyboard focus left target field before set_value")
+            }
+            guard Self.inputRoles.contains(str(cur, kAXRoleAttribute)) else {
+                return (false, nil, false, "focused element is not an editable input field")
+            }
+            target = cur
+        }
+        guard let ref = target else { return (false, nil, false, "no focused input element") }
+        // Verify focus ownership first, then check `expectedCurrentValue` (and abort) immediately
+        // before writing so neither concurrent user text nor late focus/abort changes are missed.
+        if let expectedCur = expectedCurrentValue {
+            if isAborted?() == true || Input.abort {
+                return (false, nil, false, "aborted")
+            }
+            guard let liveCur = optString(attr(ref, kAXValueAttribute)), liveCur == expectedCur else {
+                return (false, nil, false, "target field text changed concurrently before set_value")
+            }
+        }
+        if isAborted?() == true || Input.abort {
+            return (false, nil, false, "aborted")
+        }
+        if let expectPid, let f = NSWorkspace.shared.frontmostApplication, f.processIdentifier != expectPid {
+            return (false, nil, false, "frontmost app changed before set_value")
+        }
+        if let id {
+            guard let e2 = elem(id), CFEqual(e2.ref, ref) else {
+                return (false, nil, false, "target element changed before set_value")
+            }
+            if requireFocused {
+                let fastFocused = (attr(ref, kAXFocusedAttribute) as? Bool) == true
+                guard fastFocused || isFocused(id, expectPid: expectPid) else {
+                    return (false, nil, false, "keyboard focus left target field before set_value")
+                }
+            }
+        } else {
+            let cur2 = focusedElement()
+            guard let cur2, CFEqual(cur2, ref) else {
+                return (false, nil, false, "keyboard focus left target field before set_value")
+            }
+        }
+        if let expectedCur = expectedCurrentValue {
+            guard let liveCur2 = optString(attr(ref, kAXValueAttribute)), liveCur2 == expectedCur else {
+                return (false, nil, false, "target field text changed concurrently before set_value")
+            }
+        }
+        if isAborted?() == true || Input.abort {
+            return (false, nil, false, "aborted")
+        }
+        let status = AXUIElementSetAttributeValue(ref, kAXValueAttribute as CFString, value as CFTypeRef)
+        if status != .success {
+            return (false, nil, false, "AXSetValue failed (code \(status.rawValue))")
+        }
+        usleep(20_000)
+        let readbackOpt: String? = (id != nil ? text(id) : nil) ?? optString(attr(ref, kAXValueAttribute))
+        guard let readback = readbackOpt else {
+            return (false, nil, false, "set_value readback unavailable; could not verify field value")
+        }
+        let normWant = value.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let normGot = readback.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        if normGot != normWant {
+            return (false, readback, false, "set_value readback mismatch; field contains '\(String(readback.prefix(60)))'")
+        }
+        return (true, readback, true, nil)
+    }
+
+    /// Fast bounded cross-process AX text extraction for a specific running app (or frontmost app
+    /// when `appName` is empty). Uses already-authorized Accessibility IPC (~8 ms, zero TCC prompt)
+    /// and strictly requires exact app-name matching so another app's text is never misattributed.
+    func appWindowText(appName: String = "", maxChars: Int = 6000) -> (ok: Bool, app: String, text: String, error: String?) {
+        let want = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let targetApp: NSRunningApplication?
+        if want.isEmpty {
+            targetApp = NSWorkspace.shared.frontmostApplication
+        } else {
+            let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+            targetApp = apps.first { ($0.localizedName ?? "").lowercased() == want }
+                ?? apps.first { ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased() ?? "") == want }
+        }
+        guard let running = targetApp else {
+            return (false, appName, "", "app '\(appName)' is not running")
+        }
+        let app = AXUIElementCreateApplication(running.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        let winRef = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute) ?? (attr(app, kAXWindowsAttribute) as? [AXUIElement])?.first
+        let root: AXUIElement = winRef.map { $0 as! AXUIElement } ?? app
+        var chunks: [String] = []
+        var total = 0
+        var visited = 0
+        let t0 = Date()
+        func walk(_ e: AXUIElement, depth: Int) {
+            if total >= maxChars || visited > 1500 || depth > 30 || Date().timeIntervalSince(t0) > 1.0 { return }
+            visited += 1
+            let role = str(e, kAXRoleAttribute)
+            if ["AXTextArea", "AXTextField", "AXStaticText"].contains(role) {
+                let v = str(e, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !v.isEmpty && (chunks.isEmpty || chunks.last != v) {
+                    let take = String(v.prefix(maxChars - total))
+                    chunks.append(take)
+                    total += take.count + 1
+                }
+            }
+            for c in children(e) {
+                if total >= maxChars || Date().timeIntervalSince(t0) > 1.0 { break }
+                walk(c, depth: depth + 1)
+            }
+        }
+        walk(root, depth: 0)
+        return (true, running.localizedName ?? appName, chunks.joined(separator: "\n"), nil)
+    }
+
     func frame(_ id: Int) -> CGRect? { elem(id)?.frame }
 }

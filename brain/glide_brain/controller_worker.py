@@ -1389,7 +1389,7 @@ class IO:
         self.up()
 
     def scroll(self, x: float, y: float, dy: int) -> None:
-        self._send("scroll", x=float(x), y=float(y), dy=int(dy))
+        self._send("scroll", x=float(x), y=float(y), dy=dy)
 
     def key_down(self, key: str) -> None:
         k = str(key)

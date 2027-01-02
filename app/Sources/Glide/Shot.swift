@@ -106,20 +106,20 @@ enum Shot {
             somCount = 0
         }
         let rm = rulerMode.lowercased()
+        var appliedBounds: [Double]? = nil
         if let rb = rulerBounds, rb.count == 4, rb[2] > rb[0], rb[3] > rb[1] {
             if let ruled = drawRuler(img, x0: rb[0], y0: rb[1], x1: rb[2], y1: rb[3]) {
                 img = ruled
+                appliedBounds = rb
             }
         } else if rm == "px" || rm == "pixel" || rm == "pixels" {
             if let ruled = drawRuler(img, x0: 0, y0: 0, x1: Double(img.width), y1: Double(img.height)) {
                 img = ruled
             }
         } else if rm == "1000" {
-            let nx0 = (cap.origin.x - cap.dispOrigin.x) / max(1.0, cap.dispSize.width) * 1000.0
-            let ny0 = (cap.origin.y - cap.dispOrigin.y) / max(1.0, cap.dispSize.height) * 1000.0
-            let nx1 = (cap.origin.x + Double(img.width) * k - cap.dispOrigin.x) / max(1.0, cap.dispSize.width) * 1000.0
-            let ny1 = (cap.origin.y + Double(img.height) * k - cap.dispOrigin.y) / max(1.0, cap.dispSize.height) * 1000.0
-            if let ruled = drawRuler(img, x0: nx0, y0: ny0, x1: nx1, y1: ny1) {
+            // Normalized 0..1000 coordinates map directly onto the captured screenshot rectangle
+            // (`places.to_pixels` scales 0..1000 by shot.width x shot.height), so always draw 0..1000 on image bounds.
+            if let ruled = drawRuler(img, x0: 0, y0: 0, x1: 1000, y1: 1000) {
                 img = ruled
             }
         }
@@ -127,15 +127,19 @@ enum Shot {
             img = marked
         }
         guard let data = jpeg(img, quality: quality) else { return nil }
-        return [
+        var out: [String: Any] = [
             "image": data.base64EncodedString(), "width": img.width, "height": img.height,
             "origin_x": cap.origin.x, "origin_y": cap.origin.y, "pt_per_px": k,
             "disp_origin_x": cap.dispOrigin.x, "disp_origin_y": cap.dispOrigin.y,
             "display_w": cap.dispSize.width, "display_h": cap.dispSize.height,
-            "ruler": !rm.isEmpty || (rulerBounds?.count == 4),
+            "ruler": !rm.isEmpty || (appliedBounds != nil),
             "ruler_mode": rm,
             "som_count": somCount,
         ]
+        if let appliedBounds {
+            out["ruler_bounds"] = appliedBounds
+        }
+        return out
     }
 
     /// The display under the frontmost app's window, at most `maxWidth` px

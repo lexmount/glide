@@ -124,12 +124,14 @@ enum Input {
     }
 
     static func scroll(_ p: CGPoint, dy: Int) {
+        if dy == 0 { return }
+        guard let dy32 = Int32(exactly: dy) else { return }
         glide(to: p)
         if abort || Task.isCancelled { return }
         CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.glidePost()
         usleep(20_000)
         if abort || Task.isCancelled { return }
-        CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: Int32(dy), wheel2: 0, wheel3: 0)?
+        CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: dy32, wheel2: 0, wheel3: 0)?
             .glidePost()
     }
 
@@ -169,8 +171,15 @@ enum Input {
             }
         }
         guard let c = code else { return "unknown key in \(combo)" }
-        // Quitting apps or the session is never ours to do.
-        if flags.contains(.maskCommand) && (c == kVK_ANSI_Q) { return "refused: cmd+q" }
+        // Quitting apps or the session is never ours to do (including incremental held cmd + q).
+        keysLock.lock()
+        let heldSnap = keysDown
+        keysLock.unlock()
+        let heldHasCmd = heldSnap.contains(kVK_Command) || heldSnap.contains(kVK_RightCommand)
+        let heldHasQ = heldSnap.contains(kVK_ANSI_Q)
+        if (flags.contains(.maskCommand) || heldHasCmd) && (c == kVK_ANSI_Q || heldHasQ) {
+            return "refused: cmd+q"
+        }
         // The app switcher lands wherever the user last was: use open_app.
         if flags.contains(.maskCommand) && c == kVK_Tab { return "refused: cmd+tab, use open_app to switch apps" }
         if abort || Task.isCancelled { return "aborted" }
@@ -181,33 +190,49 @@ enum Input {
         return nil
     }
 
-    /// Keys kept down between actions (steering in a game). Each call says which
-    /// keys are to be down now; they come up by themselves when nobody has
-    /// asked again for two seconds, so none is ever left stuck.
+    /// Keys kept down between actions (steering in a game or timed holds). Each call says which
+    /// keys are to be down now; a generation-locked safety timer releases them if no newer hold
+    /// supersedes them within `timeoutSeconds`, so none is ever left permanently stuck.
     nonisolated(unsafe) private static var keysDown: [Int] = []
     nonisolated(unsafe) private static var keysTurn = 0
     private static let keysLock = NSLock()
+    private static let disallowedHoldCodes: Set<Int> = [
+        kVK_Return,
+        kVK_ANSI_KeypadEnter,
+        kVK_Delete,
+        kVK_ForwardDelete,
+        kVK_Escape,
+        kVK_Tab,
+    ]
 
-    static func hold(_ names: [String]) -> String? {
+    static func hold(_ names: [String], timeoutSeconds: Double = 35.0) -> String? {
         var want: [Int] = []
-        for n in names.prefix(3) {
-            guard let k = keyCodes[n.lowercased()] else { return "unknown key \(n)" }
-            guard ![kVK_Return, kVK_Delete, kVK_Escape, kVK_Tab].contains(k) else { return "refused: \(n) is not a key to hold" }
-            want.append(k)
+        for n in names {
+            let low = n.trimmingCharacters(in: CharacterSet(charactersIn: " \t")).lowercased()
+            guard let k = keyCodes[low] else { return "unknown key \(n)" }
+            guard !disallowedHoldCodes.contains(k) else { return "refused: \(n) is not a key to hold" }
+            if !want.contains(k) { want.append(k) }
         }
         keysLock.lock(); defer { keysLock.unlock() }
+        let eff = Set(keysDown).union(want)
+        if eff.contains(kVK_ANSI_Q) && (eff.contains(kVK_Command) || eff.contains(kVK_RightCommand)) {
+            return "refused: cmd+q"
+        }
         func post(_ k: Int, _ down: Bool) { CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(k), keyDown: down)?.glidePost() }
         for k in keysDown where !want.contains(k) { post(k, false) }
         for k in want where !keysDown.contains(k) { post(k, true) }
         keysDown = want
         keysTurn += 1
         let turn = keysTurn
+        let ttl = timeoutSeconds.isFinite && timeoutSeconds > 0 ? timeoutSeconds : 35.0
         if !want.isEmpty {
-            DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+            DispatchQueue.global().asyncAfter(deadline: .now() + ttl) {
                 keysLock.lock()
-                let stale = keysTurn == turn
-                keysLock.unlock()
-                if stale { _ = hold([]) }
+                defer { keysLock.unlock() }
+                guard keysTurn == turn, !keysDown.isEmpty else { return }
+                for k in keysDown { post(k, false) }
+                keysDown = []
+                keysTurn += 1
             }
         }
         return nil
@@ -610,21 +635,18 @@ enum Input {
         return false
     }
 
-    /// Activates a running app by name, else launches it by name.
-    static func open(_ name: String) -> String? {
+    /// Activates a running app by name, else launches it by name, returning the exact verified PID.
+    static func openApp(_ name: String, exactOnly: Bool = false) -> (err: String?, pid: Int, app: String) {
         let n = name.lowercased()
         // Already there: opening it again could bring up another copy of it, or
         // another of its windows, over the one being worked in.
-        if let f = NSWorkspace.shared.frontmostApplication, (f.localizedName ?? "").lowercased() == n, hasWindow(f.processIdentifier) { return nil }
+        if let f = NSWorkspace.shared.frontmostApplication, (f.localizedName ?? "").lowercased() == n, hasWindow(f.processIdentifier) {
+            return (nil, Int(f.processIdentifier), f.localizedName ?? name)
+        }
         let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
         let exactRunning = running.first(where: { ($0.localizedName ?? "").lowercased() == n })
-        let targetApp = exactRunning ?? (appURL(name) == nil ? running.first(where: { ($0.localizedName ?? "").lowercased().contains(n) }) : nil)
+        let targetApp = exactRunning ?? ((!exactOnly && appURL(name) == nil) ? running.first(where: { ($0.localizedName ?? "").lowercased().contains(n) }) : nil)
         if let a = targetApp {
-            // Since macOS 14 a background app's activate() is often ignored
-            // (cooperative activation), and activating an app whose windows
-            // are all closed (WeChat after cmd+w) shows nothing. Opening it
-            // through Launch Services does both: it comes to the front and
-            // gets the reopen event, which brings back its main window.
             let pid = a.processIdentifier
             a.unhide()
             if let url = a.bundleURL {
@@ -636,25 +658,36 @@ enum Input {
             }
             if !isFront(pid, within: 1.5) {
                 a.activate(options: [.activateAllWindows])
-                if !isFront(pid, within: 1.5) { return "\(name) did not come to the front" }
+                if !isFront(pid, within: 1.5) { return ("\(name) did not come to the front", 0, "") }
             }
             for _ in 0..<40 where !hasWindow(pid) { usleep(25_000) }
             usleep(60_000)
-            return nil
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                return ("\(name) lost focus before activation settled", 0, "")
+            }
+            return (nil, Int(pid), a.localizedName ?? name)
         }
-        if let url = appURL(name) {
+        if let url = appURL(name, exactOnly: exactOnly) {
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = true
             let sem = DispatchSemaphore(value: 0)
             var pid: pid_t = 0
+            var appLabel = name
             NSWorkspace.shared.openApplication(at: url, configuration: cfg) { app, _ in
                 pid = app?.processIdentifier ?? 0
+                if let ln = app?.localizedName, !ln.isEmpty { appLabel = ln }
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 8)
-            return pid == 0 ? "could not launch \(name)" : waitFront(pid, name: name)
+            if pid == 0 { return ("could not launch \(name)", 0, "") }
+            if let e = waitFront(pid, name: name) { return (e, 0, "") }
+            return (nil, Int(pid), appLabel)
         }
-        return "no app named \(name)"
+        return ("no app named \(name)", 0, "")
+    }
+
+    static func open(_ name: String, exactOnly: Bool = false) -> String? {
+        openApp(name, exactOnly: exactOnly).err
     }
 
     /// Display names of the apps on this Mac (localized, as the Dock shows them).
@@ -679,7 +712,7 @@ enum Input {
         return names.sorted()
     }
 
-    static func appURL(_ name: String) -> URL? {
+    static func appURL(_ name: String, exactOnly: Bool = false) -> URL? {
         let fm = FileManager.default
         let targetLow = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !targetLow.isEmpty else { return nil }
@@ -705,24 +738,81 @@ enum Input {
                 if base == targetLow || dispBase == targetLow {
                     return URL(fileURLWithPath: path)
                 }
-                if partialMatch == nil && (base.contains(targetLow) || dispBase.contains(targetLow)) {
+                if !exactOnly && partialMatch == nil && (base.contains(targetLow) || dispBase.contains(targetLow)) {
                     partialMatch = URL(fileURLWithPath: path)
                 }
             }
         }
+        if exactOnly { return nil }
         if let partialMatch { return partialMatch }
         // Resolve localized display names via Spotlight metadata when bundle filename differs.
         let q = "kMDItemContentType == 'com.apple.application-bundle' && kMDItemDisplayName == '\(name.replacingOccurrences(of: "'", with: ""))*'cd"
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
-        p.arguments = [q]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        try? p.run()
-        p.waitUntilExit()
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let res = runCommandCapture(executable: "/usr/bin/mdfind", arguments: [q], timeout: 1.5, maxBytes: 256 * 1024)
+        guard res.ok else { return nil }
+        let out = String(data: res.data, encoding: .utf8) ?? ""
         let paths = out.split(separator: "\n").map(String.init).filter { !$0.contains("/Library/") || $0.hasPrefix("/Applications") }
         return paths.sorted { $0.count < $1.count }.first.map { URL(fileURLWithPath: $0) }
+    }
+
+    /// Thread-safe, pipe-deadlock-free bounded subprocess stdout capture with hard timeout.
+    private static func runCommandCapture(
+        executable: String,
+        arguments: [String],
+        timeout: Double,
+        maxBytes: Int = 512 * 1024
+    ) -> (ok: Bool, status: Int32, data: Data) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = arguments
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        let lock = NSLock()
+        var buffer = Data()
+        let readDone = DispatchSemaphore(value: 0)
+        do {
+            try p.run()
+        } catch {
+            return (false, -1, Data())
+        }
+        let fh = pipe.fileHandleForReading
+        DispatchQueue.global(qos: .userInitiated).async {
+            while true {
+                let chunk = fh.availableData
+                if chunk.isEmpty { break }
+                lock.lock()
+                if buffer.count < maxBytes {
+                    let room = maxBytes - buffer.count
+                    buffer.append(chunk.prefix(room))
+                }
+                lock.unlock()
+            }
+            readDone.signal()
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while p.isRunning && Date() < deadline { usleep(20_000) }
+        var timedOut = false
+        if p.isRunning {
+            timedOut = true
+            p.terminate()
+            let killDeadline = Date().addingTimeInterval(0.25)
+            while p.isRunning && Date() < killDeadline { usleep(15_000) }
+            if p.isRunning {
+                kill(p.processIdentifier, SIGKILL)
+            }
+        }
+        p.waitUntilExit()
+        if readDone.wait(timeout: .now() + 0.4) == .timedOut {
+            try? fh.close()
+            _ = readDone.wait(timeout: .now() + 0.2)
+        }
+        lock.lock()
+        let outCopy = buffer
+        lock.unlock()
+        if timedOut {
+            return (false, -1, Data())
+        }
+        return (p.terminationStatus == 0, p.terminationStatus, outCopy)
     }
 
     /// Whether the app has a normal, reasonably sized window on screen.
@@ -747,7 +837,12 @@ enum Input {
 
     static func waitFront(_ pid: pid_t, name: String = "app") -> String? {
         for _ in 0..<140 {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { usleep(80_000); return nil }
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                usleep(80_000)
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                    return nil
+                }
+            }
             usleep(25_000)
         }
         return "\(name) did not come to the front"
@@ -803,19 +898,14 @@ enum Input {
 
         var foundPaths: [String] = []
         if !predicates.isEmpty {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
-            p.arguments = ["-onlyin", scopeDir, predicates.joined(separator: " && ")]
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = FileHandle.nullDevice
-            do {
-                try p.run()
-                let deadline = Date().addingTimeInterval(2.5)
-                while p.isRunning && Date() < deadline { usleep(20_000) }
-                if p.isRunning { p.terminate() }
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                let out = String(data: data, encoding: .utf8) ?? ""
+            let capRes = runCommandCapture(
+                executable: "/usr/bin/mdfind",
+                arguments: ["-onlyin", scopeDir, predicates.joined(separator: " && ")],
+                timeout: 2.5,
+                maxBytes: 512 * 1024
+            )
+            if capRes.ok || !capRes.data.isEmpty {
+                let out = String(data: capRes.data, encoding: .utf8) ?? ""
                 for line in out.split(separator: "\n") {
                     let s = String(line)
                     if !s.isEmpty && !isNoise(s) {
@@ -823,7 +913,7 @@ enum Input {
                         if foundPaths.count >= 400 { break }
                     }
                 }
-            } catch {}
+            }
         }
 
         // Bounded local scan fallback when Spotlight returns nothing or no predicate was given.
@@ -883,41 +973,629 @@ enum Input {
         return Array(items.prefix(cap).map(\.dict))
     }
 
-    /// Open a local file/folder or reveal it in Finder.
-    static func openPath(_ rawPath: String, reveal: Bool, appName: String) -> (err: String?, pid: Int, path: String) {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return ("missing path", 0, "") }
-        let expanded = (trimmed as NSString).expandingTildeInPath
+    /// Open a local file/folder or reveal it in Finder (never blocks MainActor).
+    static func openPath(_ rawPath: String, reveal: Bool, appName: String) -> (err: String?, pid: Int, path: String, app: String) {
+        guard !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return ("missing path", 0, "", "") }
+        let expanded = (rawPath as NSString).expandingTildeInPath
         guard FileManager.default.fileExists(atPath: expanded) else {
-            return ("file not found: \(expanded)", 0, expanded)
+            return ("file not found: \(expanded)", 0, expanded, "")
         }
         let url = URL(fileURLWithPath: expanded)
         if reveal {
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-            usleep(180_000)
-            let pid = Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
-            return (nil, pid, expanded)
+            // Use `/usr/bin/open -R` so Launch Services reports an actual exit status, AND verify
+            // via pure AX that Finder's focused window points to the item's parent folder AND
+            // actually selects the exact target URL (never accepting a conflicting URL with same name!).
+            let rev = runCommandCapture(executable: "/usr/bin/open", arguments: ["-R", expanded], timeout: 3.0, maxBytes: 16 * 1024)
+            guard rev.ok && rev.status == 0 else {
+                return ("failed to reveal \(expanded) in Finder (exit \(rev.status))", 0, expanded, "")
+            }
+            let targetStd = url.standardizedFileURL.path
+            let parentUrl = url.deletingLastPathComponent().standardizedFileURL
+            let parentStd = parentUrl.path
+            let parentName = parentUrl.lastPathComponent.lowercased()
+            let itemName = url.lastPathComponent.lowercased()
+            func finderSelectionMatches(_ root: AXUIElement, depth: Int, budget: inout Int, rejected: inout [AXUIElement]) -> Bool {
+                if depth > 6 || budget <= 0 { return false }
+                if rejected.contains(where: { CFEqual($0, root) }) { return false }
+                budget -= 1
+                enum URLRead { case value(String), absent, unreadable }
+                // Returns standardized file path when `kAXURLAttribute` is present, or `.unreadable` on AX read errors.
+                func urlPath(_ el: AXUIElement) -> URLRead {
+                    var uv: CFTypeRef?
+                    let ur = AXUIElementCopyAttributeValue(el, kAXURLAttribute as CFString, &uv)
+                    if ur == .attributeUnsupported || ur == .noValue {
+                        return .absent
+                    }
+                    guard ur == .success else {
+                        return .unreadable
+                    }
+                    if let u = uv as? URL {
+                        return .value(u.standardizedFileURL.path)
+                    }
+                    if let s = uv as? String, let u = URL(string: s) {
+                        return .value(u.standardizedFileURL.path)
+                    }
+                    return .unreadable
+                }
+                func isConflictingPath(_ p: String) -> Bool {
+                    if p == targetStd { return false }
+                    let prefix = p.hasSuffix("/") ? p : p + "/"
+                    return !targetStd.hasPrefix(prefix)
+                }
+                enum RowURLState { case exactMatch, conflict, inconclusive, noURL }
+                func urlState(_ el: AXUIElement) -> RowURLState {
+                    switch urlPath(el) {
+                    case .value(let p): return p == targetStd ? .exactMatch : .conflict
+                    case .absent: return .noURL
+                    case .unreadable: return .inconclusive
+                    }
+                }
+                // Prune any subtree whose own explicit URL is neither targetStd nor an ancestor folder of targetStd.
+                if case .value(let rp) = urlPath(root), isConflictingPath(rp) { return false }
+                func nameMatch(_ el: AXUIElement) -> Bool {
+                    for key in [kAXFilenameAttribute as String, kAXTitleAttribute as String, kAXValueAttribute as String] {
+                        var tv: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(el, key as CFString, &tv) == .success,
+                           let s = (tv as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                           !s.isEmpty, s == itemName {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                let childAttrs: [CFString] = [
+                    kAXChildrenAttribute as CFString,
+                    kAXSelectedChildrenAttribute as CFString,
+                    kAXSelectedRowsAttribute as CFString,
+                    kAXRowsAttribute as CFString,
+                    kAXVisibleRowsAttribute as CFString,
+                    kAXVisibleChildrenAttribute as CFString,
+                ]
+                let nestedRowRoles: Set<String> = ["AXRow", "AXOutlineRow", "AXOutline", "AXTable", "AXList", "AXBrowser"]
+                let cellContentRoles: Set<String> = ["AXCell", "AXStaticText", "AXTextField", "AXImage", "AXLink", "AXButton"]
+                let ownChildAttrs: [CFString] = [
+                    kAXChildrenAttribute as CFString,
+                    kAXSelectedChildrenAttribute as CFString,
+                    kAXVisibleChildrenAttribute as CFString,
+                ]
+                func nestedRowElements(_ el: AXUIElement) -> [AXUIElement] {
+                    var rows: [AXUIElement] = []
+                    for rAttr in [
+                        kAXRowsAttribute as CFString,
+                        kAXVisibleRowsAttribute as CFString,
+                        kAXDisclosedRowsAttribute as CFString,
+                    ] {
+                        var rv: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(el, rAttr, &rv) == .success,
+                           let rlist = rv as? [AXUIElement] {
+                            rows.append(contentsOf: rlist)
+                        }
+                    }
+                    return rows
+                }
+                func rowURLVerdict(_ el: AXUIElement, maxDepth: Int, budget: inout Int, isRoot: Bool = true) -> RowURLState {
+                    if budget <= 0 { return .inconclusive }
+                    budget -= 1
+                    var forbidExactMatch = false
+                    if !isRoot {
+                        var rv: CFTypeRef?
+                        let rr = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &rv)
+                        if rr != .success && rr != .attributeUnsupported && rr != .noValue {
+                            return .inconclusive
+                        }
+                        let roleStr = (rr == .success ? (rv as? String) : nil) ?? ""
+                        if nestedRowRoles.contains(roleStr) {
+                            return .noURL
+                        }
+                        // Non-row elements reporting AXSelected==false (e.g. an unselected AXGroup or
+                        // AXCell inside a selected row) MUST still be scanned so conflicting URLs can
+                        // NEVER be concealed, while NEVER allowing an unselected non-cell group to
+                        // fabricate an exactMatch for an unrelated row!
+                        if !cellContentRoles.contains(roleStr) {
+                            var selFlag: CFTypeRef?
+                            if AXUIElementCopyAttributeValue(el, kAXSelectedAttribute as CFString, &selFlag) == .success,
+                               let isSel = selFlag as? Bool, !isSel {
+                                forbidExactMatch = true
+                            }
+                        }
+                    }
+                    var sawExactMatch = false
+                    var sawInconclusive = false
+                    switch urlState(el) {
+                    case .exactMatch:
+                        if !forbidExactMatch { sawExactMatch = true }
+                    case .conflict: return .conflict
+                    case .inconclusive: sawInconclusive = true
+                    case .noURL: break
+                    }
+                    let skipRows = nestedRowElements(el)
+                    if maxDepth <= 0 {
+                        // Fail closed if this node has non-nested children we could not inspect OR they could not be read.
+                        for attr in ownChildAttrs {
+                            var cv: CFTypeRef?
+                            let cr = AXUIElementCopyAttributeValue(el, attr, &cv)
+                            if cr == .success {
+                                if let kids = cv as? [AXUIElement] {
+                                    let ownKids = kids.filter { k in !skipRows.contains(where: { CFEqual($0, k) }) }
+                                    if !ownKids.isEmpty {
+                                        return .inconclusive
+                                    }
+                                }
+                            } else if cr != .attributeUnsupported && cr != .noValue {
+                                return .inconclusive
+                            }
+                        }
+                        if sawInconclusive { return .inconclusive }
+                        return sawExactMatch ? .exactMatch : .noURL
+                    }
+                    for attr in ownChildAttrs {
+                        var cv: CFTypeRef?
+                        let cr = AXUIElementCopyAttributeValue(el, attr, &cv)
+                        if cr == .success {
+                            if let kids = cv as? [AXUIElement] {
+                                if kids.count > 64 { sawInconclusive = true }
+                                for kid in kids.prefix(64) {
+                                    if skipRows.contains(where: { CFEqual($0, kid) }) {
+                                        continue
+                                    }
+                                    switch rowURLVerdict(kid, maxDepth: maxDepth - 1, budget: &budget, isRoot: false) {
+                                    case .exactMatch:
+                                        if !forbidExactMatch { sawExactMatch = true }
+                                    case .conflict: return .conflict
+                                    case .inconclusive: sawInconclusive = true
+                                    case .noURL: break
+                                    }
+                                }
+                            }
+                        } else if cr != .attributeUnsupported && cr != .noValue {
+                            sawInconclusive = true
+                        }
+                    }
+                    if sawInconclusive { return .inconclusive }
+                    return sawExactMatch ? .exactMatch : .noURL
+                }
+                func explicitOwnNameMismatch(_ el: AXUIElement) -> Bool {
+                    for key in [kAXFilenameAttribute as String, kAXTitleAttribute as String] {
+                        var tv: CFTypeRef?
+                        let r = AXUIElementCopyAttributeValue(el, key as CFString, &tv)
+                        if r != .success && r != .attributeUnsupported && r != .noValue {
+                            return true
+                        }
+                        if r == .success,
+                           let s = (tv as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                           !s.isEmpty, s != itemName {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                enum RowNameVerdict {
+                    case conflict
+                    case matched
+                    case none
+                }
+                func rowNameVerdict(_ el: AXUIElement, maxDepth: Int, budget: inout Int, isRoot: Bool = true) -> RowNameVerdict {
+                    if budget <= 0 { return .conflict }
+                    budget -= 1
+                    var forbidMatch = false
+                    if !isRoot {
+                        var rv: CFTypeRef?
+                        let rr = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &rv)
+                        if rr != .success && rr != .attributeUnsupported && rr != .noValue {
+                            return .conflict
+                        }
+                        if rr == .success, let role = rv as? String {
+                            if nestedRowRoles.contains(role) {
+                                return .none
+                            }
+                        }
+                        var selFlag: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(el, kAXSelectedAttribute as CFString, &selFlag) == .success,
+                           let isSel = selFlag as? Bool, !isSel {
+                            // Unselected cells/groups inside a selected row MUST still be checked for
+                            // conflicting filenames/titles, while never fabricating a positive match.
+                            forbidMatch = true
+                        }
+                    }
+                    if explicitOwnNameMismatch(el) { return .conflict }
+                    var foundMatch = !forbidMatch && nameMatch(el)
+                    let nestedRows = nestedRowElements(el)
+                    if maxDepth <= 0 {
+                        // Fail closed if non-nested children exist deeper than maxDepth or cannot be read.
+                        for attr in ownChildAttrs {
+                            var cv: CFTypeRef?
+                            let cr = AXUIElementCopyAttributeValue(el, attr, &cv)
+                            if cr == .success {
+                                if let kids = cv as? [AXUIElement] {
+                                    let ownKids = kids.filter { k in !nestedRows.contains(where: { CFEqual($0, k) }) }
+                                    if !ownKids.isEmpty { return .conflict }
+                                }
+                            } else if cr != .attributeUnsupported && cr != .noValue {
+                                return .conflict
+                            }
+                        }
+                        return foundMatch ? .matched : .none
+                    }
+                    for attr in ownChildAttrs {
+                        var cv: CFTypeRef?
+                        let cr = AXUIElementCopyAttributeValue(el, attr, &cv)
+                        if cr == .success {
+                            if let kids = cv as? [AXUIElement] {
+                                if kids.count > 64 { return .conflict }
+                                for kid in kids {
+                                    if nestedRows.contains(where: { CFEqual($0, kid) }) {
+                                        continue
+                                    }
+                                    switch rowNameVerdict(kid, maxDepth: maxDepth - 1, budget: &budget, isRoot: false) {
+                                    case .conflict:
+                                        return .conflict
+                                    case .matched:
+                                        if !forbidMatch { foundMatch = true }
+                                    case .none:
+                                        break
+                                    }
+                                }
+                            }
+                        } else if cr != .attributeUnsupported && cr != .noValue {
+                            return .conflict
+                        }
+                    }
+                    return foundMatch ? .matched : .none
+                }
+                func ancestorRowHasConflict(_ el: AXUIElement) -> Bool {
+                    var cur = el
+                    var reachedRoot = false
+                    for _ in 0..<32 {
+                        var pv: CFTypeRef?
+                        let pr = AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &pv)
+                        if pr == .attributeUnsupported || pr == .noValue {
+                            reachedRoot = true
+                            break
+                        }
+                        guard pr == .success, let pRef = pv else {
+                            // Unreadable parent AX attribute -> fail closed!
+                            return true
+                        }
+                        let parent = pRef as! AXUIElement
+                        if rejected.contains(where: { CFEqual($0, parent) }) { return true }
+                        switch urlPath(parent) {
+                        case .value(let pp):
+                            if isConflictingPath(pp) { return true }
+                        case .unreadable:
+                            return true
+                        case .absent:
+                            break
+                        }
+                        var rv: CFTypeRef?
+                        let rr = AXUIElementCopyAttributeValue(parent, kAXRoleAttribute as CFString, &rv)
+                        if rr != .success && rr != .attributeUnsupported && rr != .noValue {
+                            // Unreadable ancestor role -> fail closed!
+                            return true
+                        }
+                        let role = (rr == .success ? (rv as? String) : nil) ?? ""
+                        if role == "AXWindow" || role == "AXApplication" {
+                            reachedRoot = true
+                            break
+                        }
+                        var ancFnVal: CFTypeRef?
+                        let ancFnRes = AXUIElementCopyAttributeValue(parent, kAXFilenameAttribute as CFString, &ancFnVal)
+                        if ancFnRes != .success && ancFnRes != .attributeUnsupported && ancFnRes != .noValue {
+                            return true
+                        }
+                        if ancFnRes == .success,
+                           let ancFn = (ancFnVal as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                           !ancFn.isEmpty, ancFn != itemName {
+                            return true
+                        }
+                        if role == "AXRow" || role == "AXOutlineRow" || role == "AXCell" {
+                            var subBudget = 256
+                            let st = rowURLVerdict(parent, maxDepth: 24, budget: &subBudget)
+                            if st == .conflict || st == .inconclusive {
+                                return true
+                            }
+                            if explicitOwnNameMismatch(parent) {
+                                return true
+                            }
+                            var subNameBudget = 256
+                            if rowNameVerdict(parent, maxDepth: 24, budget: &subNameBudget) == .conflict {
+                                return true
+                            }
+                        }
+                        cur = parent
+                    }
+                    // If ancestry exceeded depth limit without reaching window/app/root, fail closed!
+                    if !reachedRoot {
+                        var pv: CFTypeRef?
+                        let pr = AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &pv)
+                        if pr != .attributeUnsupported && pr != .noValue {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                func markRejected(_ el: AXUIElement, depth: Int, budget: inout Int) {
+                    if budget <= 0 { return }
+                    budget -= 1
+                    if !rejected.contains(where: { CFEqual($0, el) }) {
+                        rejected.append(el)
+                    }
+                    if depth <= 0 { return }
+                    for attr in childAttrs {
+                        var cv: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(el, attr, &cv) == .success,
+                           let kids = cv as? [AXUIElement] {
+                            for kid in kids.prefix(64) {
+                                markRejected(kid, depth: depth - 1, budget: &budget)
+                            }
+                        }
+                    }
+                }
+                func selectedRowMatches(_ sel: AXUIElement) -> Bool {
+                    if rejected.contains(where: { CFEqual($0, sel) }) { return false }
+                    if ancestorRowHasConflict(sel) {
+                        var rejBudget = 128
+                        markRejected(sel, depth: 12, budget: &rejBudget)
+                        return false
+                    }
+                    var urlBudget = 256
+                    let urlVerdict = rowURLVerdict(sel, maxDepth: 24, budget: &urlBudget)
+                    switch urlVerdict {
+                    case .conflict, .inconclusive:
+                        // Fail closed whenever a conflicting URL is found OR the subtree was too deep/wide
+                        // to scan exhaustively (never fall back to bare filename match over an unscanned subtree!).
+                        var rejBudget = 256
+                        markRejected(sel, depth: 24, budget: &rejBudget)
+                        return false
+                    case .exactMatch, .noURL:
+                        break
+                    }
+                    // Always run rowNameVerdict even when rowURLVerdict returned .exactMatch so a
+                    // conflicting row filename or descendant filename/title cannot hide behind an exact URL.
+                    var nameBudget = 256
+                    let nameVerdict = rowNameVerdict(sel, maxDepth: 24, budget: &nameBudget)
+                    if nameVerdict == .conflict {
+                        var rejBudget = 256
+                        markRejected(sel, depth: 24, budget: &rejBudget)
+                        return false
+                    }
+                    if urlVerdict == .exactMatch {
+                        return true
+                    }
+                    return nameVerdict == .matched
+                }
+                for selAttr in [kAXSelectedRowsAttribute as CFString, kAXSelectedChildrenAttribute as CFString] {
+                    var sv: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(root, selAttr, &sv) == .success,
+                       let sels = sv as? [AXUIElement], !sels.isEmpty {
+                        for sel in sels {
+                            if selectedRowMatches(sel) { return true }
+                        }
+                    }
+                }
+                var cv: CFTypeRef?
+                if AXUIElementCopyAttributeValue(root, kAXChildrenAttribute as CFString, &cv) == .success,
+                   let kids = cv as? [AXUIElement] {
+                    for kid in kids.prefix(24) {
+                        if rejected.contains(where: { CFEqual($0, kid) }) { continue }
+                        if finderSelectionMatches(kid, depth: depth + 1, budget: &budget, rejected: &rejected) { return true }
+                    }
+                }
+                return false
+            }
+            func finderWindowMatches(_ pid: pid_t) -> Bool {
+                let axApp = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(axApp, 0.3)
+                var winRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) == .success
+                    || AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &winRef) == .success,
+                      let wRef = winRef else {
+                    return false
+                }
+                let axWin = wRef as! AXUIElement
+                var dirOk = false
+                var docVal: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axWin, kAXDocumentAttribute as CFString, &docVal) == .success,
+                   let docStr = docVal as? String,
+                   let docUrl = URL(string: docStr)?.standardizedFileURL {
+                    let dp = docUrl.path
+                    guard dp == parentStd || dp == targetStd else { return false }
+                    dirOk = true
+                } else {
+                    var titleVal: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(axWin, kAXTitleAttribute as CFString, &titleVal) == .success,
+                       let title = (titleVal as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       !title.isEmpty, (title == parentName || title == itemName) {
+                        dirOk = true
+                    }
+                }
+                guard dirOk else { return false }
+                var budget = 100
+                var rejected: [AXUIElement] = []
+                return finderSelectionMatches(axWin, depth: 0, budget: &budget, rejected: &rejected)
+            }
+            let deadline = Date().addingTimeInterval(0.9)
+            while Date() < deadline {
+                if let cur = NSWorkspace.shared.frontmostApplication,
+                   cur.bundleIdentifier == "com.apple.finder",
+                   hasWindow(cur.processIdentifier),
+                   finderWindowMatches(cur.processIdentifier) {
+                    return (nil, Int(cur.processIdentifier), expanded, cur.localizedName ?? "Finder")
+                }
+                usleep(30_000)
+            }
+            return ("Finder window did not open or select \(expanded)", 0, expanded, "")
         }
-        if !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let appUrl = appURL(appName) {
+        let targetAppName = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !targetAppName.isEmpty {
+            guard let appUrl = appURL(targetAppName, exactOnly: true) else {
+                return ("app not found: \(targetAppName)", 0, expanded, "")
+            }
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = true
             let sem = DispatchSemaphore(value: 0)
             var openErr: Error?
-            NSWorkspace.shared.open([url], withApplicationAt: appUrl, configuration: cfg) { _, e in
+            var launchedPid: pid_t = 0
+            NSWorkspace.shared.open([url], withApplicationAt: appUrl, configuration: cfg) { app, e in
                 openErr = e
+                launchedPid = app?.processIdentifier ?? 0
                 sem.signal()
             }
-            _ = sem.wait(timeout: .now() + 4)
-            if let openErr { return (openErr.localizedDescription, 0, expanded) }
-            usleep(180_000)
-            let pid = Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
-            return (nil, pid, expanded)
+            if sem.wait(timeout: .now() + 4) == .timedOut {
+                return ("opening \(expanded) with \(targetAppName) timed out", 0, expanded, "")
+            }
+            if let openErr { return (openErr.localizedDescription, 0, expanded, "") }
+            guard launchedPid != 0, isFront(launchedPid, within: 1.5),
+                  let front = NSWorkspace.shared.frontmostApplication,
+                  front.processIdentifier == launchedPid else {
+                return ("\(targetAppName) did not come to front when opening \(expanded)", 0, expanded, "")
+            }
+            return (nil, Int(launchedPid), expanded, front.localizedName ?? targetAppName)
+        }
+        guard let handlerBundleId = NSWorkspace.shared.urlForApplication(toOpen: url)
+            .flatMap({ Bundle(url: $0)?.bundleIdentifier }) else {
+            return ("no default application registered for \(expanded)", 0, expanded, "")
         }
         if NSWorkspace.shared.open(url) {
-            usleep(180_000)
-            let pid = Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
-            return (nil, pid, expanded)
+            let deadline = Date().addingTimeInterval(0.9)
+            while Date() < deadline {
+                if let cur = NSWorkspace.shared.frontmostApplication,
+                   cur.bundleIdentifier == handlerBundleId,
+                   cur.processIdentifier != getpid() {
+                    return (nil, Int(cur.processIdentifier), expanded, cur.localizedName ?? "")
+                }
+                usleep(30_000)
+            }
+            return ("default handler '\(handlerBundleId)' did not come to front for \(expanded)", 0, expanded, "")
         }
-        return ("could not open \(expanded)", 0, expanded)
+        return ("could not open \(expanded)", 0, expanded, "")
+    }
+
+    /// Read plain text currently on the macOS general pasteboard.
+    static func clipboardRead() -> String {
+        NSPasteboard.general.string(forType: .string) ?? ""
+    }
+
+    /// Write plain UTF-8 text to the macOS general pasteboard.
+    static func clipboardSet(_ text: String) -> Bool {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        return pb.setString(text, forType: .string)
+    }
+
+    /// Place a local file URL directly onto the macOS pasteboard so Cmd+V pastes/attaches
+    /// the file natively in chat, mail, note, and Finder windows without using a file dialog.
+    static func clipboardCopyFile(_ rawPath: String) -> (err: String?, path: String) {
+        guard !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return ("missing path", "") }
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        guard FileManager.default.fileExists(atPath: expanded) else {
+            return ("file not found: \(expanded)", expanded)
+        }
+        let url = URL(fileURLWithPath: expanded) as NSURL
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let ok = pb.writeObjects([url])
+        return ok ? (nil, expanded) : ("failed to copy file to clipboard", expanded)
+    }
+
+    /// List normal on-screen desktop windows across all running apps (front-to-back).
+    static func listWindows(maxTitleChars: Int? = 120) -> [[String: Any]] {
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        var out: [[String: Any]] = []
+        var markedFront = false
+        for w in list {
+            guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
+                  let pid = w[kCGWindowOwnerPID as String] as? Int,
+                  pid != Int(getpid()),
+                  let owner = w[kCGWindowOwnerName as String] as? String,
+                  let b = w[kCGWindowBounds as String] as? [String: Double] else { continue }
+            let width = Int(b["Width"] ?? 0)
+            let height = Int(b["Height"] ?? 0)
+            if width < 80 || height < 40 { continue }
+            let title = (w[kCGWindowName as String] as? String) ?? ""
+            let isFrontWin = (!markedFront && pid == Int(frontPid))
+            if isFrontWin { markedFront = true }
+            let outTitle = maxTitleChars.map { String(title.prefix($0)) } ?? title
+            out.append([
+                "app": owner,
+                "pid": pid,
+                "title": outTitle,
+                "bounds": [Int(b["X"] ?? 0), Int(b["Y"] ?? 0), width, height],
+                "front": isFrontWin,
+            ])
+            if out.count >= 40 { break }
+        }
+        return out
+    }
+
+    /// Activate and raise a matching desktop window by exact app name and/or window title substring,
+    /// failing closed if app/title does not match or the exact raised AXWindow does not become active.
+    static func focusWindow(appName: String, titleSub: String) -> (err: String?, pid: Int, app: String) {
+        let wantApp = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let wantTitle = titleSub.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let wins = listWindows(maxTitleChars: nil)
+        let hit = wins.first { w in
+            let a = (w["app"] as? String ?? "").lowercased()
+            let t = (w["title"] as? String ?? "").lowercased()
+            let aOk = wantApp.isEmpty || a == wantApp
+            let tOk = wantTitle.isEmpty || t.contains(wantTitle)
+            return aOk && tOk
+        }
+        guard let target = hit, let pid = target["pid"] as? Int, let matchedApp = target["app"] as? String else {
+            if !wantApp.isEmpty && wantTitle.isEmpty {
+                let opened = openApp(appName, exactOnly: true)
+                if let e = opened.err { return (e, 0, "") }
+                return (nil, opened.pid, opened.app)
+            }
+            return ("matching window not found (app=\(appName), title=\(titleSub))", 0, "")
+        }
+        guard let running = NSRunningApplication(processIdentifier: pid_t(pid)) else {
+            return ("process \(pid) for \(matchedApp) is no longer running", 0, "")
+        }
+        let activated = running.activate(options: [.activateAllWindows])
+        guard activated || isFront(pid_t(pid), within: 0.6) else {
+            return ("failed to activate \(matchedApp)", 0, "")
+        }
+        // Raise exact matching AXWindow and verify that EXACT window reference became focused/main.
+        let axApp = AXUIElementCreateApplication(pid_t(pid))
+        AXUIElementSetMessagingTimeout(axApp, 0.5)
+        var v: CFTypeRef?
+        var targetWin: AXUIElement? = nil
+        if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &v) == .success,
+           let axWins = v as? [AXUIElement] {
+            for aw in axWins {
+                var tv: CFTypeRef?
+                let t = (AXUIElementCopyAttributeValue(aw, kAXTitleAttribute as CFString, &tv) == .success ? (tv as? String) : nil) ?? ""
+                if wantTitle.isEmpty || t.lowercased().contains(wantTitle) {
+                    targetWin = aw
+                    let r1 = AXUIElementPerformAction(aw, kAXRaiseAction as CFString)
+                    let r2 = AXUIElementSetAttributeValue(aw, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    if !wantTitle.isEmpty && r1 != .success && r2 != .success {
+                        return ("AX raise/main failed for window '\(titleSub)' in \(matchedApp) (\(r1.rawValue)/\(r2.rawValue))", 0, "")
+                    }
+                    break
+                }
+            }
+        }
+        if !wantTitle.isEmpty && targetWin == nil {
+            return ("could not raise window matching title '\(titleSub)' in \(matchedApp)", 0, "")
+        }
+        guard isFront(pid_t(pid), within: 1.5) else {
+            return ("\(matchedApp) did not come to front", 0, "")
+        }
+        if !wantTitle.isEmpty, let expectedWin = targetWin {
+            usleep(60_000)
+            var fv: CFTypeRef?
+            let gotFocused = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &fv) == .success
+                || AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &fv) == .success
+            guard gotFocused, let activeWin = fv, CFEqual(activeWin, expectedWin) else {
+                return ("exact target window matching '\(titleSub)' in \(matchedApp) did not become active", 0, "")
+            }
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid_t(pid) else {
+            return ("\(matchedApp) lost focus before activation settled", 0, "")
+        }
+        return (nil, pid, matchedApp)
     }
 }
