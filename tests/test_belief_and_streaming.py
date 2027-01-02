@@ -2906,7 +2906,7 @@ class TestBeliefAndStreaming(unittest.TestCase):
             cfg = config.at_providers(cfg)
             self.assertFalse(cfg["realtime"]["front_only"])
             self.assertTrue(cfg["realtime"]["stream_act"])
-            self.assertEqual(cfg["realtime"]["kv_live_images"], 3)
+            self.assertEqual(cfg["realtime"]["kv_live_images"], 2)
             self.assertEqual(cfg["realtime"]["kv_keep_images"], 1)
 
             obs_multi = {
@@ -3001,6 +3001,7 @@ class TestBeliefAndStreaming(unittest.TestCase):
                 f.partial("stop now")
                 await asyncio.sleep(0.05)
                 self.assertTrue(f._audio_stopped)
+                f.heard("stop now")
 
                 # reset() clears _fg_rms so previous loud session never drops quiet Turn 1
                 f._fg_rms = 0.25
@@ -3078,6 +3079,191 @@ class TestBeliefAndStreaming(unittest.TestCase):
 
             await f.browser_cdp.close()
             await f2.browser_cdp.close()
+
+        asyncio.run(_run())
+
+    def test_realworld_live_session_regression_guards(self):
+        """Regression guards for rich-text sentinels, unmet zombie loops, AX-diff, thinking cap, voice partial-STOP, and native screen/window ops."""
+        import copy
+        from unittest.mock import AsyncMock
+        from glide_brain import agent, captions, config, llm, semantic_gate
+        from glide_brain.semantic_gate import TurnVerdict
+
+        async def _run() -> None:
+            cfg = copy.deepcopy(config.DEFAULTS)
+            cfg["providers"] = config.PROVIDERS
+            cfg = config.at_providers(cfg)
+            dispatched: list[dict] = []
+
+            class _Hands:
+                async def act(self, op):
+                    dispatched.append(dict(op))
+                    if op.get("op") == "focus_window" and op.get("title"):
+                        return {"ok": False, "error": "matching window not found"}
+                    if op.get("op") == "focus_window":
+                        return {"ok": True, "pid": 301, "app": op.get("app", "Chat")}
+                    if op.get("op") == "key" and op.get("combo") == "cmd+a":
+                        return {"ok": False, "error": "keyboard focus left target field before cmd+a"}
+                    if op.get("op") == "key" and op.get("combo") == "return":
+                        return {"ok": False, "error": "cannot verify clipboard paste before Enter"}
+                    if op.get("op") == "clipboard":
+                        return {"ok": True, "length": len(op.get("text") or "")}
+                    if op.get("op") in ("capture_screen", "close_window"):
+                        return {"ok": True}
+                    return {"ok": True}
+
+                async def status(self, *a, **k):
+                    pass
+
+                async def observe(self, **k):
+                    return {"app": "Chat", "window": "Main", "pid": 301, "elements": []}
+
+                async def apps(self):
+                    return ["Chat", "Browser"]
+
+            f = captions.CaptionFront(cfg, _Hands(), log=lambda *_: None)
+            f.obs = {"app": "Chat", "window": "Main", "pid": 301, "elements": []}
+            f.shot = {"image": "AA==", "width": 1280, "height": 720, "origin_x": 0, "origin_y": 0, "pt_per_px": 1.0}
+            f._observe_safely = AsyncMock(return_value={**f.obs, "screenshot": f.shot})  # type: ignore[assignment]
+            grid_seq = iter([bytes([(i * 53) % 256]) * 64 for i in range(1, 40)])
+            f._grid = AsyncMock(side_effect=lambda *a, **k: next(grid_seq))  # type: ignore[assignment]
+
+            # 1) Rich-text zero-width sentinel (`\u200b\n\u200b\n\n`) verifies cleanly on both `now` and `before`,
+            #    while plain-text unrequested trailing `\n` still fails closed!
+            note_zw, bad_zw = await f._effect(
+                {"op": "type", "text": "Hello team", "replace": False},
+                {"ok": True, "value": "Hello team\u200b\n\u200b\n\n", "before": "\u200b\n\u200b\n\n", "secure": False},
+                None,
+                None,
+            )
+            self.assertFalse(bad_zw, f"rich-text ZWSP sentinel should verify: {note_zw}")
+            _, bad_plain_nl = await f._effect(
+                {"op": "type", "text": "Hello team", "replace": True},
+                {"ok": True, "value": "Hello team\n", "before": "", "secure": False},
+                None,
+                None,
+            )
+            self.assertTrue(bad_plain_nl, "plain-text unrequested trailing newline must still fail closed")
+
+            # 2) Alternate-strategy recovery clears unmet + no infinite done-blocking zombie loop!
+            f.request = "Focus Chat, paste draft, send"
+            turns = iter([
+                {"actions": [{"type": "focus_window", "app": "Chat", "title": "Wrong"}]},
+                {"actions": [{"type": "focus_window", "app": "Chat"}, {"type": "key", "combo": "cmd+a"}]},
+                {"actions": [{"type": "key", "combo": "return"}]},
+                {"actions": [{"type": "click", "x": 1100, "y": 600}]},
+                {"actions": [{"type": "done", "outcome": "acted", "say": "Sent cleanly."}]},
+            ])
+            f.precise.act = AsyncMock(side_effect=lambda *a, **k: next(turns))  # type: ignore[assignment]
+            res_txt, _ = await f._drive(f.request, 0)
+            self.assertEqual(res_txt, "Sent cleanly.")
+            self.assertEqual(f.unmet, {}, f"recovered unmet should be empty, got {f.unmet}")
+
+            # Even if a stale non-refused unmet remains, visually verified done accepts after 1 recheck (never infinite loop)
+            f.unmet = {'mut:["custom",1]': "'Old action'"}
+            f._done_recheck_count = 0
+            f.doubted = False
+            done_calls = [0]
+
+            async def _always_done(*a, **k):
+                done_calls[0] += 1
+                return {"actions": [{"type": "done", "outcome": "acted", "say": "Verified complete."}]}
+
+            f.precise.act = _always_done  # type: ignore[assignment]
+            f._drive_keep_unmet_test = True
+            f.unmet = {'mut:["custom",1]': "'Old action'"}
+            # Call _drive while preserving one injected unmet entry after reset:
+            orig_drive_act = f._drive_act
+            injected = [False]
+
+            async def _inject_then_done(*a, **k):
+                if not injected[0]:
+                    injected[0] = True
+                    f.unmet['mut:["custom",1]'] = "'Old action'"
+                return await _always_done(*a, **k)
+
+            f.precise.act = _inject_then_done  # type: ignore[assignment]
+            res_loop, seen_loop = await f._drive("Finish", 0)
+            self.assertEqual(res_loop, "Verified complete.")
+            self.assertFalse(seen_loop)
+            self.assertEqual(done_calls[0], 2, "must recheck once and then accept visually verified done (no infinite loop)")
+            f._drive_act = orig_drive_act
+
+            # 3) copy_screen & close_window dispatch cleanly
+            dispatched.clear()
+            lbl_cs, _, bad_cs = await f._drive_act({"type": "copy_screen"})
+            lbl_cw, _, bad_cw = await f._drive_act({"type": "close_window"})
+            self.assertFalse(bad_cs)
+            self.assertFalse(bad_cw)
+            self.assertEqual(lbl_cs, "Capture screen")
+            self.assertEqual(lbl_cw, "Close front window")
+            self.assertEqual([d["op"] for d in dispatched], ["capture_screen", "close_window"])
+
+            # 4) AX-diff (`fmt_obs_diff`) shrinks unchanged & lightly-changed screens dramatically,
+            #    and falls back to full list when window changes
+            base_elems = [
+                {"id": i, "role": "Button", "name": f"Control {i}", "x": 100 + i * 5, "y": 200, "w": 80, "h": 24}
+                for i in range(1, 35)
+            ]
+            obs1 = {"app": "BoardApp", "bundle": "com.demo.board", "window": "Game 1", "pid": 400, "elements": base_elems}
+            obs2 = copy.deepcopy(obs1)
+            obs2["elements"][0]["state"] = "focused"
+            full_s = agent.fmt_obs(obs2, None, compact_header=True)
+            diff_same = agent.fmt_obs_diff(obs1, obs1, None)
+            diff_chg = agent.fmt_obs_diff(obs2, obs1, None)
+            diff_other = agent.fmt_obs_diff({**obs1, "window": "Game 2"}, obs1, None)
+            self.assertIn("AX elements unchanged", diff_same)
+            self.assertLess(len(diff_chg), int(len(full_s) * 0.45))
+            self.assertIn("~[1]", diff_chg)
+            self.assertIn("[34]", diff_other)
+
+            # 5) llm._bounded caps ANY non-none reasoning_effort (even without matching think_extra)
+            cli = llm.LLM({"model": "deepseek-v4.1-flash-1214", "base_url": "http://127.0.0.1:9", "key": "OPENAI_API_KEY"})
+            orig_think_s = llm.THINK_S
+            try:
+                llm.THINK_S = 0.05
+                async def _hang(*a, **k):
+                    await asyncio.sleep(2.0)
+                    return {"actions": []}, {}, "", False
+                cli._stream = _hang  # type: ignore[assignment]
+                obj_t, _, err_t, _ = await cli._bounded({"reasoning_effort": "low", "messages": []}, asyncio.Event())
+                self.assertIsNone(obj_t)
+                self.assertEqual(err_t, llm.TOO_LONG)
+            finally:
+                llm.THINK_S = orig_think_s
+                await cli.aclose()
+
+            # 6) Voice partial-STOP: (a) long growing partial (>12 alnum chars) does NOT spam classify;
+            #    (b) early partial STOP halts immediately WITHOUT destroying the open utterance!
+            f.task_open = True
+            f.request = "Close stubborn window"
+            f.exec_task = asyncio.create_task(asyncio.sleep(5))
+            peek_calls: list[str] = []
+            try:
+                async def _cls_peek(said, **kw):
+                    peek_calls.append(said)
+                    if "never mind" in said.lower():
+                        return TurnVerdict(intent="STOP", addressed=True, complete=False)
+                    return TurnVerdict(intent="COMMAND", addressed=True, complete=True)
+
+                f._classify_utterance = _cls_peek  # type: ignore[assignment]
+                f._last_partial_stop_check = 0.0
+                f.partial("take a full screenshot of this screen right now and send it")
+                await asyncio.sleep(0.05)
+                self.assertEqual(peek_calls, [], "long growing partial must NOT spam _peek_partial_stop")
+                self.assertFalse(f._audio_stopped)
+
+                f._last_partial_stop_check = 0.0
+                f.partial("never mind")
+                await asyncio.sleep(0.05)
+                self.assertTrue(f._audio_stopped, "short STOP partial must still halt immediately")
+                self.assertTrue(f.talking, "early partial STOP must preserve open utterance for mid-sentence switch")
+                self.assertFalse(f._discard_next_prehalt, "must NOT discard the rest of the same spoken sentence")
+            finally:
+                f.exec_task.cancel()
+                await asyncio.gather(f.exec_task, return_exceptions=True)
+
+            await f.browser_cdp.close()
 
         asyncio.run(_run())
 

@@ -228,6 +228,79 @@ def fmt_obs(
     return "\n".join(lines)
 
 
+def fmt_obs_diff(
+    obs: dict,
+    prev_obs: dict | None,
+    shot: dict | None,
+    limit_chars: int = 3600,
+    *,
+    scaled: bool = False,
+) -> str:
+    """Compact LumaDive/Onsight-style AX delta for KV-cached turns on the same window.
+
+    Emits only `+` added, `~` changed, and `-` removed elements (or `.` when unchanged)
+    whenever the delta is materially shorter than the full element list; falls back to
+    `fmt_obs(..., compact_header=True)` on app/window switches or large layout changes.
+    """
+    full = fmt_obs(obs, shot, limit_chars=limit_chars, scaled=scaled, compact_header=True)
+    if not isinstance(prev_obs, dict):
+        return full
+    if (
+        str(obs.get("app") or "") != str(prev_obs.get("app") or "")
+        or str(obs.get("window") or "") != str(prev_obs.get("window") or "")
+        or int(obs.get("pid") or 0) != int(prev_obs.get("pid") or 0)
+    ):
+        return full
+    prev_full = fmt_obs(prev_obs, shot, limit_chars=limit_chars, scaled=scaled, compact_header=True)
+    cur_lines = full.splitlines()
+    prev_lines = prev_full.splitlines()
+
+    def _parse_elem_lines(ls: list[str]) -> tuple[list[str], dict[str, str], list[str]]:
+        hdr: list[str] = []
+        by_id: dict[str, str] = {}
+        order: list[str] = []
+        in_elems = False
+        for ln in ls:
+            if not in_elems:
+                hdr.append(ln)
+                if ln.startswith("Elements ("):
+                    in_elems = True
+                continue
+            if ln.startswith("["):
+                rb = ln.find("]")
+                if rb > 1:
+                    eid_s = ln[1:rb]
+                    by_id[eid_s] = ln
+                    order.append(eid_s)
+        return hdr, by_id, order
+
+    cur_hdr, cur_map, cur_order = _parse_elem_lines(cur_lines)
+    _, prev_map, prev_order = _parse_elem_lines(prev_lines)
+    if not cur_map or not prev_map:
+        return full
+
+    changes: list[str] = []
+    for eid_s in cur_order:
+        line = cur_map[eid_s]
+        old_line = prev_map.get(eid_s)
+        if old_line is None:
+            changes.append("+" + line)
+        elif old_line != line:
+            changes.append("~" + line)
+    removed = [eid_s for eid_s in prev_order if eid_s not in cur_map]
+    if removed:
+        changes.append("-" + ",".join(removed[:40]) + ("..." if len(removed) > 40 else ""))
+
+    if not changes:
+        body = [". (AX elements unchanged; all prior [id]s remain valid)"]
+    else:
+        body = ["AX delta (+added, ~changed, -removed; unlisted [id]s unchanged):"] + changes
+    diff_out = "\n".join(cur_hdr[:-1] + body)
+    if len(diff_out) < int(len(full) * 0.72):
+        return diff_out
+    return full
+
+
 def describe(a: dict, obs: dict) -> str:
     names = {e["id"]: e.get("name", "") for e in obs.get("elements", [])}
     op = a.get("op")
@@ -294,7 +367,11 @@ def describe(a: dict, obs: dict) -> str:
     if op == "release":
         return "Release"
     if op == "capture_window":
-        return f"Capture {a.get('app')} window"
+        return f"Capture {a.get('app') or 'front'} window"
+    if op == "capture_screen":
+        return "Capture screen"
+    if op == "close_window":
+        return "Close front window"
     if op == "paste_image":
         return "Paste graphic"
     return op or "?"

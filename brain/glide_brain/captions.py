@@ -59,6 +59,7 @@ class CaptionFront(RealtimeFront):
         self._vad_release_timer: asyncio.TimerHandle | None = None
         self._last_partial_stop_check: float = 0.0
         self._last_partial_stop_text: str = ""
+        self._partial_stop_peeks: int = 0
         self._partial_stop_task: asyncio.Task | None = None
         self._last_utt_rel_db: float | None = None
         self._last_utt_rms: float = 0.0
@@ -148,6 +149,7 @@ class CaptionFront(RealtimeFront):
             self._partial_stop_task.cancel()
         self._partial_stop_task = None
         self._last_partial_stop_text = ""
+        self._partial_stop_peeks = 0
 
     def _can_release_audio_gate(self) -> bool:
         """True only when every active speech, classifier, queue, worker, feed check, late check, and timeout check is clear."""
@@ -307,14 +309,15 @@ class CaptionFront(RealtimeFront):
         self.unjudged = True
         self._speech_taken()
 
-    def halt(self, *, rotate_listener: bool = True) -> None:
-        rotated = self._rotate_listener() if rotate_listener else False
+    def halt(self, *, rotate_listener: bool = True, keep_open_utterance: bool = False) -> None:
+        rotated = self._rotate_listener() if (rotate_listener and not keep_open_utterance) else False
         was_open = self.talking
         prev_so_far = self.so_far if was_open else ""
-        self._end()
+        if not keep_open_utterance:
+            self._end()
         self._last_heard = ""
         self._halt_stream_rotated = rotated
-        self._discard_next_prehalt = was_open and not rotated
+        self._discard_next_prehalt = (not keep_open_utterance) and was_open and not rotated
         self._retired_partial_text = prev_so_far if self._discard_next_prehalt else ""
         self._retired_at = time.perf_counter() if self._discard_next_prehalt else 0.0
         self._pending_timeout_tokens.clear()
@@ -334,6 +337,12 @@ class CaptionFront(RealtimeFront):
         self._bg_unfreeze_task = None
         self._audio_gate.set()
         super().halt(rotate_listener=False)
+        if keep_open_utterance and was_open:
+            # Keep the live utterance attached to the new halt epoch so mid-sentence
+            # stop-then-switch continuations ("never mind, open X instead") arrive intact!
+            self._speech_start_epoch = self._halt_epoch
+            self.talking = True
+            self.so_far = prev_so_far
 
     def _retire_open_speech_for_new_task(self) -> None:
         """Retire any lingering quiet/open partial from a superseded task so it cannot freeze or pollute the new task."""
@@ -601,6 +610,7 @@ class CaptionFront(RealtimeFront):
             self.talking = True
             self._utt_start_at = time.perf_counter()
             self._speech_start_epoch = self._halt_epoch
+            self._partial_stop_peeks = 0
             self.early_opened, self.so_far = set(), ""
             self._utt_rms = [v for v in list(self._pcm_ring)[-8:] if v > 0.004]
             if self._pending_timer:
@@ -807,7 +817,7 @@ class CaptionFront(RealtimeFront):
                 self._clear_midtask_queue()
                 self._speech_frozen = False
                 self._soft_bg_speech = False
-                self.halt()
+                self.halt(rotate_listener=False, keep_open_utterance=True)
                 await self.hands.status("stopped", "Stopped", self.steps)
         except asyncio.CancelledError:
             return
@@ -843,21 +853,24 @@ class CaptionFront(RealtimeFront):
             self._speech_frozen = True
             self._audio_gate.clear()
             self._schedule_bg_unfreeze(self._gen)
-        # Early STOP peek on changing foreground mid-task partials (halts immediately on STOP
-        # without waiting 3s+ for full sentence completion + ASR end_window_ms).
+        # Bounded early STOP peek ONLY on short standalone foreground mid-task partials
+        # (<= 12 alnum chars, at most 2 peeks per utterance, >= 0.85s apart). Local 200ms VAD
+        # already locks `_audio_gate` so ZERO clicks/keys can leak while longer commands are spoken!
         norm_p = bare_alnum(text)
         now_p = time.perf_counter()
         if (
             self._speech_frozen
             and not self._audio_stopped
             and self._is_task_busy()
-            and len(norm_p) >= 1
+            and 1 <= len(norm_p) <= 12
+            and self._partial_stop_peeks < 2
             and norm_p != self._last_partial_stop_text
-            and (now_p - self._last_partial_stop_check) >= 0.45
+            and (now_p - self._last_partial_stop_check) >= 0.85
             and (self._partial_stop_task is None or self._partial_stop_task.done())
         ):
             self._last_partial_stop_check = now_p
             self._last_partial_stop_text = norm_p
+            self._partial_stop_peeks += 1
             try:
                 self._partial_stop_task = asyncio.get_running_loop().create_task(
                     self._peek_partial_stop(text.strip(), self._gen)
@@ -1238,6 +1251,17 @@ class CaptionFront(RealtimeFront):
         #    instead of letting the later correction overwrite the earlier one!
         #    Track each queued update with its own `(listen_epoch, listen_was_on)` so a listening
         #    toggle mid-drain drops ONLY retired-epoch updates without losing fresh-session ones.
+        # Treat explicit SWITCH (or a mid-task COMMAND that explicitly replaces the prior goal)
+        # as a clean task switch rather than gluing a stale task onto the new command via `_cut_into`.
+        if verdict.intent == "COMMAND" and bool((verdict.replaces_old or "").strip()):
+            verdict = TurnVerdict(
+                intent="SWITCH",
+                addressed=verdict.addressed,
+                complete=verdict.complete,
+                summary=verdict.summary,
+                replaces_old=verdict.replaces_old,
+                uncertain=verdict.uncertain,
+            )
         updates: list[tuple[str, str, int | None, bool, float]] = [
             (said, verdict.intent, listen_epoch, listen_was_on, t_stop)
         ]

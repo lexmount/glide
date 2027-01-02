@@ -894,6 +894,46 @@ final class AXReader {
         return nil
     }
 
+    /// Normalize rich-text editor values (e.g. ProseMirror/Slate/Lexical) that inject zero-width
+    /// sentinel paragraphs like "\u200b\n\u200b\n\n" without masking real newlines in plain-text fields.
+    static func normalizeEditorText(_ raw: String, stripZeroWidth: Bool, preserveTrailingNewline: Bool) -> String {
+        var lf = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        guard stripZeroWidth else { return lf }
+        let hadZW = lf.contains("\u{200B}") || lf.contains("\u{FEFF}")
+        if hadZW {
+            lf = lf.replacingOccurrences(of: "\u{200B}", with: "").replacingOccurrences(of: "\u{FEFF}", with: "")
+            if !preserveTrailingNewline {
+                while lf.hasSuffix("\n") {
+                    lf.removeLast()
+                }
+            }
+        }
+        return lf
+    }
+
+    /// Read standard macOS AXPlaceholderValue on an input element (if exposed by the app).
+    func placeholder(_ id: Int?, focusRef: AXUIElement? = nil) -> String? {
+        let ref: AXUIElement? = (id.flatMap { elem($0)?.ref }) ?? focusRef ?? focusedElement()
+        guard let ref else { return nil }
+        let ph = str(ref, kAXPlaceholderValueAttribute)
+        return ph.isEmpty ? nil : ph
+    }
+
+    /// Close the frontmost application's active window via standard macOS AXCloseButton
+    /// without quitting the app or guessing window traffic-light coordinates.
+    func closeFrontWindow() -> String? {
+        for (_, app) in frontAXApps() {
+            guard let w = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute) else { continue }
+            let win = w as! AXUIElement
+            if let btn = attr(win, kAXCloseButtonAttribute) {
+                if AXUIElementPerformAction(btn as! AXUIElement, kAXPressAction as CFString) == .success {
+                    return nil
+                }
+            }
+        }
+        return "front window has no accessible close button"
+    }
+
     /// Put the keyboard in a field that cannot be clicked. True when it is there.
     func focus(_ id: Int) -> Bool {
         guard let e = elem(id) else { return false }
@@ -1003,8 +1043,10 @@ final class AXReader {
         guard let readback = readbackOpt else {
             return (false, nil, false, "set_value readback unavailable; could not verify field value")
         }
-        let normWant = value.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        let normGot = readback.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let stripZW = !value.contains("\u{200B}") && !value.contains("\u{FEFF}")
+        let wantEndsNL = value.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").hasSuffix("\n")
+        let normWant = Self.normalizeEditorText(value, stripZeroWidth: stripZW, preserveTrailingNewline: wantEndsNL)
+        let normGot = Self.normalizeEditorText(readback, stripZeroWidth: stripZW, preserveTrailingNewline: wantEndsNL)
         if normGot != normWant {
             return (false, readback, false, "set_value readback mismatch; field contains '\(String(readback.prefix(60)))'")
         }

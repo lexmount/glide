@@ -401,15 +401,17 @@ enum Shot {
         return ctx.makeImage()
     }
 
-    /// The front window of `app` (by name) onto the clipboard as an image.
+    /// The front window of `app` (or the frontmost app when `app` is empty) onto the clipboard as an image.
     static func windowToClipboard(app: String) async throws -> String? {
         let content = try await shareable(true)
-        let n = app.lowercased()
+        let frontName = await MainActor.run { (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").lowercased() }
+        let n = app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let target = n.isEmpty ? frontName : n
         let wins = content.windows.filter {
             let name = ($0.owningApplication?.applicationName ?? "").lowercased()
-            return (name == n || name.contains(n)) && $0.windowLayer == 0 && $0.frame.width > 100
+            return !target.isEmpty && (name == target || name.contains(target)) && $0.windowLayer == 0 && $0.frame.width > 100
         }
-        guard let win = wins.first else { return "no window of \(app)" }
+        guard let win = wins.first else { return "no window of \(app.isEmpty ? "front app" : app)" }
         let cfg = SCStreamConfiguration()
         cfg.width = Int(win.frame.width * 2)
         cfg.height = Int(win.frame.height * 2)
@@ -417,6 +419,31 @@ enum Shot {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.writeObjects([NSImage(cgImage: img, size: win.frame.size)])
+        return nil
+    }
+
+    /// Capture the active desktop display directly onto the macOS clipboard as a crisp image.
+    static func screenToClipboard() async throws -> String? {
+        let content = try await shareable(true)
+        let activeDisplayId: CGDirectDisplayID = await MainActor.run {
+            let mouseLoc = NSEvent.mouseLocation
+            let scr = NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) }) ?? NSScreen.main ?? NSScreen.screens.first
+            return (scr?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
+        }
+        guard let disp = content.displays.first(where: { $0.displayID == activeDisplayId }) ?? content.displays.first else {
+            return "no active display found"
+        }
+        let ownPid = getpid()
+        let excluded = content.windows.filter { $0.owningApplication?.processID == ownPid }
+        let filter = SCContentFilter(display: disp, excludingWindows: excluded)
+        let cfg = SCStreamConfiguration()
+        cfg.width = min(Int(disp.width * 2), 2560)
+        cfg.height = max(1, Int(Double(cfg.width) * Double(disp.height) / max(1.0, Double(disp.width))))
+        cfg.showsCursor = false
+        let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([NSImage(cgImage: img, size: NSSize(width: disp.width, height: disp.height))])
         return nil
     }
 }

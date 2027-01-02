@@ -285,7 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if dx == 0 && dy == 0 { return }  // a real mouse or trackpad always moves by some delta
             if Date().timeIntervalSince(movedSince) > 0.45 { moved = 0; movedSince = Date() }
             moved += hypot(dx, dy)
-            if moved < 180 { return }  // casual trackpad rest/nudge is not a takeover
+            if moved < 420 { return }  // casual trackpad rest/nudge is not a takeover
             moved = 0
         } else {
             abortGen += 1
@@ -667,12 +667,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pendingBaseSatisfiedByToken.remove(tok)
     }
 
+    private var lastClearedFocusRef: AXUIElement? = nil
+    private var lastClearedAt: Date = .distantPast
+
     private func clearLastTyped() {
         lastTypedFocusRef = nil
         lastTypedTargetRef = nil
         lastTypedId = nil
         lastTypedFullValue = nil
         lastTypedMissingIdentity = false
+        lastClearedFocusRef = nil
+        lastClearedAt = .distantPast
     }
 
     private func lockFailedFocus(intended: AXUIElement?, liveFocus: AXUIElement?, explicit: Bool = false) {
@@ -981,11 +986,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return ["ok": true, "pid": opened.pid, "app": opened.app]
             }
         case "url":
-            // A web address in the default browser, restricted strictly to http/https.
+            // A web address in the requested browser app (or default browser), restricted strictly to http/https.
             var u = (b["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            let urlAppName = (b["app"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !u.contains("://") { u = "https://" + u }
             if let url = URL(string: u), let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
                let host = url.host, host.contains(".") {
+                if !urlAppName.isEmpty {
+                    guard let appUrl = Input.appURL(urlAppName, exactOnly: true) else {
+                        err = "browser app not found: \(urlAppName)"
+                        break
+                    }
+                    let cfg = NSWorkspace.OpenConfiguration()
+                    cfg.activates = true
+                    let openRes: (err: String?, pid: Int, app: String) = await withCheckedContinuation { cont in
+                        NSWorkspace.shared.open([url], withApplicationAt: appUrl, configuration: cfg) { app, e in
+                            if let e {
+                                cont.resume(returning: (e.localizedDescription, 0, ""))
+                            } else {
+                                cont.resume(returning: (nil, Int(app?.processIdentifier ?? 0), app?.localizedName ?? urlAppName))
+                            }
+                        }
+                    }
+                    if let e = openRes.err {
+                        err = e
+                    } else if openRes.pid != 0 {
+                        let verified = await onAX { Input.isFront(pid_t(openRes.pid), within: 1.5) }
+                        if verified {
+                            lastSelectedFocusRef = nil
+                            lastRejectedFocusRef = nil
+                            lastClickFocusUnverified = false
+                            clearLastTyped()
+                            return ["ok": true, "url": u, "pid": openRes.pid, "app": openRes.app]
+                        }
+                        err = "\(urlAppName) did not come to front for \(u)"
+                    } else {
+                        err = "could not open \(u) in \(urlAppName)"
+                    }
+                    break
+                }
                 guard let handlerBundleId = NSWorkspace.shared.urlForApplication(toOpen: url)
                     .flatMap({ Bundle(url: $0)?.bundleIdentifier }) else {
                     err = "no default browser handler registered for \(u)"
@@ -1172,14 +1211,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return ["ok": true, "app": axRes.app, "source": "ax", "text": axRes.text]
         case "press":
             if let id {
-                let pressRes: (String?, Bool) = await onAX {
+                let pressRes: (String?, Bool, Bool) = await onAX {
                     if let expected = verifiedTargetRef {
                         guard let cur = self.ax.elem(id)?.ref, CFEqual(expected, cur) else {
-                            return ("target element changed before press", false)
+                            return ("target element changed before press", false, false)
                         }
                     }
                     let isIn = self.ax.isInput(id)
-                    return (self.ax.press(id), isIn)
+                    if isIn {
+                        if self.ax.isFocused(id, expectPid: expectPidParsed) {
+                            return (nil, true, true)
+                        }
+                        if self.ax.focus(id) && self.ax.isFocused(id, expectPid: expectPidParsed) {
+                            return (nil, true, true)
+                        }
+                    }
+                    return (self.ax.press(id), isIn, false)
                 }
                 err = pressRes.0
                 if err == nil {
@@ -1187,6 +1234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         lastSelectedFocusRef = verifiedTargetRef
                         lastRejectedFocusRef = nil
                         lastClickFocusUnverified = false
+                        clickFocusedInput = true
                     } else {
                         lastSelectedFocusRef = nil
                         lastRejectedFocusRef = nil
@@ -2082,23 +2130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let stripZW = !want.contains("\u{200B}") && !want.contains("\u{FEFF}")
             let wantEndsNL = normLF(want).hasSuffix("\n")
             let normEditor: (String) -> String = { s in
-                var lf = normLF(s)
-                if !stripZW { return lf }
-                if !wantEndsNL && (lf.contains("\u{200B}") || lf.contains("\u{FEFF}")) {
-                    // Rich-text editors (ProseMirror/Slate/Lexical) append empty sentinel paragraphs
-                    // like "\u200b\n\u200b\n\u200b"; strip only sentinel-terminated blank lines.
-                    var changed = true
-                    while changed {
-                        changed = false
-                        for suf in ["\n\u{200B}", "\n\u{FEFF}", "\u{200B}\n", "\u{FEFF}\n", "\u{200B}", "\u{FEFF}"] {
-                            if lf.hasSuffix(suf) {
-                                lf.removeLast(suf.count)
-                                changed = true
-                            }
-                        }
-                    }
-                }
-                return lf.replacingOccurrences(of: "\u{200B}", with: "").replacingOccurrences(of: "\u{FEFF}", with: "")
+                AXReader.normalizeEditorText(s, stripZeroWidth: stripZW, preserveTrailingNewline: wantEndsNL)
             }
             let wantComp = normEditor(want)
             var fullVerified = false
@@ -2153,6 +2185,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             let sfx = String(decoding: prevU16[(sr.location + sr.length)...], as: UTF16.self)
                             let expectedSel = normEditor(pfx) + wantComp + normEditor(sfx)
                             inserted = (curComp == expectedSel)
+                        }
+                    }
+                    if !inserted && curComp == wantComp && curComp != prevComp {
+                        // Rich-text web/Electron composers expose placeholder text as `AXValue`
+                        // even when empty (e.g. right after `cmd+a` + `backspace`), which vanishes
+                        // as soon as text is entered so `curComp == wantComp`.
+                        let clearedFresh: Bool = {
+                            guard let clrRef = lastClearedFocusRef, Date().timeIntervalSince(lastClearedAt) <= 2.5 else {
+                                return false
+                            }
+                            if let curOwner = targetRefBefore ?? verifiedFocus ?? focusBefore {
+                                if CFEqual(clrRef, curOwner) { return true }
+                            }
+                            return false
+                        }()
+                        let matchedPlaceholder: Bool = {
+                            if clearedFresh { return true }
+                            guard let ph = self.syncAX({ self.ax.placeholder(id, focusRef: focusBefore) }) else {
+                                return false
+                            }
+                            let phComp = normEditor(ph)
+                            return !phComp.isEmpty && prevComp == phComp
+                        }()
+                        if clearedFresh || matchedPlaceholder {
+                            inserted = true
                         }
                     }
                     fullVerified = inserted
@@ -2660,6 +2717,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 clearLastTyped()
             }
+            if !focusFailed && err == nil {
+                let lowK = combo.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if ["backspace", "delete", "forwarddelete", "cmd+a", "command+a", "ctrl+a", "cmd+x", "command+x"].contains(lowK) {
+                    let clrOwner = lastSelectedFocusRef ?? earlyFocusRef
+                    if let clrOwner {
+                        lastClearedFocusRef = clrOwner
+                        lastClearedAt = Date()
+                    }
+                }
+            }
         case "scroll":
             guard let rawDy = b["dy"] else {
                 return ["ok": false, "error": "missing required integer dy"]
@@ -2792,6 +2859,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Input.nudge(p)
         case "capture_window":
             do { err = try await Shot.windowToClipboard(app: b["app"] as? String ?? "") } catch { err = "\(error)" }
+        case "capture_screen":
+            do { err = try await Shot.screenToClipboard() } catch { err = "\(error)" }
+        case "close_window":
+            err = await onAX { self.ax.closeFrontWindow() }
+            if err == nil {
+                lastSelectedFocusRef = nil
+                lastRejectedFocusRef = nil
+                lastClickFocusUnverified = false
+                clearLastTyped()
+            }
         case "paste_image":
             let svg = b["svg"] as? String
             let png = b["png"] as? String
@@ -2815,7 +2892,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default:
             err = "unknown op \(op)"
         }
-        if err == nil && !["type", "key", "hover", "mark", "scroll", "release", "hold", "capture_window"].contains(op) {
+        if err == nil && !["type", "key", "hover", "mark", "scroll", "release", "hold", "capture_window", "capture_screen"].contains(op) {
             if ["click", "double", "right", "press", "select"].contains(op) {
                 // Explicit switch to a different element ID clears the prior typed field;
                 // refocusing the same field (by ID or coordinates) preserves exact AX field

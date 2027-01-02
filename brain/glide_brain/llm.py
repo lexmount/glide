@@ -14,7 +14,7 @@ from . import config
 from .belief import IncrementalActionsParser
 from .text_utils import strip_code_fences
 
-THINK_S = 9
+THINK_S = 6.5
 TOO_LONG = f"still thinking after {THINK_S} s"
 RAMBLING = 1200
 
@@ -375,11 +375,14 @@ class LLM:
 
     async def _bounded(self, body: dict, started: asyncio.Event, *, on_action=None) -> tuple[dict | None, dict, str, bool]:
         call = (lambda: self._stream(body, started, on_action=on_action)) if on_action is not None else (lambda: self._stream(body, started))
+        eff = str(body.get("reasoning_effort") or (body.get("reasoning") or {}).get("effort") or "").lower()
         think = self.spec.get("think_extra")
-        if not think or any(body.get(k) != v for k, v in think.items()):
+        is_thinking = (eff not in ("", "none", "disabled")) or (bool(think) and all(body.get(k) == v for k, v in think.items()))
+        if not is_thinking:
             return await call()
+        cap_s = 14.0 if eff == "high" else float(THINK_S)
         try:
-            return await asyncio.wait_for(call(), THINK_S)
+            return await asyncio.wait_for(call(), cap_s)
         except (TimeoutError, asyncio.TimeoutError):
             return None, {}, TOO_LONG, False
 

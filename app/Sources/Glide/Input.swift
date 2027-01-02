@@ -1559,34 +1559,58 @@ enum Input {
         return ok ? (nil, expanded) : ("failed to copy file to clipboard", expanded)
     }
 
-    /// List normal on-screen desktop windows across all running apps (front-to-back).
+    /// List normal desktop windows across all running apps (front-to-back on current Space,
+    /// plus regular-app windows on other macOS Spaces so fullscreen Spaces never hide other apps).
     static func listWindows(maxTitleChars: Int? = 120) -> [[String: Any]] {
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        let regularPids = Set(
+            NSWorkspace.shared.runningApplications
+                .filter { $0.activationPolicy == .regular }
+                .map { Int($0.processIdentifier) }
+        )
+        let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        let allWins = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         var out: [[String: Any]] = []
+        var seenIds = Set<Int>()
         var markedFront = false
-        for w in list {
-            guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
-                  let pid = w[kCGWindowOwnerPID as String] as? Int,
-                  pid != Int(getpid()),
-                  let owner = w[kCGWindowOwnerName as String] as? String,
-                  let b = w[kCGWindowBounds as String] as? [String: Double] else { continue }
-            let width = Int(b["Width"] ?? 0)
-            let height = Int(b["Height"] ?? 0)
-            if width < 80 || height < 40 { continue }
-            let title = (w[kCGWindowName as String] as? String) ?? ""
-            let isFrontWin = (!markedFront && pid == Int(frontPid))
-            if isFrontWin { markedFront = true }
-            let outTitle = maxTitleChars.map { String(title.prefix($0)) } ?? title
-            out.append([
-                "app": owner,
-                "pid": pid,
-                "title": outTitle,
-                "bounds": [Int(b["X"] ?? 0), Int(b["Y"] ?? 0), width, height],
-                "front": isFrontWin,
-            ])
-            if out.count >= 40 { break }
+
+        func appendList(_ list: [[String: Any]], otherSpace: Bool) {
+            for w in list {
+                guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
+                      let pid = w[kCGWindowOwnerPID as String] as? Int,
+                      pid != Int(getpid()),
+                      let owner = w[kCGWindowOwnerName as String] as? String,
+                      let b = w[kCGWindowBounds as String] as? [String: Double] else { continue }
+                if otherSpace && !regularPids.contains(pid) { continue }
+                let wid = (w[kCGWindowNumber as String] as? Int) ?? 0
+                if wid > 0 && seenIds.contains(wid) { continue }
+                let width = Int(b["Width"] ?? 0)
+                let height = Int(b["Height"] ?? 0)
+                if width < 80 || height < 40 { continue }
+                if otherSpace && ((w[kCGWindowAlpha as String] as? Double) ?? 1.0) < 0.05 { continue }
+                let title = (w[kCGWindowName as String] as? String) ?? ""
+                if otherSpace && title.isEmpty && (width < 200 || height < 120) { continue }
+                if wid > 0 { seenIds.insert(wid) }
+                let isFrontWin = (!otherSpace && !markedFront && pid == Int(frontPid))
+                if isFrontWin { markedFront = true }
+                let outTitle = maxTitleChars.map { String(title.prefix($0)) } ?? title
+                var entry: [String: Any] = [
+                    "app": owner,
+                    "pid": pid,
+                    "title": outTitle,
+                    "bounds": [Int(b["X"] ?? 0), Int(b["Y"] ?? 0), width, height],
+                    "front": isFrontWin,
+                ]
+                if otherSpace { entry["other_space"] = true }
+                out.append(entry)
+                if out.count >= 40 { break }
+            }
+        }
+        appendList(onScreen, otherSpace: false)
+        if out.count < 40 {
+            appendList(allWins, otherSpace: true)
         }
         return out
     }

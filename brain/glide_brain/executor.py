@@ -271,19 +271,20 @@ class ActionExecutorMixin:
                 # without native Swift's full-value `verified=True` proof -> fail closed!
                 return "Cannot verify truncated field value without native verification", True
             strip_zw = ("\u200b" not in want) and ("\ufeff" not in want)
-            norm_want = want.replace("\r\n", "\n").replace("\r", "\n")
-            norm_now = now.replace("\r\n", "\n").replace("\r", "\n")
-            if strip_zw:
-                if not norm_want.endswith("\n") and ("\u200b" in norm_now or "\ufeff" in norm_now):
-                    changed_zw = True
-                    while changed_zw:
-                        changed_zw = False
-                        for suf in ("\n\u200b", "\n\ufeff", "\u200b\n", "\ufeff\n", "\u200b", "\ufeff"):
-                            if norm_now.endswith(suf):
-                                norm_now = norm_now[: -len(suf)]
-                                changed_zw = True
-                norm_now = norm_now.replace("\u200b", "").replace("\ufeff", "")
-                norm_want = norm_want.replace("\u200b", "").replace("\ufeff", "")
+            want_ends_nl = want.replace("\r\n", "\n").replace("\r", "\n").endswith("\n")
+
+            def _norm_editor_py(raw_s: str) -> str:
+                lf = raw_s.replace("\r\n", "\n").replace("\r", "\n")
+                if not strip_zw:
+                    return lf
+                if "\u200b" in lf or "\ufeff" in lf:
+                    lf = lf.replace("\u200b", "").replace("\ufeff", "")
+                    if not want_ends_nl:
+                        lf = lf.rstrip("\n")
+                return lf
+
+            norm_want = _norm_editor_py(want)
+            norm_now = _norm_editor_py(now)
             if replace and want == "":
                 if now != "":
                     return f"Field did not clear accurately; field currently contains '{now[:60]}'", True
@@ -310,7 +311,7 @@ class ActionExecutorMixin:
                     return "Cannot verify append without pre-paste field reading; verify before continuing", True
                 matched = False
                 if before_val is not None:
-                    norm_before = before_val.replace("\r\n", "\n").replace("\r", "\n")
+                    norm_before = _norm_editor_py(before_val)
                     if norm_now != norm_before and len(norm_now) == len(norm_before) + len(norm_want):
                         idx = norm_now.find(norm_want)
                         while idx >= 0:
@@ -1530,7 +1531,7 @@ class ActionExecutorMixin:
             settled = await self._settle(0.15 if self.continuous else 0.24)
         elif op["op"] == "scroll":
             settled = await self._settle(0.15 if self.continuous else 0.24, close=True)
-        elif op["op"] not in ("type", "mark", "capture_window", "key", "clipboard", "set_value", "list_windows", "read_app"):
+        elif op["op"] not in ("type", "mark", "capture_window", "capture_screen", "key", "clipboard", "set_value", "list_windows", "read_app"):
             settled = await self._settle(0.08 if self.continuous else 0.12)
         self.faint = False
         after_grid = settled
@@ -1880,7 +1881,8 @@ class ActionExecutorMixin:
             url = str(act.get("url") or "").strip()
             if not url:
                 return "Open URL", "missing url; not executed", True
-            op = {"op": "url", "url": url}
+            url_app = str(act.get("app") or "").strip()
+            op = {"op": "url", "url": url, **({"app": url_app} if url_app else {})}
             self._perform_origin = (exec_gen, exec_lease)
             try:
                 ok, note, dead = await self._perform(op, False)
@@ -1983,7 +1985,7 @@ class ActionExecutorMixin:
                 return label, f"failed: {err}", True
             wins = r.get("windows") or []
             lines = [
-                f"- {'[FRONT] ' if w.get('front') else ''}{w.get('app')} (pid={w.get('pid')}): {w.get('title')!r} bounds={w.get('bounds')}"
+                f"- {'[FRONT] ' if w.get('front') else '[OTHER SPACE] ' if w.get('other_space') else ''}{w.get('app')} (pid={w.get('pid')}): {w.get('title')!r} bounds={w.get('bounds')}"
                 for w in wins[:25]
                 if isinstance(w, dict)
             ]
@@ -2503,6 +2505,10 @@ class ActionExecutorMixin:
             op = {"op": "mark", "text": str(act.get("text") or "")[:20], "ttl": 7.0, **tgt}
         elif kind == "copy_window":
             op = {"op": "capture_window", "app": str(act.get("app") or "")}
+        elif kind in ("copy_screen", "capture_screen"):
+            op = {"op": "capture_screen"}
+        elif kind == "close_window":
+            op = {"op": "close_window"}
         else:
             return str(kind), "unknown action type", True
         self._perform_origin = (exec_gen, exec_lease)
