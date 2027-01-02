@@ -125,9 +125,28 @@ def fmt_obs(
         kx, ky = k, k
     ox = _safe_origin(shot.get("origin_x")) if isinstance(shot, dict) else 0.0
     oy = _safe_origin(shot.get("origin_y")) if isinstance(shot, dict) else 0.0
+    vis_wins = obs.get("visible_windows") or []
+    vis_line = ""
+    if isinstance(vis_wins, list) and vis_wins:
+        win_bits = []
+        for w in vis_wins[:6]:
+            if not isinstance(w, dict):
+                continue
+            wapp = str(w.get("app") or "").strip()
+            wtit = str(w.get("title") or "").strip()
+            if not wapp:
+                continue
+            win_bits.append(f'{wapp} ({json.dumps(wtit, ensure_ascii=False)})' if wtit else wapp)
+        if win_bits:
+            vis_line = (
+                "Other visible windows on screen: "
+                + "; ".join(win_bits)
+                + " (visible in full-display screenshot; use read_app to read full text without switching focus)"
+            )
     if compact_header:
         lines = [
             f"Front app: {obs.get('app')} ({obs.get('bundle')}) | Window: {obs.get('window') or '-'}",
+            *([vis_line] if vis_line else []),
             "Elements (id role name [value] @center):",
         ]
     else:
@@ -136,6 +155,7 @@ def fmt_obs(
         lines = [
             f"Time: {time.strftime('%Y-%m-%d %H:%M', now)} ({weekdays[now.tm_wday]})",
             f"Front app: {obs.get('app')} ({obs.get('bundle')}) | Window: {obs.get('window') or '-'}",
+            *([vis_line] if vis_line else []),
             "Running apps: " + ", ".join(obs.get("apps", [])[:30]),
             "Elements (id role name [value] @center):",
         ]

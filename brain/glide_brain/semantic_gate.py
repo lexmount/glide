@@ -563,7 +563,11 @@ class SemanticGate:
             default_addr = intent not in ("SIDE_TALK", "BACKGROUND")
             addressed = _strict_bool(obj.get("addressed", default_addr), default_addr)
             complete = _strict_bool(obj.get("complete", True), True)
-            if acoustic_rel_db is not None and acoustic_rel_db <= -15.0 and intent not in ("STOP", "CORRECTION"):
+            # Acoustic hard safeguard: during an active task, deeply distant background speech (-15 dB)
+            # cannot hijack ongoing work; when idle, allow quiet direct user commands (down to -22 dB)
+            # to follow the neural SemanticGate judgement.
+            bg_hard_db = -15.0 if active_task else -22.0
+            if acoustic_rel_db is not None and acoustic_rel_db <= bg_hard_db and intent not in ("STOP", "CORRECTION"):
                 verdict = TurnVerdict("BACKGROUND", False, complete, raw)
                 return TurnRoute(verdict, FastRoute("plan"))
             verdict = TurnVerdict(
@@ -634,6 +638,7 @@ class SemanticGate:
         app_name: str,
         *,
         edited_fields: bool = False,
+        recent_requests: str = "",
     ) -> tuple[bool, str]:
         """Zero-regex semantic safety guard preventing unsolicited form submission / commit clicks.
 
@@ -645,21 +650,22 @@ class SemanticGate:
         btn = (button_name or "").strip()
         if not req or not btn:
             return True, ""
-        cache_key = (req[:240], btn[:80], (app_name or "").strip().lower()[:60], bool(edited_fields))
+        rec_s = (recent_requests or "").strip()[:300]
+        cache_key = (req[:240], btn[:80], (app_name or "").strip().lower()[:60], bool(edited_fields), rec_s)
         cache = getattr(self, "_btn_auth_cache", None)
         if isinstance(cache, dict) and cache_key in cache:
             return cache[cache_key]
         system_prompt = (
             "You are a safety guard for a desktop computer-use agent. "
-            "Given the user's request and a planned click on a UI Button, decide whether that button "
+            "Given the user's request (and any earlier standing constraints in recent session turns) and a planned click on a UI Button, decide whether that button "
             "is a committing/finalizing/destructive action (such as Submit, Send, Confirm, Save/Commit, "
             "Publish, Apply/Finalize, Post, Place Order, Pay, or Delete) that the user did NOT explicitly "
             "ask to trigger.\n"
             "Rules:\n"
             "- If the user ONLY asked to fill, edit, adjust, calculate, or update fields/drafts without "
-            "asking to submit/send/save/confirm, any Submit/Send/Confirm/Save/Commit/Delete button MUST "
+            "asking to submit/send/save/confirm (or earlier turns told the assistant to hold off submitting), any Submit/Send/Confirm/Save/Commit/Delete button MUST "
             "return authorized=false.\n"
-            "- If the user EXPLICITLY asked to send, submit, save, confirm, publish, upload, or delete, "
+            "- If the user EXPLICITLY asked to send, submit, save, confirm, publish, upload, or delete in the current turn, "
             "return authorized=true.\n"
             "- If the button is ordinary navigation, opening a tab/menu/dialog, selecting an item/contact, "
             "formatting, or non-committing UI control, return authorized=true.\n"
@@ -668,8 +674,9 @@ class SemanticGate:
         user_msg = (
             f"App: {app_name or '(unknown)'}\n"
             f"Edited form fields in this task: {str(bool(edited_fields)).lower()}\n"
-            f"User request: {json.dumps(req[:400], ensure_ascii=False)}\n"
-            f"Planned button click: {json.dumps(btn[:120], ensure_ascii=False)}"
+            + (f"Earlier session requests:\n{rec_s}\n" if rec_s else "")
+            + f"User request: {json.dumps(req[:400], ensure_ascii=False)}\n"
+            + f"Planned button click: {json.dumps(btn[:120], ensure_ascii=False)}"
         )
         try:
             obj = await self._complete(system_prompt, user_msg, 90)

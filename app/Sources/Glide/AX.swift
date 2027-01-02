@@ -490,9 +490,50 @@ final class AXReader {
             "app": reportApp.localizedName ?? "", "bundle": reportApp.bundleIdentifier ?? "", "window": title, "pid": Int(pid),
             "obs_gen": generation,
             "elements": out.enumerated().map { $0.element.json($0.offset + 1) },
+            "visible_windows": visibleWindows(excludingPid: pid, onDisplayOf: winFrame),
             "read_ms": ms, "visited": visited,
             "frame": winFrame.map { [$0.minX, $0.minY, $0.width, $0.height] } ?? [],
         ]
+    }
+
+    /// Lightweight on-screen normal-layer sibling window summary (~1 ms) so full-display
+    /// observations identify side-by-side reference/target windows without focus switching.
+    func visibleWindows(excludingPid: pid_t, onDisplayOf refFrame: CGRect?) -> [[String: Any]] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        let ownPid = getpid()
+        let refDisp: CGRect? = refFrame.flatMap { rf in
+            let c = CGPoint(x: rf.midX, y: rf.midY)
+            return NSScreen.screens.first(where: { $0.frame.contains(c) })?.frame
+        }
+        var seenApps = Set<String>()
+        var res: [[String: Any]] = []
+        for w in list {
+            guard let wpid = w[kCGWindowOwnerPID as String] as? pid_t,
+                  let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
+                  wpid != ownPid, !Self.sameAppFamily(wpid, excludingPid),
+                  (w[kCGWindowAlpha as String] as? Double ?? 1.0) >= 0.1,
+                  let r = (w[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }),
+                  r.width >= 120, r.height >= 80
+            else { continue }
+            if let d = refDisp, !d.intersects(r) { continue }
+            let owner = (w[kCGWindowOwnerName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if owner.isEmpty || owner == "Window Server" || owner == "Dock" || owner == "Control Center" || owner == "Notification Center" {
+                continue
+            }
+            let wtitle = Self.clip((w[kCGWindowName as String] as? String ?? ""), 80)
+            let dedupKey = "\(owner)|\(wtitle)"
+            if seenApps.contains(dedupKey) { continue }
+            seenApps.insert(dedupKey)
+            res.append([
+                "app": owner,
+                "title": wtitle,
+                "frame": [Int(r.minX), Int(r.minY), Int(r.width), Int(r.height)],
+            ])
+            if res.count >= 8 { break }
+        }
+        return res
     }
 
     /// What the app itself calls an unnamed control (DOM id/class, identifier).
@@ -515,6 +556,14 @@ final class AXReader {
             if let n = attr(e, kAXValueAttribute) as? NSNumber { out.append(n.intValue == 0 ? "unselected" : "selected") }
         } else if let sel = attr(e, kAXSelectedAttribute) as? Bool, sel { out.append("selected") }
         if role != "AXStaticText", role != "AXImage", let en = attr(e, kAXEnabledAttribute) as? Bool, !en { out.append("disabled") }
+        if Self.inputRoles.contains(role) {
+            var settable = DarwinBoolean(false)
+            let okSet = AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+            let axEd = attr(e, "AXEditable") as? Bool
+            if !okSet || axEd == false {
+                out.append("readonly")
+            }
+        }
         return out.joined(separator: ", ")
     }
 
@@ -933,30 +982,59 @@ final class AXReader {
         }
         let app = AXUIElementCreateApplication(running.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.5)
-        let winRef = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute) ?? (attr(app, kAXWindowsAttribute) as? [AXUIElement])?.first
-        let root: AXUIElement = winRef.map { $0 as! AXUIElement } ?? app
+        primeAhead(running.processIdentifier)
+        var roots: [AXUIElement] = []
+        if let w = attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute) {
+            roots.append(w as! AXUIElement)
+        }
+        if let wins = attr(app, kAXWindowsAttribute) as? [AXUIElement] {
+            for w in wins where !roots.contains(where: { CFEqual($0, w) }) {
+                roots.append(w)
+                if roots.count >= 3 { break }
+            }
+        }
+        if roots.isEmpty { roots = [app] }
         var chunks: [String] = []
         var total = 0
         var visited = 0
         let t0 = Date()
+        func appendLine(_ s: String) {
+            let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.isEmpty || total >= maxChars { return }
+            if let last = chunks.last, last == clean { return }
+            let take = String(clean.prefix(maxChars - total))
+            chunks.append(take)
+            total += take.count + 1
+        }
         func walk(_ e: AXUIElement, depth: Int) {
-            if total >= maxChars || visited > 1500 || depth > 30 || Date().timeIntervalSince(t0) > 1.0 { return }
+            if total >= maxChars || visited > 2000 || depth > 35 || Date().timeIntervalSince(t0) > 1.0 { return }
             visited += 1
             let role = str(e, kAXRoleAttribute)
-            if ["AXTextArea", "AXTextField", "AXStaticText"].contains(role) {
+            if ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"].contains(role) {
+                let lbl = !str(e, kAXTitleAttribute).isEmpty ? str(e, kAXTitleAttribute) : str(e, kAXDescriptionAttribute)
                 let v = str(e, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !v.isEmpty && (chunks.isEmpty || chunks.last != v) {
-                    let take = String(v.prefix(maxChars - total))
-                    chunks.append(take)
-                    total += take.count + 1
+                if !lbl.isEmpty && !v.isEmpty {
+                    appendLine("\(lbl): \(v)")
+                } else if !v.isEmpty {
+                    appendLine(v)
                 }
+            } else if ["AXStaticText", "AXHeading", "AXLink", "AXCell"].contains(role) {
+                var v = str(e, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                if v.isEmpty { v = str(e, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines) }
+                if v.isEmpty { v = str(e, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines) }
+                if !v.isEmpty { appendLine(v) }
             }
             for c in children(e) {
                 if total >= maxChars || Date().timeIntervalSince(t0) > 1.0 { break }
                 walk(c, depth: depth + 1)
             }
         }
-        walk(root, depth: 0)
+        for r in roots {
+            let wt = str(r, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !wt.isEmpty && roots.count > 1 { appendLine("[Window: \(wt)]") }
+            walk(r, depth: 0)
+            if total >= maxChars || Date().timeIntervalSince(t0) > 1.0 { break }
+        }
         return (true, running.localizedName ?? appName, chunks.joined(separator: "\n"), nil)
     }
 

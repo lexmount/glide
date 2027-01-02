@@ -228,24 +228,18 @@ final class Mic {
         }
     }
 
-    /// Notify the acoustic echo gate when external speech output (e.g. macOS TTS) starts/stops,
-    /// maintaining the 450 ms room-reverb tail ONLY on an actual true -> false transition.
+    /// Notify the acoustic echo gate when external speech output (e.g. macOS TTS) starts/stops.
+    /// External TTS uses ASR + text-level self-echo rejection rather than hard hardware mic muting
+    /// so quiet/normal user barge-in and follow-up turns are never zeroed out while TTS plays.
     func setExternalSpeaking(_ active: Bool) {
         echoLock.lock()
-        let wasActive = externalSpeaking
         externalSpeaking = active
-        if active {
-            playbackRMS = max(playbackRMS, 0.04)
-        } else if wasActive {
-            playbackRMS = playbackActive ? playbackRMS : 0
-            lastPlaybackEnd = CFAbsoluteTimeGetCurrent()
-        }
         echoLock.unlock()
     }
 
     private func echoGateStatus() -> (active: Bool, refRMS: Float) {
         echoLock.lock()
-        let active = playbackActive || externalSpeaking || (lastPlaybackEnd > 0 && (CFAbsoluteTimeGetCurrent() - lastPlaybackEnd) < echoTailSeconds)
+        let active = playbackActive || (lastPlaybackEnd > 0 && (CFAbsoluteTimeGetCurrent() - lastPlaybackEnd) < echoTailSeconds)
         let ref = playbackRMS
         echoLock.unlock()
         return (active, ref)

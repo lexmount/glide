@@ -708,7 +708,20 @@ class ActionExecutorMixin:
             and (not type_replace)
         )
         is_refocus_enter_type = is_bare_enter_type and (act_op.get("id") is not None)
-        if op["op"] in ("click", "press", "double") and not irreversible and act_op.get("id") is not None:
+        if op["op"] in ("type", "set_value") and act_op.get("id") is not None:
+            obs_elems_ro = ((getattr(self, "obs", None) or {}).get("elements") or ())
+            ro_el = next(
+                (e for e in obs_elems_ro if isinstance(e, dict) and e.get("id") == act_op.get("id")),
+                None,
+            )
+            if isinstance(ro_el, dict):
+                ro_state = str(ro_el.get("state") or "").lower()
+                if "readonly" in ro_state or "disabled" in ro_state:
+                    ref_ro = "refused: target field is read-only or disabled; do not modify protected reference fields"
+                    self.steps.append(f"{label} (failed: {ref_ro})")
+                    self.notes.append(f"{label}: failed, {ref_ro}")
+                    return False, f"failed: {ref_ro}", True
+        if op["op"] in ("click", "press", "double") and not irreversible:
             sg_btn = getattr(self, "semantic_gate", None)
             req_btn = str(getattr(self, "request", "") or "").strip()
             has_edited_fields = any(
@@ -722,23 +735,52 @@ class ActionExecutorMixin:
                 for e in obs_elems_btn
             )
             if has_form_inputs and req_btn and sg_btn is not None and callable(getattr(sg_btn, "check_button_authorized", None)):
-                btn_el = next(
-                    (
-                        e for e in obs_elems_btn
-                        if isinstance(e, dict) and e.get("id") == act_op.get("id")
-                    ),
-                    None,
-                )
+                btn_el = None
+                if act_op.get("id") is not None:
+                    btn_el = next(
+                        (
+                            e for e in obs_elems_btn
+                            if isinstance(e, dict) and e.get("id") == act_op.get("id")
+                        ),
+                        None,
+                    )
+                elif act_op.get("x") is not None and act_op.get("y") is not None:
+                    try:
+                        cx_b, cy_b = float(act_op["x"]), float(act_op["y"])
+                        for e in obs_elems_btn:
+                            if not isinstance(e, dict) or e.get("off"):
+                                continue
+                            if str(e.get("role") or "").strip().lower() not in ("button", "axbutton", "pushbutton"):
+                                continue
+                            ex, ey = float(e.get("x", -1e9)), float(e.get("y", -1e9))
+                            ew, eh = max(24.0, float(e.get("w", 0))), max(18.0, float(e.get("h", 0)))
+                            if abs(cx_b - ex) <= ew * 0.55 and abs(cy_b - ey) <= eh * 0.55:
+                                btn_el = e
+                                break
+                    except (TypeError, ValueError):
+                        btn_el = None
                 if isinstance(btn_el, dict):
                     b_role = str(btn_el.get("role") or "").strip().lower()
                     b_name = str(btn_el.get("name") or "").strip()
                     if b_role in ("button", "axbutton", "pushbutton") and b_name:
-                        btn_ok, btn_why = await sg_btn.check_button_authorized(
-                            req_btn,
-                            b_name,
-                            str((getattr(self, "obs", None) or {}).get("app") or ""),
-                            edited_fields=has_edited_fields,
+                        past_reqs = "\n".join(
+                            f"- {p.get('request', '')}" for p in (getattr(self, "past", None) or ())[-6:]
                         )
+                        try:
+                            btn_ok, btn_why = await sg_btn.check_button_authorized(
+                                req_btn,
+                                b_name,
+                                str((getattr(self, "obs", None) or {}).get("app") or ""),
+                                edited_fields=has_edited_fields,
+                                recent_requests=past_reqs,
+                            )
+                        except TypeError:
+                            btn_ok, btn_why = await sg_btn.check_button_authorized(
+                                req_btn,
+                                b_name,
+                                str((getattr(self, "obs", None) or {}).get("app") or ""),
+                                edited_fields=has_edited_fields,
+                            )
                         if not btn_ok:
                             ref_msg = f"refused: {btn_why or 'user did not request submitting or finalizing'}"
                             self.steps.append(f"{label} (failed: {ref_msg})")

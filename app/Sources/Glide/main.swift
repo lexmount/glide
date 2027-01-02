@@ -2051,7 +2051,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 return String(decoding: out, as: UTF8.self)
             }
-            let wantLF = normLF(want)
             let stripZW = !want.contains("\u{200B}") && !want.contains("\u{FEFF}")
             let normEditor: (String) -> String = { s in
                 let lf = normLF(s)

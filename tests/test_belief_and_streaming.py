@@ -2892,6 +2892,184 @@ class TestBeliefAndStreaming(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_skydive_level_perception_voice_safety_and_stream_act(self) -> None:
+        import array
+        import copy
+        from unittest.mock import AsyncMock
+        from glide_brain import agent, captions, config, realtime, semantic_gate
+        from glide_brain.semantic_gate import FastRoute, TurnVerdict
+
+        async def _run() -> None:
+            # 1) Full-display default + visible_windows in fmt_obs (normal & compact header)
+            cfg = copy.deepcopy(config.DEFAULTS)
+            cfg["providers"] = config.PROVIDERS
+            cfg = config.at_providers(cfg)
+            self.assertFalse(cfg["realtime"]["front_only"])
+            self.assertTrue(cfg["realtime"]["stream_act"])
+            self.assertEqual(cfg["realtime"]["kv_live_images"], 3)
+            self.assertEqual(cfg["realtime"]["kv_keep_images"], 1)
+
+            obs_multi = {
+                "app": "WorkBench",
+                "bundle": "com.demo.wb",
+                "window": "Editor",
+                "pid": 201,
+                "apps": ["WorkBench", "SourceDesk"],
+                "visible_windows": [
+                    {"app": "SourceDesk", "title": "Weekly Book Notes", "frame": [0, 25, 700, 900]},
+                ],
+                "elements": [
+                    {"id": 1, "role": "TextField", "name": "Reference", "state": "readonly", "value": "Locked", "x": 120, "y": 100, "w": 200, "h": 28},
+                    {"id": 2, "role": "TextField", "name": "Title", "value": "Old", "x": 850, "y": 100, "w": 200, "h": 28},
+                    {"id": 3, "role": "Button", "name": "Submit", "x": 920, "y": 320, "w": 90, "h": 34},
+                ],
+            }
+            txt_full = agent.fmt_obs(obs_multi, compact_header=False)
+            txt_cmp = agent.fmt_obs(obs_multi, compact_header=True)
+            self.assertIn("SourceDesk", txt_full)
+            self.assertIn("Weekly Book Notes", txt_full)
+            self.assertIn("SourceDesk", txt_cmp)
+            self.assertIn("(readonly)", txt_full)
+
+            # 2) Read-only refusal + coordinate button authorization guard
+            hands = AsyncMock()
+            hands.status = AsyncMock()
+            hands.note = AsyncMock()
+            hands.call = AsyncMock(return_value={"ok": True})
+            hands.observe = AsyncMock(return_value=obs_multi)
+            dispatched: list[dict] = []
+
+            async def _rec_act(op):
+                dispatched.append(op)
+                return {"ok": True, "verified": True, "value": op.get("text", ""), "field_token": 77}
+
+            hands.act = AsyncMock(side_effect=_rec_act)
+            f = captions.CaptionFront(cfg, hands, log=lambda *_: None)
+            f.obs = obs_multi
+            f.request = "Update Title to New Book"
+            f.past = [{"request": "Do not submit yet", "steps": [], "result": "ok"}]
+
+            # Typing into readonly element #1 is refused immediately without dispatching to OS!
+            _, note_ro, bad_ro = await f._drive_act({"type": "type", "id": 1, "text": "Hacked", "replace": True})
+            self.assertTrue(bad_ro)
+            self.assertIn("read-only", note_ro.lower())
+            self.assertEqual(dispatched, [])
+
+            # Coordinate click landing on Submit button #3 triggers check_button_authorized with recent_requests!
+            seen_btn_args: list[tuple] = []
+
+            async def _deny_submit(req, btn, app_n, *, edited_fields=False, recent_requests=""):
+                seen_btn_args.append((req, btn, app_n, edited_fields, recent_requests))
+                return False, "user did not request submitting"
+
+            f.semantic_gate.check_button_authorized = _deny_submit  # type: ignore[assignment]
+            _, note_btn, bad_btn = await f._drive_act({"type": "click", "x": 920, "y": 320})
+            self.assertTrue(bad_btn)
+            self.assertIn("refused", note_btn.lower())
+            self.assertEqual(len(seen_btn_args), 1)
+            self.assertEqual(seen_btn_args[0][1], "Submit")
+            self.assertIn("Do not submit yet", seen_btn_args[0][4])
+            self.assertEqual(dispatched, [])
+
+            # 3) Local 200ms VAD freeze + reset() clearing _fg_rms + echo-safe TTS partials + early partial STOP
+            f.task_open = True
+            f.request = "Fill form"
+            f.exec_task = asyncio.create_task(asyncio.sleep(5))
+            try:
+                f._fg_rms = 0.0
+                # Single voiced chunk (100ms) does NOT freeze (resists keyboard click)
+                loud_pcm = array.array("h", [int(0.06 * 32767)] * 400).tobytes()
+                quiet_pcm = array.array("h", [int(0.001 * 32767)] * 400).tobytes()
+                f.feed(loud_pcm)
+                self.assertFalse(f._vad_frozen)
+                self.assertTrue(f._audio_gate.is_set())
+                f.feed(quiet_pcm)
+                # Two consecutive voiced chunks (200ms) freeze _audio_gate immediately BEFORE cloud ASR partial!
+                f.feed(loud_pcm)
+                f.feed(loud_pcm)
+                self.assertTrue(f._vad_frozen)
+                self.assertFalse(f._audio_gate.is_set())
+
+                # Early partial STOP halts immediately before finalization!
+                async def _cls_stop(said, **kw):
+                    if "stop" in said.lower():
+                        return TurnVerdict(intent="STOP", addressed=True, complete=True)
+                    return TurnVerdict(intent="COMMAND", addressed=True, complete=True)
+
+                f._classify_utterance = _cls_stop  # type: ignore[assignment]
+                f._last_partial_stop_check = 0.0
+                f.partial("stop now")
+                await asyncio.sleep(0.05)
+                self.assertTrue(f._audio_stopped)
+
+                # reset() clears _fg_rms so previous loud session never drops quiet Turn 1
+                f._fg_rms = 0.25
+                await f.reset()
+                self.assertEqual(f._fg_rms, 0.0)
+                self.assertFalse(f._vad_frozen)
+
+                # Echo-safe partial during active TTS: self-echo partial does NOT open talking/hush,
+                # while genuine user speech immediately opens talking!
+                f.speaking = True
+                f.last_said = "Updated field to ninety two"
+                f.talking = False
+                f.partial("Updated field")
+                self.assertFalse(f.talking)
+                f.partial("change it to eighty")
+                self.assertTrue(f.talking)
+            finally:
+                f.exec_task.cancel()
+                await asyncio.gather(f.exec_task, return_exceptions=True)
+
+            # 4) Idle quiet command at -16 dB is NOT hard-dropped by classify_and_route
+            async def _fake_unified(sys_p, user_p, max_tok):
+                return {"intent": "COMMAND", "addressed": True, "complete": True, "mode": "plan"}
+
+            sg = semantic_gate.SemanticGate(_fake_unified)
+            tr_quiet = await sg.classify_and_route("update the title field", active_task="", acoustic_rel_db=-16.0)
+            self.assertEqual(tr_quiet.verdict.intent, "COMMAND")
+            self.assertTrue(tr_quiet.verdict.addressed)
+
+            # 5) Real-Time Stream-and-Act (stream_act=True): Action #0 executes during LLM stream,
+            #    is NOT double-executed in _drive, and completes with clean ledger state!
+            f2 = captions.CaptionFront(cfg, hands, log=lambda *_: None)
+            obs_s = copy.deepcopy(obs_multi)
+            obs_s["screenshot"] = {"image": "AA==", "width": 1280, "height": 720, "origin_x": 0, "origin_y": 0, "pt_per_px": 1.0}
+            f2.obs = obs_s
+            f2.shot = obs_s["screenshot"]
+            f2._observe_safely = AsyncMock(return_value=obs_s)  # type: ignore[assignment]
+            f2._grid = AsyncMock(return_value=b"\x00" * 64)  # type: ignore[assignment]
+            dispatched.clear()
+            stream_action_started_before_llm_done = [False]
+
+            async def _streaming_act(sys_p, user_p, img, **kw):
+                cb = kw.get("on_action")
+                act0 = {"type": "type", "id": 2, "text": "New Book", "replace": True}
+                if cb is not None:
+                    cb(act0)
+                await asyncio.sleep(0.03)
+                stream_action_started_before_llm_done[0] = len(dispatched) == 1
+                return {"actions": [act0, {"type": "done", "outcome": "acted", "say": "Updated title."}]}
+
+            f2.precise.act = _streaming_act  # type: ignore[assignment]
+            f2.request = "Update Title to New Book"
+            fin_txt, seen_d = await f2._drive(f2.request, 0)
+            self.assertTrue(stream_action_started_before_llm_done[0], "Stream-and-Act did not execute Action #0 before LLM stream finished!")
+            self.assertEqual(len(dispatched), 1, f"Stream-and-Act double-executed Action #0: {dispatched}")
+            self.assertEqual(dispatched[0]["op"], "type")
+            self.assertEqual(dispatched[0]["text"], "New Book")
+            self.assertEqual(fin_txt, "Updated title.")
+
+            # 6) Complex multi-clause typed task skips serial route_fast while short command still uses it
+            self.assertTrue(f2._is_short_routable_typed("open Safari"))
+            self.assertTrue(f2._is_short_routable_typed("scroll down"))
+            self.assertFalse(f2._is_short_routable_typed("Update the right form title using the weekly book name from the left window and keep quotes."))
+
+            await f.browser_cdp.close()
+            await f2.browser_cdp.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

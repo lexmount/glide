@@ -53,6 +53,13 @@ class CaptionFront(RealtimeFront):
         self._utt_rms: list[float] = []
         self._fg_samples: collections.deque[float] = collections.deque(maxlen=12)
         self._fg_rms: float = 0.0
+        self._noise_rms: float = 0.004
+        self._vad_voiced_streak: int = 0
+        self._vad_frozen: bool = False
+        self._vad_release_timer: asyncio.TimerHandle | None = None
+        self._last_partial_stop_check: float = 0.0
+        self._last_partial_stop_text: str = ""
+        self._partial_stop_task: asyncio.Task | None = None
         self._last_utt_rel_db: float | None = None
         self._last_utt_rms: float = 0.0
         # Utterance stitcher & semantic EOU buffer so natural mid-sentence pauses
@@ -111,17 +118,43 @@ class CaptionFront(RealtimeFront):
         )
         return (
             unverified_talking
+            or self._vad_frozen
             or not self._midtask_q.empty()
             or self._pending_timeout_checks > 0
             or getattr(self, "_audio_feed_busy", 0) > 0
             or worker_running
         )
 
+    def _cancel_vad_timer(self) -> None:
+        if self._vad_release_timer is not None:
+            self._vad_release_timer.cancel()
+            self._vad_release_timer = None
+
+    def _clear_vad_hold(self) -> None:
+        self._cancel_vad_timer()
+        self._vad_voiced_streak = 0
+        self._vad_frozen = False
+
+    def _release_vad_hold(self) -> None:
+        self._vad_release_timer = None
+        if not self._vad_frozen:
+            return
+        self._vad_frozen = False
+        self._vad_voiced_streak = 0
+        self._try_release_audio_gate()
+
+    def _cancel_partial_stop(self) -> None:
+        if self._partial_stop_task and not self._partial_stop_task.done():
+            self._partial_stop_task.cancel()
+        self._partial_stop_task = None
+        self._last_partial_stop_text = ""
+
     def _can_release_audio_gate(self) -> bool:
         """True only when every active speech, classifier, queue, worker, feed check, late check, and timeout check is clear."""
         return (
             not self._audio_stopped
             and not self._speech_frozen
+            and not self._vad_frozen
             and getattr(self, "_pending_speech_classify", 0) <= 0
             and not self._midtask_busy()
             and not getattr(self, "_late_check_pending", None)
@@ -147,6 +180,8 @@ class CaptionFront(RealtimeFront):
         self.listening = False
         self._listen_epoch = getattr(self, "_listen_epoch", 0) + 1
         self._clear_pending_clause()
+        self._clear_vad_hold()
+        self._cancel_partial_stop()
         was_soft_bg = self._soft_bg_speech
         self._soft_bg_speech = False
         if not self._speech_frozen and not was_soft_bg:
@@ -292,6 +327,8 @@ class CaptionFront(RealtimeFront):
         self._frozen_task = None
         self._speech_frozen = False
         self._soft_bg_speech = False
+        self._clear_vad_hold()
+        self._cancel_partial_stop()
         if self._bg_unfreeze_task and not self._bg_unfreeze_task.done():
             self._bg_unfreeze_task.cancel()
         self._bg_unfreeze_task = None
@@ -306,6 +343,8 @@ class CaptionFront(RealtimeFront):
         self._end()
         self._soft_bg_speech = False
         self._speech_frozen = False
+        self._clear_vad_hold()
+        self._cancel_partial_stop()
         self._unfrozen_partial_snap = ""
         self._audio_gate.set()
         self._halt_stream_rotated = rotated
@@ -352,6 +391,13 @@ class CaptionFront(RealtimeFront):
         self._frozen_task = None
         self._speech_frozen = False
         self._soft_bg_speech = False
+        self._clear_vad_hold()
+        self._cancel_partial_stop()
+        self._fg_samples.clear()
+        self._fg_rms = 0.0
+        self._pcm_ring.clear()
+        self._utt_rms.clear()
+        self._noise_rms = 0.004
         if self._bg_unfreeze_task and not self._bg_unfreeze_task.done():
             self._bg_unfreeze_task.cancel()
         self._bg_unfreeze_task = None
@@ -398,7 +444,10 @@ class CaptionFront(RealtimeFront):
             sq += s * s
             cnt += 1
         rms = math.sqrt(sq / max(1, cnt)) / 32768.0
-        self._pcm_ring.append(rms)
+        if not self.speaking or self.talking:
+            self._pcm_ring.append(rms)
+        if not self.talking and not self.speaking and not self._is_task_busy() and rms < 0.025:
+            self._noise_rms = max(0.002, min(0.015, self._noise_rms * 0.92 + rms * 0.08))
         if self.talking and rms > 0.004:
             self._utt_rms.append(rms)
             if self._soft_bg_speech and self._fg_rms > 0.0:
@@ -412,6 +461,26 @@ class CaptionFront(RealtimeFront):
                     self.t_speech_start = time.perf_counter()
                     self.log(f"realtime: foreground speech escalated (rel_db={live_db:.1f}; actuation gated)")
                     self._schedule_bg_unfreeze(self._gen)
+        elif not self.talking and not self.speaking and not self._speech_frozen and self._is_task_busy():
+            # 200 ms local VAD onset gate: freeze desktop actuation on foreground vocal onset
+            # BEFORE cloud ASR returns its first partial (~600-1200 ms) so STOP never leaks actions.
+            live_db = self._live_recent_rel_db()
+            vad_thresh = max(0.014, self._noise_rms * 3.0)
+            is_fg_voice = rms >= vad_thresh and (live_db is None or live_db > -10.5)
+            if is_fg_voice:
+                self._vad_voiced_streak += 1
+                if self._vad_voiced_streak >= 2:
+                    if not self._vad_frozen:
+                        self._vad_frozen = True
+                        self._audio_gate.clear()
+                        self.log(f"realtime: local VAD speech onset (rms={rms:.3f}; actuation gated)")
+                    self._cancel_vad_timer()
+                    try:
+                        self._vad_release_timer = asyncio.get_running_loop().call_later(1.2, self._release_vad_hold)
+                    except RuntimeError:
+                        pass
+            else:
+                self._vad_voiced_streak = 0
 
     def _is_task_busy(self) -> bool:
         route_busy = bool(getattr(self, "_route_task", None) and not self._route_task.done())
@@ -527,6 +596,7 @@ class CaptionFront(RealtimeFront):
     # -- turns ----------------------------------------------------------
 
     def _begin(self) -> None:
+        self._clear_vad_hold()
         if not self.talking:
             self.talking = True
             self._utt_start_at = time.perf_counter()
@@ -705,6 +775,45 @@ class CaptionFront(RealtimeFront):
             self._pending_timeout_tokens.discard((gen0, tok))
             self._release_speech_gate_if_idle()
 
+    def _is_self_echo_partial(self, text: str) -> bool:
+        """True when a partial arriving during active TTS playback is clearly Glide's own speaker bleed."""
+        if not self.last_said or self.asked:
+            return False
+        if self._is_recent_self_echo(text):
+            return True
+        if self.speaking or (time.perf_counter() - getattr(self, "last_said_at", 0.0)) <= 1.5:
+            a, b = bare_alnum(text), bare_alnum(self.last_said)
+            if len(a) >= 2 and b and a in b:
+                return True
+        return False
+
+    async def _peek_partial_stop(self, partial_txt: str, gen0: int) -> None:
+        """Fast non-blocking STOP-only check on live mid-task partials so STOP halts before EOU."""
+        try:
+            verdict = await self._classify_utterance(
+                partial_txt,
+                active_task=self.request,
+                partial_hint=partial_txt,
+                awaiting_answer=self.asked,
+                acoustic_rel_db=self._live_recent_rel_db(),
+            )
+            if self.closed or self._audio_stopped or not self.talking:
+                return
+            same_task = self._is_same_task_yield(gen0) if hasattr(self, "_is_same_task_yield") else (self._gen == gen0)
+            if not same_task:
+                return
+            if verdict.intent == "STOP" and verdict.addressed and not verdict.uncertain:
+                self.log(f"realtime: early partial STOP {partial_txt!r}; halting immediately")
+                self._clear_midtask_queue()
+                self._speech_frozen = False
+                self._soft_bg_speech = False
+                self.halt()
+                await self.hands.status("stopped", "Stopped", self.steps)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
     def partial(self, text: str) -> None:
         if self._discard_next_prehalt:
             # While an unrotated superseded utterance has not finalized via `heard()`, NEVER clear
@@ -715,6 +824,8 @@ class CaptionFront(RealtimeFront):
             new_n = bare_alnum(text)
             if new_n and new_n != old_n and self._is_task_busy():
                 self._spawn_retired_stop_check(text)
+            return
+        if not self.talking and self._is_self_echo_partial(text):
             return
         self._begin()
         self.so_far = text
@@ -732,6 +843,27 @@ class CaptionFront(RealtimeFront):
             self._speech_frozen = True
             self._audio_gate.clear()
             self._schedule_bg_unfreeze(self._gen)
+        # Early STOP peek on changing foreground mid-task partials (halts immediately on STOP
+        # without waiting 3s+ for full sentence completion + ASR end_window_ms).
+        norm_p = bare_alnum(text)
+        now_p = time.perf_counter()
+        if (
+            self._speech_frozen
+            and not self._audio_stopped
+            and self._is_task_busy()
+            and len(norm_p) >= 1
+            and norm_p != self._last_partial_stop_text
+            and (now_p - self._last_partial_stop_check) >= 0.45
+            and (self._partial_stop_task is None or self._partial_stop_task.done())
+        ):
+            self._last_partial_stop_check = now_p
+            self._last_partial_stop_text = norm_p
+            try:
+                self._partial_stop_task = asyncio.get_running_loop().create_task(
+                    self._peek_partial_stop(text.strip(), self._gen)
+                )
+            except RuntimeError:
+                pass
         super().partial(text)
 
     def _is_recent_self_echo(self, text: str) -> bool:

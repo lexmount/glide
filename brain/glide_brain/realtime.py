@@ -46,6 +46,7 @@ from .text_utils import (
     canonical_int_hint,
     editable_element_ids,
     editable_element_values,
+    has_cjk,
     has_disallowed_key_whitespace,
     has_url_scheme,
     hint_looks_like_paste_combo,
@@ -63,6 +64,7 @@ from .text_utils import (
     parse_strict_int,
     resolve_scoped_target,
     safe_json_loads,
+    split_sentences,
     strip_emoji,
 )
 
@@ -556,13 +558,15 @@ class RealtimeFront(ActionExecutorMixin):
 
     DRIVE_PROMPT = """You are Glide, a real-time computer-use desktop assistant with screen perception and keyboard/mouse control.
 Observe the screen, act decisively, verify the outcome, and adapt until the user's request is complete.
-Each turn provides: the user's request, recent action feedback, the frontmost window screenshot (with numbered Set-of-Marks [id] badges on interactive controls, top/left coordinate ruler ticks with faint gridlines, pointer, and red crosshair at the previous target), and accessibility elements.
+Each turn provides: the user's request, recent action feedback, the full-display screenshot (showing the active window plus any side-by-side windows, with numbered Set-of-Marks [id] badges on the frontmost app's interactive controls, top/left coordinate ruler ticks with faint gridlines, pointer, and red crosshair at the previous target), other visible window summaries, and accessibility elements.
 
 Reply ONLY with a single raw JSON object: {"actions": [{...}, ...]} with no extra prose.
 For long multi-round workflows (spreadsheets, documents, forms, coding, research, multi-turn games), include top-level "memo": "..." beside "actions" to keep a concise checklist of completed vs remaining steps so you never stop halfway; omit for short tasks.
 For tasks requiring one turn of deeper spatial, geometric, or multi-constraint reasoning, set top-level "think": true beside "actions" (NEVER put {"type": "think"} inside actions; applies to the next turn only; avoid overuse to keep speed crisp).
 Batch deterministic multi-step sequences on the current screen in ONE turn (up to 12 actions) — including trailing `done` when the final step unambiguously finishes the request. Do NOT append redundant `wait` calls after clicks/keys/scrolls that auto-settle; only use `wait` for slow page/app loads. Never emit `done` right after opening a URL or submitting a form without verifying the destination actually loaded. Pause only before steps depending on unloaded UI or irreversible external side effects. Every step re-verifies targets before acting.
 Visual precision rule: prefer element ids (matching the visual [id] badge on screen) whenever listed; when targeting visual elements or canvas squares without an element id, read exact coordinates from the top/left coordinate ruler ticks and gridlines and aim accurately at the center of the intended control/cell. Reserve `zoom` strictly for genuinely unreadable tiny text/controls — NEVER call `zoom` repeatedly back-to-back.
+Side-by-side windows rule: you see the entire display. When reference material sits in a sibling visible window alongside the active form/editor, read it directly from the full-display screenshot — or call `read_app` to extract its complete text without clicking away and losing focus on the active window.
+Minimal-edit discipline: ONLY edit the exact field(s) requested in the user's current turn. NEVER re-type, clear, or modify fields marked `(readonly)` or `(disabled)`, fields that already hold the requested value, or fields/panes that the user (in the current or any earlier turn) said to leave untouched or keep unchanged. Double-check each field's `[id]` and label before typing.
 
 Actions (prefer high-leverage native/OS tools and element ids when available; otherwise use screenshot pixel coordinates x,y):
 {"type": "click", "id": 3} or {"type": "click", "x": 0, "y": 0} (optional "double": true, "right": true)
@@ -999,7 +1003,10 @@ Core operating principles:
         extra_text = ("\n" + "\n".join(extra_blocks) + "\n") if extra_blocks else ""
         scaled, again = places.scaled(self.precise.spec), self._in_a_rut()
         spatial_rut = self._in_spatial_rut(obs)
-        past = "".join(f"- {p['request']} -> {'; '.join(p['steps'][-6:])} -> {p['result']}\n" for p in self.past[-3:])
+        past = "".join(
+            f"- T{idx + 1} User: {p['request']} -> {p['result'][:110]}\n"
+            for idx, p in enumerate(self.past[-12:])
+        )
         text = (
             (f"Recent completed tasks (for follow-up context):\n{past}" if past else "")
             + f"User request{self._heard_as()}: {self.request or '(transcript pending)'}\n"
@@ -1139,6 +1146,94 @@ Core operating principles:
                 prompt_user += f"\n(Note: only the current screen and the {kept_extra} most recent attachment(s) are attached.)"
             act_kwargs["messages_override"] = self._kv_window.build_messages(prompt_user, kv_imgs)
 
+        if not is_speculative and into is None:
+            self.obs, self.shot = obs, shot
+
+        def _norm_plan_act(raw_act: dict) -> dict:
+            def _norm_id(val):
+                if isinstance(val, str):
+                    p_id, p_err = parse_element_id(val, allow_str=True)
+                    if not p_err and p_id is not None:
+                        return p_id
+                return val
+
+            out_a = {k: _norm_id(v) if k in ("id", "to_id") else v for k, v in raw_act.items()}
+            if scaled and shot:
+                out_a = places.to_pixels(out_a, shot)
+            return out_a
+
+        can_stream_act = (
+            bool(self.rt.get("stream_act", True))
+            and not is_speculative
+            and into is None
+            and not self.continuous
+            and not self.hands_free
+            and self._streamed_first is None
+            and not self._audio_stopped
+            and not self._audio_redirect
+            and self._audio_gate.is_set()
+        )
+        if can_stream_act:
+            obs_elems_s = obs.get("elements") or ()
+            input_ids_s = {
+                e.get("id")
+                for e in obs_elems_s
+                if isinstance(e, dict)
+                and str(e.get("role") or "").strip().lower()
+                in ("textfield", "textarea", "combobox", "searchfield", "axtextfield", "axtextarea", "axcombobox", "axsearchfield")
+            }
+            has_form_s = bool(input_ids_s)
+            stream_fired = [False]
+
+            def _on_stream_action(raw_act: dict) -> None:
+                if stream_fired[0] or not isinstance(raw_act, dict):
+                    return
+                if (
+                    self._gen != think_gen
+                    or self.closed
+                    or self._audio_stopped
+                    or self._audio_redirect
+                    or not self._audio_gate.is_set()
+                    or self._streamed_first is not None
+                ):
+                    return
+                act_k = str(raw_act.get("type") or "").strip().lower()
+                if act_k in ("", "think", "done", "fail", "wait", "reflex", "repeat", "controller"):
+                    return
+                stream_fired[0] = True
+                if act_k not in ("type", "set_value", "click", "scroll", "open", "open_url", "read_app", "find_files", "read_file", "list_windows", "focus_window"):
+                    return
+                if _strict_bool(raw_act.get("irreversible"), False):
+                    return
+                norm_a = _norm_plan_act(raw_act)
+                if act_k == "type" and _strict_bool(norm_a.get("enter"), False):
+                    return
+                if act_k == "click":
+                    # Avoid double-focusing an input before a collapsed `type(id=X)` or premature button clicks on forms.
+                    cid = norm_a.get("id")
+                    if cid is not None and cid in input_ids_s:
+                        return
+                    if has_form_s:
+                        return
+                lease = getattr(self, "_active_lease", None)
+                if lease is not None and not self.arbiter.valid(lease[0], lease[1]):
+                    return
+
+                async def _run_streamed() -> tuple[str, str, bool]:
+                    if self._gen != think_gen or self.closed or self._audio_stopped or not self._audio_gate.is_set():
+                        return "", "Stopped", True
+                    self._reset_last_act_state(str((self.obs or {}).get("window") or "").strip().lower())
+                    return await self._drive_act(norm_a)
+
+                try:
+                    t_sf = asyncio.get_running_loop().create_task(_run_streamed())
+                    t_sf.add_done_callback(lambda tk: tk.cancelled() or tk.exception())
+                    self._streamed_first = (think_gen, norm_a, t_sf)
+                except RuntimeError:
+                    pass
+
+            act_kwargs["on_action"] = _on_stream_action
+
         r = await self.line.during(
             self.precise.spec["base_url"],
             self.precise.act(
@@ -1276,18 +1371,19 @@ Core operating principles:
             at_look = await self._grid(240, rect)
             t0, last, changed, first = time.perf_counter(), at_look, 0.0, 0.0
             moves = grids = 0
+            thresh = max(50, len(at_look) // 400) if at_look else 50
             while at_look and time.perf_counter() - t0 < 2.2:
                 done, _ = await asyncio.wait({look}, timeout=0.25)
                 if done:
                     break
                 now = await self._grid(240, rect)
                 grids += 1
-                if self._moved(last, now, 24) > 12:
+                if self._moved(last, now, 24) > thresh:
                     changed = time.perf_counter()
                     first = first or changed
                     moves += 1
                 elif changed and time.perf_counter() - changed >= 0.35:
-                    if self._moved(at_look, now, 24) > 12 and not look.done():
+                    if self._moved(at_look, now, 24) > thresh and not look.done():
                         look.cancel()
                         self.looks -= 1
                         self.log("realtime: the screen moved on, looking again")
@@ -1874,28 +1970,18 @@ Core operating principles:
                         pre_to_el_name = _pre_el_label(_el_pre, for_type=_is_type_kind)
                     if isinstance(pre_submit_fid, int) and not isinstance(pre_submit_fid, bool) and _el_pid_v == pre_submit_fid:
                         pre_submit_el_meta = f"{str(_el_pre.get('role') or '').strip().lower()}|{_pre_el_label(_el_pre, for_type=True)}"
-                self._last_act_scope = None
-                self._last_act_screen_xy = None
-                self._last_act_screen_path = None
-                self._last_act_coord_clamped = False
-                self._last_act_submit_field_id = None
-                self._last_act_submit_field_token = None
-                self._last_act_field_token = None
-                self._last_act_verified_value = None
-                self._last_act_before_val = None
-                self._last_act_before_truncated = False
-                self._last_act_before_unchanged = False
-                self._last_act_before_sha256 = None
-                self._last_act_value_sha256 = None
-                self._last_act_obs_before_val = None
-                self._last_act_may_have_mutated = False
-                self._last_act_focus_lost = False
-                self._last_act_full_replace_verified = False
-                self._last_act_appended_end = False
-                self._last_act_pending_satisfied = None
-                self._last_act_window = pre_submit_win
-                self._last_act_emitted_returns = None
-                label, note, bad = await self._drive_act(act)
+                sf = self._streamed_first if n == 0 else None
+                if n == 0 and sf is not None:
+                    self._streamed_first = None
+                use_streamed = bool(sf is not None and sf[0] == gen0 and sf[1] == act)
+                if sf is not None and not use_streamed:
+                    if not sf[2].done():
+                        sf[2].cancel()
+                if use_streamed:
+                    label, note, bad = await sf[2]
+                else:
+                    self._reset_last_act_state(pre_submit_win)
+                    label, note, bad = await self._drive_act(act)
                 eff_submit_scope = getattr(self, "_last_act_scope", None) or pre_submit_scope
                 eff_submit_fid = getattr(self, "_last_act_submit_field_id", None)
                 if eff_submit_fid is None:
@@ -4275,6 +4361,37 @@ Core operating principles:
         if hasattr(self, "_clear_midtask_queue"):
             self._clear_midtask_queue()
 
+    def _reset_last_act_state(self, win: str = "") -> None:
+        self._last_act_scope = None
+        self._last_act_screen_xy = None
+        self._last_act_screen_path = None
+        self._last_act_coord_clamped = False
+        self._last_act_submit_field_id = None
+        self._last_act_submit_field_token = None
+        self._last_act_field_token = None
+        self._last_act_verified_value = None
+        self._last_act_before_val = None
+        self._last_act_before_truncated = False
+        self._last_act_before_unchanged = False
+        self._last_act_before_sha256 = None
+        self._last_act_value_sha256 = None
+        self._last_act_obs_before_val = None
+        self._last_act_may_have_mutated = False
+        self._last_act_focus_lost = False
+        self._last_act_full_replace_verified = False
+        self._last_act_appended_end = False
+        self._last_act_pending_satisfied = None
+        self._last_act_window = win
+        self._last_act_emitted_returns = None
+
+    def _is_short_routable_typed(self, text: str) -> bool:
+        """True when a typed request is compact enough to plausibly be a 1-step atomic shortcut/answer."""
+        if len(split_sentences(text)) > 1:
+            return False
+        al = bare_alnum(text)
+        limit = 14 if has_cjk(text) else 24
+        return 0 < len(al) <= limit
+
     def submit(self, text: str) -> None:
         """Submit a typed or push-to-talk request through generation-locked semantic routing -> vision driver."""
         self.log(f"realtime: submit {text!r}")
@@ -4345,7 +4462,7 @@ Core operating principles:
         plan_px = int(self.rt.get("plan_shot_px", 1280))
         plan_q = float(self.rt.get("plan_shot_quality", 0.78))
         spec_obs: asyncio.Task | None = None
-        if self.rt.get("fast_route", True):
+        if self.rt.get("fast_route", True) and self._is_short_routable_typed(text):
             asyncio.create_task(self.hands.status("thinking", text, []))
             spec_obs = asyncio.create_task(self._observe_safely(shot_px=plan_px, quality=plan_q))
             spec_obs.add_done_callback(lambda tk: tk.cancelled() or tk.exception())
@@ -4833,7 +4950,7 @@ Core operating principles:
     async def speak(self, text: str) -> None:
         if not self.rt.get("speak", True) or not text.strip():
             return
-        clean = aloud(strip_emoji(text))
+        clean = aloud(strip_emoji(text), most=int(self.rt.get("speak_chars", 42)))
         if not clean:
             return
         # Cancel any prior utterance without emitting an out-of-order set_speaking(False) before True.
@@ -5148,7 +5265,7 @@ Core operating principles:
                     screenshot=True,
                     mark=self.last_point or None,
                     ax_ms=int(self.rt.get("ax_ms", 650)),
-                    front_only=True,
+                    front_only=bool(self.rt.get("front_only", False)),
                     max_width=width,
                     quality=quality,
                     ruler_mode=ruler_mode,
@@ -5199,7 +5316,10 @@ Core operating principles:
             gen0, turn0 = self._gen, self.turn
             try:
                 obs = await self.hands.observe(
-                    screenshot=True, front_only=True, max_width=int(self.rt.get("shot_px", 768)), quality=0.5
+                    screenshot=True,
+                    front_only=bool(self.rt.get("front_only", False)),
+                    max_width=int(self.rt.get("shot_px", 768)),
+                    quality=0.5,
                 )
             except Exception:  # noqa: BLE001
                 continue
@@ -5348,13 +5468,20 @@ Core operating principles:
         # (1 LLM call instead of 2 serial calls -> halves voice TTFA & gives instant UI feedback!).
         if mine and bare_alnum(said):
             asyncio.create_task(self.hands.status("thinking", said, []))
-            past = "\n".join(f"- User: {p['request']} -> {p['result']}" for p in self.past[-3:])
+            past = "\n".join(f"- User: {p['request']} -> {p['result']}" for p in self.past[-5:])
             active_str = str((self.set_aside or {}).get("request") or "")
             use_unified = (
                 not active_str
                 and self.rt.get("fast_route", True)
                 and hasattr(self, "_classify_and_route_utterance")
             )
+            # Launch fresh full-display capture in parallel with voice classification so we never
+            # waste 200+ ms re-capturing serially after classify_and_route finishes!
+            if (not obs_task or obs_task.done()) and (time.perf_counter() - self.obs_at) > 0.8:
+                obs_task = asyncio.create_task(
+                    self._observe(fresh_s=0.8, expected_gen=gen_start, expected_turn=self.turn)
+                )
+                obs_task.add_done_callback(lambda tk: tk.cancelled() or tk.exception())
             route = None
             recheck_n = 0
             cls_tok_r = self._begin_speech_classify(gen_start)
@@ -6715,7 +6842,7 @@ Core operating principles:
         self.asked = (not failed_outcome) and finished.endswith(("?", "\uff1f"))
         self.belief.finish(finished)
         if not failed_outcome:
-            self.past = (self.past + [{"request": req_snap, "steps": steps_snap, "result": finished}])[-6:]
+            self.past = (self.past + [{"request": req_snap, "steps": steps_snap, "result": finished}])[-16:]
         self.log(f"realtime: {'failed' if failed_outcome else 'done'} in {secs:.1f} s, {len(steps_snap)} step(s): {finished}")
         await self.hands.status("error" if failed_outcome else "done", finished, steps_snap)
         # Re-check generation and turn after awaiting UI status so a cancelled/superseded Task A
@@ -6758,7 +6885,12 @@ Core operating principles:
         try:
             if _stale_v():
                 return None
-            obs = await self.hands.observe(screenshot=True, front_only=True, max_width=1024, quality=0.6)
+            obs = await self.hands.observe(
+                screenshot=True,
+                front_only=bool(self.rt.get("front_only", False)),
+                max_width=1024,
+                quality=0.6,
+            )
             if _stale_v():
                 return None
             shot = obs.get("screenshot")
